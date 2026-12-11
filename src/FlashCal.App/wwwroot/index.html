@@ -186,6 +186,13 @@
         <input type="checkbox" id="showDeclinedCheckbox" />
         <span id="showDeclinedLabel"></span>
       </label>
+      <div class="popover-divider"></div>
+      <button class="popover-action-btn" id="openIcsFromCalBtn" type="button">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+          <path d="M12 5v14M5 12h14"/>
+        </svg>
+        <span id="openIcsFromCalLabel"></span>
+      </button>
     </div>
 
     <!-- Settings popover -->
@@ -216,6 +223,11 @@
           <option value="10">10 min</option>
           <option value="15">15 min</option>
         </select>
+      </div>
+
+      <div class="setting-group">
+        <span class="setting-label" id="icsSettingLabel"></span>
+        <button class="compact-btn" id="manageIcsBtn" type="button"></button>
       </div>
 
       <label class="toggle-row">
@@ -332,6 +344,48 @@
             <button class="secondary-btn" id="createCancelBtn" type="button"></button>
             <button class="primary-btn" id="createSubmitBtn" type="submit"></button>
           </div>
+        </div>
+      </form>
+    </aside>
+
+    <!-- ICS Feeds Sheet -->
+    <aside class="sheet ics-sheet" id="icsSheet" hidden role="dialog" aria-modal="true">
+      <div class="sheet-head">
+        <h2 class="detail-title" id="icsSheetHeading"></h2>
+        <button class="icon-btn" id="closeIcsBtn" type="button" aria-label="Close">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="ics-feeds-list" id="icsFeedsList"></div>
+
+      <div class="popover-divider"></div>
+
+      <form id="icsAddForm" class="create-form">
+        <div class="field">
+          <input id="icsUrlInput" type="text" inputmode="url" required autocomplete="off" spellcheck="false" />
+        </div>
+
+        <div class="field">
+          <input id="icsNameInput" type="text" maxlength="60" autocomplete="off" />
+        </div>
+
+        <div class="ics-color-row">
+          <span class="setting-label" id="icsColorLabel"></span>
+          <div class="color-swatches" id="icsColorSwatches" role="radiogroup"></div>
+        </div>
+
+        <div class="create-error" id="icsError" hidden></div>
+
+        <div class="ics-footer">
+          <span class="ics-privacy-note" id="icsPrivacyNote">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="11" width="16" height="10" rx="2"/>
+              <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+            </svg>
+            <span id="icsPrivacyText"></span>
+          </span>
+          <button class="primary-btn" id="icsSubmitBtn" type="submit"></button>
         </div>
       </form>
     </aside>

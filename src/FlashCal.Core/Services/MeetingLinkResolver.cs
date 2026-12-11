@@ -1,7 +1,18 @@
+using System.Text.RegularExpressions;
+
 namespace FlashCal.Core.Services;
 
-public static class MeetingLinkResolver
+public static partial class MeetingLinkResolver
 {
+    private static readonly string[] VideoMeetingExactHosts =
+    [
+        "teams.microsoft.com",
+        "teams.live.com",
+        "meet.google.com",
+        "zoom.us",
+        "webex.com"
+    ];
+
     private static readonly string[] AllowedExactHosts =
     [
         "teams.microsoft.com",
@@ -50,6 +61,38 @@ public static class MeetingLinkResolver
         }
 
         return uri.AbsoluteUri;
+    }
+
+    public static string? ExtractFirstMeetingUrl(params string?[] candidates)
+    {
+        string? fallbackAllowed = null;
+
+        foreach (var text in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                continue;
+            }
+
+            foreach (Match m in HttpsUrlRegex().Matches(text))
+            {
+                var cleaned = TrimTrailingUrlPunctuation(m.Value);
+                var safe = SanitizeHttpsUrl(cleaned);
+                if (safe is null || !Uri.TryCreate(safe, UriKind.Absolute, out var uri))
+                {
+                    continue;
+                }
+
+                if (IsVideoMeetingHost(uri.Host))
+                {
+                    return safe;
+                }
+
+                fallbackAllowed ??= safe;
+            }
+        }
+
+        return fallbackAllowed;
     }
 
     public static string? ToTeamsDeepLink(string? httpsJoinUrl)
@@ -101,4 +144,44 @@ public static class MeetingLinkResolver
 
         return false;
     }
+
+    public static bool IsVideoMeetingHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        foreach (var exact in VideoMeetingExactHosts)
+        {
+            if (string.Equals(host, exact, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        foreach (var suffix in AllowedHostSuffixes)
+        {
+            if (host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string TrimTrailingUrlPunctuation(string url)
+    {
+        var span = url.AsSpan();
+        while (span.Length > 0 && span[^1] is '>' or ')' or ']' or '"' or '\'' or '.' or ',' or ';' or '!')
+        {
+            span = span[..^1];
+        }
+
+        return span.ToString();
+    }
+
+    [GeneratedRegex(@"https://[^\s<>""'\\]+", RegexOptions.IgnoreCase)]
+    private static partial Regex HttpsUrlRegex();
 }

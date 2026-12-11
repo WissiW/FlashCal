@@ -22,6 +22,9 @@
       quit: "Quitter FlashCal",
       openOutlook: "Ouvrir Outlook",
       joinTeams: "Rejoindre Teams",
+      joinMeet: "Rejoindre Meet",
+      joinZoom: "Rejoindre Zoom",
+      joinWebex: "Rejoindre Webex",
       joinShort: "Rejoindre",
       openInOutlook: "Ouvrir dans Outlook",
       copyLink: "Copier le lien",
@@ -33,6 +36,7 @@
       organizer: "Organisateur",
       when: "Horaire",
       location: "Lieu",
+      calendar: "Calendrier",
       category: "Catégorie",
       status: "Statut",
       attendees: "Participants",
@@ -60,6 +64,31 @@
       invalidRange: "L'heure de fin doit être après le début",
       defaultCal: "Principal",
       readOnly: "Lecture",
+      icsFeeds: "Flux ICS",
+      addIcsLink: "Ajouter un flux ICS",
+      manageIcs: (n) => (n > 0 ? `Gérer (${n})` : "Ajouter"),
+      icsEmpty: "Collez un lien d'abonnement .ics (Google, iCloud, Outlook perso, Proton) pour l'afficher en direct.",
+      icsUrlPlaceholder: "https://... ou webcal://...",
+      icsNamePlaceholder: "Nom (optionnel, détecté auto)",
+      icsColor: "Couleur",
+      icsPrivacy: "URLs chiffrées sur cet appareil",
+      icsPrivacyTip: "Chiffrement Windows DPAPI (utilisateur courant uniquement)",
+      colorNames: {
+        preset4: "Vert",
+        preset8: "Violet",
+        preset1: "Orange",
+        preset5: "Turquoise",
+        preset9: "Framboise",
+        preset3: "Jaune",
+        preset7: "Bleu"
+      },
+      icsAdd: "Ajouter",
+      icsValidating: "Vérification...",
+      icsAdded: (n) => (n > 0 ? `Flux ICS ajouté (${n} événements)` : "Flux ICS ajouté"),
+      icsRemoved: "Flux ICS supprimé",
+      icsChangeColor: "Changer la couleur",
+      icsDelete: "Supprimer ce flux",
+      noSourceNotice: "Aucune source active. Ajoutez un flux ICS ou connectez Work IQ CLI.",
       pinTitle: "Épingler au premier plan",
       refreshTitle: "Actualiser maintenant",
       weekdaysShort: ["L", "M", "M", "J", "V", "S", "D"],
@@ -99,6 +128,9 @@
       quit: "Quit FlashCal",
       openOutlook: "Open Outlook",
       joinTeams: "Join Teams",
+      joinMeet: "Join Meet",
+      joinZoom: "Join Zoom",
+      joinWebex: "Join Webex",
       joinShort: "Join",
       openInOutlook: "Open in Outlook",
       copyLink: "Copy link",
@@ -110,6 +142,7 @@
       organizer: "Organizer",
       when: "Time",
       location: "Location",
+      calendar: "Calendar",
       category: "Category",
       status: "Status",
       attendees: "Attendees",
@@ -137,6 +170,31 @@
       invalidRange: "End time must be after start time",
       defaultCal: "Primary",
       readOnly: "Read-only",
+      icsFeeds: "ICS feeds",
+      addIcsLink: "Add ICS feed",
+      manageIcs: (n) => (n > 0 ? `Manage (${n})` : "Add"),
+      icsEmpty: "Paste a live .ics subscription URL (Google, iCloud, Outlook.com, Proton) to display it here.",
+      icsUrlPlaceholder: "https://... or webcal://...",
+      icsNamePlaceholder: "Name (optional, auto-detected)",
+      icsColor: "Color",
+      icsPrivacy: "URLs encrypted on this device",
+      icsPrivacyTip: "Protected with Windows DPAPI (current user only)",
+      colorNames: {
+        preset4: "Green",
+        preset8: "Purple",
+        preset1: "Orange",
+        preset5: "Teal",
+        preset9: "Cranberry",
+        preset3: "Yellow",
+        preset7: "Blue"
+      },
+      icsAdd: "Add",
+      icsValidating: "Validating...",
+      icsAdded: (n) => (n > 0 ? `ICS feed added (${n} events)` : "ICS feed added"),
+      icsRemoved: "ICS feed removed",
+      icsChangeColor: "Change color",
+      icsDelete: "Remove feed",
+      noSourceNotice: "No active calendar source. Add an ICS feed or sign in to Work IQ CLI.",
       pinTitle: "Pin always on top",
       refreshTitle: "Refresh now",
       weekdaysShort: ["M", "T", "W", "T", "F", "S", "S"],
@@ -188,6 +246,8 @@
     preset24: { dark: ["#421A2F", "#702B4F", "#D45896", "#FBEBF3", "#DFB0C8"], light: ["#FAE9F2", "#EBB6D2", "#881798", "#3B0E26", "#6D2B4E"] }
   };
 
+  const ICS_COLOR_PRESETS = ["preset4", "preset8", "preset1", "preset5", "preset9", "preset3", "preset7"];
+
   const isNativeHost = Boolean(window.chrome && window.chrome.webview);
 
   const state = {
@@ -203,10 +263,13 @@
     showDeclined: true,
     hotkeyDisplay: "Ctrl+Alt+C",
     providerName: "Work IQ CLI",
+    canWrite: true,
     isSyncing: false,
     syncedAtUtc: null,
     lastError: null,
     calendars: [],
+    icsFeeds: [],
+    selectedIcsColor: "preset4",
     enabledCalendarIds: [],
     events: [],
     selectedEventId: null,
@@ -265,6 +328,8 @@
     calendarsList: $("calendarsList"),
     showDeclinedCheckbox: $("showDeclinedCheckbox"),
     showDeclinedLabel: $("showDeclinedLabel"),
+    openIcsFromCalBtn: $("openIcsFromCalBtn"),
+    openIcsFromCalLabel: $("openIcsFromCalLabel"),
     settingsPopover: $("settingsPopover"),
     settingsTitle: $("settingsTitle"),
     themeSettingLabel: $("themeSettingLabel"),
@@ -275,6 +340,8 @@
     langEnBtn: $("langEnBtn"),
     reminderSettingLabel: $("reminderSettingLabel"),
     reminderLeadSelect: $("reminderLeadSelect"),
+    icsSettingLabel: $("icsSettingLabel"),
+    manageIcsBtn: $("manageIcsBtn"),
     autoStartCheckbox: $("autoStartCheckbox"),
     autoStartLabel: $("autoStartLabel"),
     shortcutMetaLabel: $("shortcutMetaLabel"),
@@ -317,6 +384,18 @@
     createOutlookFallbackBtn: $("createOutlookFallbackBtn"),
     createCancelBtn: $("createCancelBtn"),
     createSubmitBtn: $("createSubmitBtn"),
+    icsSheet: $("icsSheet"),
+    icsSheetHeading: $("icsSheetHeading"),
+    closeIcsBtn: $("closeIcsBtn"),
+    icsFeedsList: $("icsFeedsList"),
+    icsAddForm: $("icsAddForm"),
+    icsUrlInput: $("icsUrlInput"),
+    icsNameInput: $("icsNameInput"),
+    icsColorLabel: $("icsColorLabel"),
+    icsColorSwatches: $("icsColorSwatches"),
+    icsError: $("icsError"),
+    icsPrivacyText: $("icsPrivacyText"),
+    icsSubmitBtn: $("icsSubmitBtn"),
     toast: $("toast")
   };
 
@@ -384,6 +463,31 @@
     el.style.setProperty("--ev-accent", c.accent);
     el.style.setProperty("--ev-text", c.text);
     el.style.setProperty("--ev-muted", c.muted);
+  }
+
+  function getJoinLabel(joinUrl, tr) {
+    if (!joinUrl) return tr.joinShort;
+    try {
+      const host = new URL(joinUrl).hostname.toLowerCase();
+      if (host.includes("teams.")) return tr.joinTeams;
+      if (host === "meet.google.com") return tr.joinMeet;
+      if (host === "zoom.us" || host.endsWith(".zoom.us")) return tr.joinZoom;
+      if (host === "webex.com" || host.endsWith(".webex.com")) return tr.joinWebex;
+    } catch {
+      // Fall through to generic label
+    }
+    return tr.joinShort;
+  }
+
+  function getCalendarAccent(cal) {
+    if (!cal) return getEventColors("default").accent;
+    if (cal.colorToken && PALETTE[cal.colorToken.toLowerCase()]) {
+      return getEventColors(cal.colorToken).accent;
+    }
+    if (cal.colorToken && /^#[0-9a-f]{3,8}$/i.test(cal.colorToken)) {
+      return cal.colorToken;
+    }
+    return getEventColors("default").accent;
   }
 
   function getVisibleEvents() {
@@ -550,7 +654,9 @@
       slot.className = "hour-slot";
       slot.style.top = `${h * 60}px`;
       slot.dataset.hour = String(h);
-      slot.addEventListener("dblclick", () => openCreateDrawer(state.selectedDate, h));
+      slot.addEventListener("dblclick", () => {
+        if (state.canWrite) openCreateDrawer(state.selectedDate, h);
+      });
       dom.hourLines.appendChild(slot);
     }
   }
@@ -566,6 +672,7 @@
     dom.viewAgendaBtn.textContent = tr.agenda;
     dom.addEventBtn.title = tr.addEvent;
     dom.addEventBtn.setAttribute("aria-label", tr.addEvent);
+    dom.addEventBtn.hidden = !state.canWrite;
     dom.calendarsBtn.title = tr.calendars;
     dom.calendarsBtn.setAttribute("aria-label", tr.calendars);
     dom.refreshBtn.title = tr.refreshTitle;
@@ -575,19 +682,34 @@
     dom.settingsBtn.title = tr.settings;
     dom.settingsBtn.setAttribute("aria-label", tr.settings);
     dom.openOutlookBtn.textContent = tr.openOutlook;
+    const hasWorkIq = state.canWrite || state.calendars.some((c) => (c.providerId || "workiq") !== "ics");
+    dom.openOutlookBtn.hidden = !hasWorkIq;
 
     dom.calendarsPopoverTitle.textContent = tr.calendars;
     dom.showDeclinedLabel.textContent = tr.showDeclined;
+    dom.openIcsFromCalLabel.textContent = tr.addIcsLink;
     dom.settingsTitle.textContent = tr.settings;
     dom.themeSettingLabel.textContent = tr.theme;
     dom.themeDarkBtn.textContent = tr.dark;
     dom.themeLightBtn.textContent = tr.light;
     dom.langSettingLabel.textContent = tr.language;
     dom.reminderSettingLabel.textContent = tr.reminders;
+    dom.icsSettingLabel.textContent = tr.icsFeeds;
+    dom.manageIcsBtn.textContent = tr.manageIcs(state.icsFeeds.length);
     dom.autoStartLabel.textContent = tr.autoStart;
     dom.shortcutMetaLabel.textContent = tr.shortcut;
     dom.providerMetaLabel.textContent = tr.provider;
     dom.quitAppBtn.textContent = tr.quit;
+
+    dom.icsSheetHeading.textContent = tr.icsFeeds;
+    dom.icsUrlInput.placeholder = tr.icsUrlPlaceholder;
+    dom.icsNameInput.placeholder = tr.icsNamePlaceholder;
+    dom.icsColorLabel.textContent = tr.icsColor;
+    dom.icsPrivacyText.textContent = tr.icsPrivacy;
+    dom.icsPrivacyText.parentElement.title = tr.icsPrivacyTip;
+    if (!dom.icsSubmitBtn.disabled) {
+      dom.icsSubmitBtn.textContent = tr.icsAdd;
+    }
 
     dom.detailJoinLabel.textContent = tr.joinTeams;
     dom.detailCopyLinkBtn.title = tr.copyLink;
@@ -652,6 +774,9 @@
     }
 
     renderCalendarsList();
+    if (!dom.icsSheet.hidden) {
+      renderIcsSheet();
+    }
     if (!dom.monthPopover.hidden) {
       renderMonthPopover();
     }
@@ -688,6 +813,18 @@
     if (state.lastError) {
       dom.noticeBar.hidden = false;
       dom.noticeBar.textContent = state.lastError;
+    } else if (!state.isSyncing && state.calendars.length === 0 && state.icsFeeds.length === 0 && state.syncedAtUtc) {
+      dom.noticeBar.hidden = false;
+      dom.noticeBar.innerHTML = "";
+      const msg = document.createElement("span");
+      msg.textContent = tr.noSourceNotice;
+      const cta = document.createElement("button");
+      cta.type = "button";
+      cta.className = "notice-cta";
+      cta.textContent = tr.addIcsLink;
+      cta.addEventListener("click", openIcsSheet);
+      dom.noticeBar.appendChild(msg);
+      dom.noticeBar.appendChild(cta);
     } else {
       dom.noticeBar.hidden = true;
     }
@@ -852,11 +989,12 @@
       }
 
       if (ev.joinUrl && resp !== "declined") {
+        const joinLabel = getJoinLabel(ev.joinUrl, tr);
         const jbtn = document.createElement("button");
         jbtn.type = "button";
         jbtn.className = "card-join-btn";
-        jbtn.title = tr.joinTeams;
-        jbtn.setAttribute("aria-label", `${tr.joinTeams}: ${ev.title}`);
+        jbtn.title = joinLabel;
+        jbtn.setAttribute("aria-label", `${joinLabel}: ${ev.title}`);
         jbtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/></svg>`;
         jbtn.addEventListener("click", (e) => {
           e.stopPropagation();
@@ -1045,10 +1183,12 @@
     row.appendChild(body);
 
     if (ev.joinUrl && (ev.responseStatus || "").toLowerCase() !== "declined") {
+      const joinLabel = getJoinLabel(ev.joinUrl, tr);
       const jbtn = document.createElement("button");
       jbtn.type = "button";
       jbtn.className = "card-join-btn";
-      jbtn.title = tr.joinTeams;
+      jbtn.title = joinLabel;
+      jbtn.setAttribute("aria-label", `${joinLabel}: ${ev.title}`);
       jbtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/></svg>`;
       jbtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -1098,14 +1238,21 @@
         render();
       });
 
+      const dot = document.createElement("span");
+      dot.className = "cal-dot";
+      dot.style.background = getCalendarAccent(cal);
+
       const name = document.createElement("span");
+      name.className = "cal-name";
       name.textContent = cal.name;
 
+      const isIcs = (cal.providerId || "") === "ics" || (cal.id || "").startsWith("ics:");
       const badge = document.createElement("span");
       badge.className = "cal-badge";
-      badge.textContent = cal.isDefault ? tr.defaultCal : (cal.canEdit ? "" : tr.readOnly);
+      badge.textContent = cal.isDefault ? tr.defaultCal : (isIcs ? "ICS" : (cal.canEdit ? "" : tr.readOnly));
 
       label.appendChild(cb);
+      label.appendChild(dot);
       label.appendChild(name);
       if (badge.textContent) label.appendChild(badge);
       dom.calendarsList.appendChild(label);
@@ -1166,6 +1313,11 @@
       : `${dateFmt.format(s)}, ${formatTime(s)} - ${formatTime(e)}`;
 
     const rows = [[tr.when, timeText]];
+    const cal = state.calendars.find((item) => item.id === ev.calendarId);
+    if (cal && state.calendars.length > 1) {
+      const isIcs = (cal.providerId || "") === "ics" || (cal.id || "").startsWith("ics:");
+      rows.push([tr.calendar, isIcs ? `${cal.name} · ICS` : cal.name]);
+    }
     if (ev.location) rows.push([tr.location, ev.location]);
     if (ev.organizerName) rows.push([tr.organizer, ev.organizerName]);
     if (ev.categories && ev.categories.length) rows.push([tr.category, ev.categories.join(", ")]);
@@ -1189,6 +1341,7 @@
     }
 
     if (ev.joinUrl) {
+      dom.detailJoinLabel.textContent = getJoinLabel(ev.joinUrl, tr);
       dom.detailJoinBtn.hidden = false;
       dom.detailJoinBtn.onclick = () => joinEvent(ev);
       dom.detailCopyLinkBtn.hidden = false;
@@ -1210,7 +1363,8 @@
     }
 
     const resp = (ev.responseStatus || "").toLowerCase();
-    const canRsvp = resp !== "organizer" && resp !== "none" && Boolean(ev.id);
+    const isReadOnlyEvent = (ev.calendarId || "").startsWith("ics:") || (cal && cal.canEdit === false);
+    const canRsvp = !isReadOnlyEvent && state.canWrite && resp !== "organizer" && resp !== "none" && Boolean(ev.id);
     dom.rsvpSection.hidden = !canRsvp;
     if (canRsvp) {
       dom.rsvpAcceptBtn.className = "rsvp-btn" + (resp === "accepted" ? " active-accept" : "");
@@ -1265,6 +1419,104 @@
     setTimeout(() => dom.createTitleInput.focus(), 40);
   }
 
+  function pickUnusedIcsColor() {
+    const used = new Set(state.icsFeeds.map((f) => f.colorPreset));
+    return ICS_COLOR_PRESETS.find((p) => !used.has(p)) || ICS_COLOR_PRESETS[state.icsFeeds.length % ICS_COLOR_PRESETS.length];
+  }
+
+  function openIcsSheet() {
+    closeOverlays();
+    dom.icsUrlInput.value = "";
+    dom.icsNameInput.value = "";
+    dom.icsError.hidden = true;
+    dom.icsSubmitBtn.disabled = false;
+    dom.icsSubmitBtn.textContent = t().icsAdd;
+    state.selectedIcsColor = pickUnusedIcsColor();
+    renderIcsSheet();
+    dom.scrim.hidden = false;
+    dom.icsSheet.hidden = false;
+    setTimeout(() => dom.icsUrlInput.focus(), 40);
+  }
+
+  function renderIcsSheet() {
+    const tr = t();
+    dom.icsFeedsList.innerHTML = "";
+
+    if (!state.icsFeeds.length) {
+      const empty = document.createElement("div");
+      empty.className = "ics-empty";
+      empty.textContent = tr.icsEmpty;
+      dom.icsFeedsList.appendChild(empty);
+    } else {
+      for (const feed of state.icsFeeds) {
+        const row = document.createElement("div");
+        row.className = "ics-row";
+
+        const dotBtn = document.createElement("button");
+        dotBtn.type = "button";
+        dotBtn.className = "ics-dot-btn";
+        dotBtn.style.background = getEventColors(feed.colorPreset).accent;
+        dotBtn.title = tr.icsChangeColor;
+        dotBtn.setAttribute("aria-label", `${tr.icsChangeColor}: ${feed.name}`);
+        dotBtn.addEventListener("click", () => {
+          const idx = ICS_COLOR_PRESETS.indexOf(feed.colorPreset);
+          const nextPreset = ICS_COLOR_PRESETS[(idx + 1) % ICS_COLOR_PRESETS.length];
+          feed.colorPreset = nextPreset;
+          renderIcsSheet();
+          postHost("updateIcsFeed", { id: feed.id, colorPreset: nextPreset });
+        });
+
+        const info = document.createElement("div");
+        info.className = "ics-info";
+
+        const nameEl = document.createElement("div");
+        nameEl.className = "ics-name";
+        nameEl.textContent = feed.name;
+        info.appendChild(nameEl);
+
+        const hostEl = document.createElement("div");
+        hostEl.className = "ics-host" + (feed.lastError ? " is-error" : "");
+        hostEl.textContent = feed.lastError || feed.hostHint || "ICS";
+        hostEl.title = feed.lastError || feed.hostHint || "";
+        info.appendChild(hostEl);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "ics-del-btn";
+        delBtn.title = tr.icsDelete;
+        delBtn.setAttribute("aria-label", `${tr.icsDelete}: ${feed.name}`);
+        delBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>`;
+        delBtn.addEventListener("click", () => {
+          postHost("removeIcsFeed", { id: feed.id });
+          showToast(tr.icsRemoved);
+        });
+
+        row.appendChild(dotBtn);
+        row.appendChild(info);
+        row.appendChild(delBtn);
+        dom.icsFeedsList.appendChild(row);
+      }
+    }
+
+    dom.icsColorSwatches.innerHTML = "";
+    for (const preset of ICS_COLOR_PRESETS) {
+      const colorName = (tr.colorNames && tr.colorNames[preset]) || preset;
+      const sw = document.createElement("button");
+      sw.type = "button";
+      sw.className = "color-swatch" + (state.selectedIcsColor === preset ? " active" : "");
+      sw.style.background = getEventColors(preset).accent;
+      sw.title = colorName;
+      sw.setAttribute("role", "radio");
+      sw.setAttribute("aria-checked", String(state.selectedIcsColor === preset));
+      sw.setAttribute("aria-label", colorName);
+      sw.addEventListener("click", () => {
+        state.selectedIcsColor = preset;
+        renderIcsSheet();
+      });
+      dom.icsColorSwatches.appendChild(sw);
+    }
+  }
+
   function closeOverlays() {
     dom.scrim.hidden = true;
     dom.monthPopover.hidden = true;
@@ -1272,6 +1524,7 @@
     dom.settingsPopover.hidden = true;
     dom.detailSheet.hidden = true;
     dom.createSheet.hidden = true;
+    dom.icsSheet.hidden = true;
     dom.datePickerBtn.setAttribute("aria-expanded", "false");
     dom.calendarsBtn.setAttribute("aria-expanded", "false");
     dom.settingsBtn.setAttribute("aria-expanded", "false");
@@ -1322,6 +1575,25 @@
     dom.closeDetailBtn.addEventListener("click", closeOverlays);
     dom.closeCreateBtn.addEventListener("click", closeOverlays);
     dom.createCancelBtn.addEventListener("click", closeOverlays);
+    dom.closeIcsBtn.addEventListener("click", closeOverlays);
+    dom.openIcsFromCalBtn.addEventListener("click", openIcsSheet);
+    dom.manageIcsBtn.addEventListener("click", openIcsSheet);
+
+    dom.icsAddForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const url = dom.icsUrlInput.value.trim();
+      if (!url) return;
+
+      dom.icsError.hidden = true;
+      dom.icsSubmitBtn.disabled = true;
+      dom.icsSubmitBtn.textContent = t().icsValidating;
+
+      postHost("addIcsFeed", {
+        url,
+        name: dom.icsNameInput.value.trim(),
+        colorPreset: state.selectedIcsColor
+      });
+    });
 
     dom.datePickerBtn.addEventListener("click", () => togglePopover(dom.monthPopover, dom.datePickerBtn));
     dom.calendarsBtn.addEventListener("click", () => togglePopover(dom.calendarsPopover, dom.calendarsBtn));
@@ -1394,11 +1666,13 @@
     });
     dom.langFrBtn.addEventListener("click", () => {
       state.lang = "fr";
+      dom.toast.hidden = true;
       postHost("updateSettings", { language: "fr" });
       render();
     });
     dom.langEnBtn.addEventListener("click", () => {
       state.lang = "en";
+      dom.toast.hidden = true;
       postHost("updateSettings", { language: "en" });
       render();
     });
@@ -1526,6 +1800,8 @@
         if (msg.hotkeyDisplay) state.hotkeyDisplay = msg.hotkeyDisplay;
       }
       if (msg.providerName) state.providerName = msg.providerName;
+      if (typeof msg.canWrite === "boolean") state.canWrite = msg.canWrite;
+      if (Array.isArray(msg.icsFeeds)) state.icsFeeds = msg.icsFeeds;
       state.isSyncing = Boolean(msg.isSyncing);
       if (msg.snapshot) {
         state.syncedAtUtc = msg.snapshot.syncedAtUtc && !msg.snapshot.syncedAtUtc.startsWith("0001")
@@ -1550,6 +1826,20 @@
         dom.createError.hidden = false;
         dom.createError.textContent = msg.error || "Error";
       }
+    } else if (msg.type === "icsFeedResult") {
+      dom.icsSubmitBtn.disabled = false;
+      dom.icsSubmitBtn.textContent = t().icsAdd;
+      if (msg.ok) {
+        dom.icsUrlInput.value = "";
+        dom.icsNameInput.value = "";
+        dom.icsError.hidden = true;
+        state.selectedIcsColor = pickUnusedIcsColor();
+        showToast(t().icsAdded(Number(msg.eventCount || 0)));
+        renderIcsSheet();
+      } else {
+        dom.icsError.hidden = false;
+        dom.icsError.textContent = msg.error || "Error";
+      }
     } else if (msg.type === "toast") {
       showToast(msg.message || "");
     } else if (msg.type === "windowShown") {
@@ -1573,12 +1863,25 @@
     };
     const plusMin = (delta) => new Date(now.getTime() + delta * 60000).toISOString();
 
-    state.calendars = [
-      { id: "cal-primary", name: "Calendar", isDefault: true, canEdit: true },
-      { id: "cal-birthdays", name: "Birthdays", isDefault: false, canEdit: false },
-      { id: "cal-holidays", name: "Ireland holidays", isDefault: false, canEdit: false }
+    state.providerName = "Work IQ + ICS";
+    state.canWrite = true;
+    state.icsFeeds = [
+      {
+        id: "ics:preview-google",
+        name: "Personal (Google)",
+        colorPreset: "preset4",
+        enabled: true,
+        hostHint: "calendar.google.com",
+        lastError: null
+      }
     ];
-    state.enabledCalendarIds = ["cal-primary"];
+    state.calendars = [
+      { id: "cal-primary", name: "Calendar", isDefault: true, canEdit: true, providerId: "workiq" },
+      { id: "cal-birthdays", name: "Birthdays", isDefault: false, canEdit: false, providerId: "workiq" },
+      { id: "cal-holidays", name: "Ireland holidays", isDefault: false, canEdit: false, providerId: "workiq" },
+      { id: "ics:preview-google", name: "Personal (Google)", isDefault: false, canEdit: false, colorToken: "preset4", providerId: "ics" }
+    ];
+    state.enabledCalendarIds = ["cal-primary", "ics:preview-google"];
     state.syncedAtUtc = now.toISOString();
 
     state.events = [
@@ -1732,6 +2035,46 @@
         webLink: "https://outlook.office.com/calendar"
       },
       {
+        id: "demo-ics-1",
+        calendarId: "ics:preview-google",
+        title: "Dentist appointment",
+        startUtc: at(today, 12, 30),
+        endUtc: at(today, 13, 15),
+        isAllDay: false,
+        isCancelled: false,
+        isRecurring: false,
+        showAs: "busy",
+        responseStatus: "none",
+        location: "Dublin City Dental",
+        organizerName: "",
+        attendees: [],
+        categories: [],
+        colorPreset: "preset4",
+        joinUrl: null,
+        webLink: null
+      },
+      {
+        id: "demo-ics-2",
+        calendarId: "ics:preview-google",
+        title: "Family call",
+        startUtc: at(today, 18, 0),
+        endUtc: at(today, 18, 45),
+        isAllDay: false,
+        isCancelled: false,
+        isRecurring: true,
+        showAs: "busy",
+        responseStatus: "none",
+        location: "Google Meet",
+        organizerName: "",
+        attendees: [],
+        categories: [],
+        colorPreset: "preset4",
+        joinUrl: "https://meet.google.com/abc-defg-hij",
+        teamsDeepLink: null,
+        isOnlineMeeting: true,
+        webLink: null
+      },
+      {
         id: "demo-tmr",
         calendarId: "cal-primary",
         title: "UK&I Nonprofit discovery workshop",
@@ -1794,6 +2137,42 @@
         handleHostMessage({ type: "createResult", ok: true });
         render();
       }, 300);
+    } else if (type === "addIcsFeed") {
+      setTimeout(() => {
+        const raw = (payload.url || "").trim();
+        const normalized = raw.replace(/^webcals?:\/\//i, "https://");
+        if (!/^https:\/\/[^\s]+$/i.test(normalized)) {
+          handleHostMessage({ type: "icsFeedResult", action: "add", ok: false, error: "Enter a valid https:// or webcal:// calendar URL." });
+          return;
+        }
+        const host = new URL(normalized).hostname.toLowerCase();
+        const id = "ics:preview-" + Date.now();
+        const name = payload.name || host;
+        const colorPreset = payload.colorPreset || "preset4";
+        const feed = { id, name, colorPreset, enabled: true, hostHint: host, lastError: null };
+        state.icsFeeds.push(feed);
+        state.calendars.push({ id, name, isDefault: false, canEdit: false, colorToken: colorPreset, providerId: "ics" });
+        state.enabledCalendarIds.push(id);
+        handleHostMessage({ type: "icsFeedResult", action: "add", ok: true, feed, eventCount: 4 });
+        render();
+      }, 250);
+    } else if (type === "updateIcsFeed") {
+      const f = state.icsFeeds.find((x) => x.id === payload.id);
+      const c = state.calendars.find((x) => x.id === payload.id);
+      if (f && payload.colorPreset) {
+        f.colorPreset = payload.colorPreset;
+        if (c) c.colorToken = payload.colorPreset;
+        for (const ev of state.events) {
+          if (ev.calendarId === payload.id) ev.colorPreset = payload.colorPreset;
+        }
+      }
+      render();
+    } else if (type === "removeIcsFeed") {
+      state.icsFeeds = state.icsFeeds.filter((x) => x.id !== payload.id);
+      state.calendars = state.calendars.filter((x) => x.id !== payload.id);
+      state.enabledCalendarIds = state.enabledCalendarIds.filter((x) => x !== payload.id);
+      state.events = state.events.filter((x) => x.calendarId !== payload.id);
+      render();
     }
   }
 

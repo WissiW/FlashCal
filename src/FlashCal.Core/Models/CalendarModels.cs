@@ -12,7 +12,34 @@ public sealed record CalendarSourceInfo(
     string Name,
     bool IsDefault,
     bool CanEdit,
-    string? ColorToken = null);
+    string? ColorToken = null,
+    string ProviderId = "workiq");
+
+public sealed class IcsFeedConfig
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string? ProtectedUrl { get; set; }
+    public string? Url { get; set; }
+    public string ColorPreset { get; set; } = "preset4";
+    public bool Enabled { get; set; } = true;
+}
+
+public sealed record IcsFeedSummary(
+    string Id,
+    string Name,
+    string ColorPreset,
+    bool Enabled,
+    string HostHint,
+    string? LastError = null);
+
+public sealed record IcsFeedValidationResult(
+    bool Ok,
+    string? NormalizedUrl,
+    string? SuggestedName,
+    string? HostHint,
+    int EventCount,
+    string? Error = null);
 
 public sealed record CalendarCategory(
     string Name,
@@ -118,4 +145,5 @@ public sealed class AppSettings
     public int? DetachedTop { get; set; }
     public int WindowWidth { get; set; } = 460;
     public int WindowHeight { get; set; } = 760;
+    public List<IcsFeedConfig> IcsFeeds { get; set; } = [];
 }

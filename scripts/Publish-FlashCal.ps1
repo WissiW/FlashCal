@@ -21,6 +21,9 @@ dotnet test $testProj -c Release
 if ($LASTEXITCODE -ne 0) { throw "Unit tests failed." }
 
 Write-Host "[3/4] Publishing FlashCal ($Runtime)..."
+if (Test-Path $distDir) {
+    Remove-Item -Recurse -Force $distDir
+}
 $scArg = if ($SelfContained) { "true" } else { "false" }
 dotnet publish $appProj -c Release -r $Runtime --self-contained $scArg -o $distDir
 if ($LASTEXITCODE -ne 0) { throw "Publish failed." }

@@ -298,16 +298,29 @@ internal sealed class FlyoutWindow : Form
         TopMost = _coordinator.Settings.IsPinned;
         _trayService.UpdateLanguage(_coordinator.Settings.Language);
 
+        var s = _coordinator.Settings;
         PostToWeb(new
         {
             type = "state",
-            settings = _coordinator.Settings,
+            settings = new
+            {
+                theme = s.Theme,
+                language = s.Language,
+                enabledCalendarIds = s.EnabledCalendarIds,
+                showDeclined = s.ShowDeclined,
+                autoStart = s.AutoStart,
+                reminderLeadMinutes = s.ReminderLeadMinutes,
+                syncIntervalMinutes = s.SyncIntervalMinutes,
+                isPinned = s.IsPinned
+            },
+            icsFeeds = _coordinator.GetIcsFeedSummaries(),
             snapshot = _coordinator.Snapshot,
             isSyncing = _coordinator.IsSyncing,
             providerName = _coordinator.ProviderDisplayName,
+            canWrite = _coordinator.SupportsWrite,
             hotkeyDisplay = TrayAndHotkeyService.FormatHotkey(
-                _coordinator.Settings.HotkeyModifiers,
-                _coordinator.Settings.HotkeyKey)
+                s.HotkeyModifiers,
+                s.HotkeyKey)
         });
     }
 
@@ -438,6 +451,22 @@ internal sealed class FlyoutWindow : Form
                 case "createEvent":
                     _ = HandleCreateEventAsync(root.Clone());
                     break;
+
+                case "addIcsFeed":
+                    _ = HandleAddIcsFeedAsync(root.Clone());
+                    break;
+
+                case "updateIcsFeed":
+                    _ = HandleUpdateIcsFeedAsync(root.Clone());
+                    break;
+
+                case "removeIcsFeed":
+                    var removeId = root.TryGetProperty("id", out var ridEl) ? ridEl.GetString() : null;
+                    if (!string.IsNullOrWhiteSpace(removeId))
+                    {
+                        _ = _coordinator.RemoveIcsFeedAsync(removeId);
+                    }
+                    break;
             }
         }
         catch
@@ -518,6 +547,44 @@ internal sealed class FlyoutWindow : Form
             attendees));
 
         SafeUi(() => PostToWeb(new { type = "createResult", ok, error = err }));
+    }
+
+    private async Task HandleAddIcsFeedAsync(JsonElement root)
+    {
+        var rawUrl = root.TryGetProperty("url", out var uEl) ? uEl.GetString() ?? string.Empty : string.Empty;
+        var name = root.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+        var colorPreset = root.TryGetProperty("colorPreset", out var cEl) ? cEl.GetString() : null;
+
+        var (ok, feed, eventCount, err) = await _coordinator.AddIcsFeedAsync(rawUrl, name, colorPreset);
+        SafeUi(() => PostToWeb(new
+        {
+            type = "icsFeedResult",
+            action = "add",
+            ok,
+            feed,
+            eventCount,
+            error = err
+        }));
+    }
+
+    private async Task HandleUpdateIcsFeedAsync(JsonElement root)
+    {
+        var id = root.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return;
+        }
+
+        var name = root.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+        var colorPreset = root.TryGetProperty("colorPreset", out var cEl) ? cEl.GetString() : null;
+        bool? enabled = null;
+        if (root.TryGetProperty("enabled", out var enEl)
+            && (enEl.ValueKind == JsonValueKind.True || enEl.ValueKind == JsonValueKind.False))
+        {
+            enabled = enEl.GetBoolean();
+        }
+
+        await _coordinator.UpdateIcsFeedAsync(id, name, colorPreset, enabled);
     }
 
     private void SafeUi(Action action)

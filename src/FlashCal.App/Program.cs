@@ -36,10 +36,14 @@ internal static class Program
 
         var store = new LocalCacheStore();
         var initialSettings = store.LoadSettings();
-        var provider = new WorkIqCliProvider(
+        var workIqProvider = new WorkIqCliProvider(
             executableResolver: () => WorkIqLocator.FindExecutable(initialSettings.WorkIqPath));
+        var icsProvider = new IcsCalendarProvider(
+            feedConfigResolver: () => initialSettings.IcsFeeds,
+            urlUnprotector: store.UnprotectFeedUrl);
+        var provider = new CompositeCalendarProvider(workIqProvider, icsProvider);
 
-        using var coordinator = new SyncCoordinator(store, provider);
+        using var coordinator = new SyncCoordinator(store, provider, initialSettings, icsProvider);
         AutoStartManager.Apply(coordinator.Settings.AutoStart);
 
         using var appIcon = LoadAppIcon();
@@ -183,20 +187,27 @@ internal static class Program
 
         var report = new StringBuilder();
         report.AppendLine($"workiq_found={(!string.IsNullOrWhiteSpace(exe))}");
+        report.AppendLine($"ics_feeds={settings.IcsFeeds.Count(f => f.Enabled)}");
         report.AppendLine($"wwwroot_found={File.Exists(wwwrootIndex)}");
 
-        if (string.IsNullOrWhiteSpace(exe))
+        if (string.IsNullOrWhiteSpace(exe) && settings.IcsFeeds.All(f => !f.Enabled))
         {
+            Directory.CreateDirectory(store.BaseDirectory);
             File.WriteAllText(Path.Combine(store.BaseDirectory, "smoke-check.txt"), report.ToString());
             return 2;
         }
 
-        var provider = new WorkIqCliProvider(executableResolver: () => exe);
-        using var coordinator = new SyncCoordinator(store, provider);
+        var workIqProvider = new WorkIqCliProvider(executableResolver: () => exe);
+        var icsProvider = new IcsCalendarProvider(
+            feedConfigResolver: () => settings.IcsFeeds,
+            urlUnprotector: store.UnprotectFeedUrl);
+        var provider = new CompositeCalendarProvider(workIqProvider, icsProvider);
+        using var coordinator = new SyncCoordinator(store, provider, settings, icsProvider);
         var snapshot = coordinator.SyncAsync(forceMetadata: true).GetAwaiter().GetResult();
 
         var joinCount = snapshot.Events.Count(e => !string.IsNullOrWhiteSpace(e.JoinUrl));
         var catCount = snapshot.Events.Count(e => e.Categories.Count > 0);
+        report.AppendLine($"provider={provider.DisplayName}");
         report.AppendLine($"calendars={snapshot.Calendars.Count}");
         report.AppendLine($"categories={snapshot.Categories.Count}");
         report.AppendLine($"events={snapshot.Events.Count}");
