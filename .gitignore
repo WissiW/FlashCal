@@ -1,0 +1,10 @@
+bin/
+obj/
+dist/
+.vs/
+*.user
+*.suo
+*.log
+*.tmp
+TestResults/
+coverage/

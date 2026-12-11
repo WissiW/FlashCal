@@ -1,0 +1,30 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.14.36105.23
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FlashCal.Core", "src\FlashCal.Core\FlashCal.Core.csproj", "{B4C2E110-1A3D-4F55-9A11-7E210F000001}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FlashCal.App", "src\FlashCal.App\FlashCal.App.csproj", "{B4C2E110-1A3D-4F55-9A11-7E210F000002}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FlashCal.Core.Tests", "tests\FlashCal.Core.Tests\FlashCal.Core.Tests.csproj", "{B4C2E110-1A3D-4F55-9A11-7E210F000003}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B4C2E110-1A3D-4F55-9A11-7E210F000001}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000001}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000001}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000001}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000002}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000002}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000002}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000002}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000003}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000003}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000003}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B4C2E110-1A3D-4F55-9A11-7E210F000003}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

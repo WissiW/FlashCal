@@ -1,0 +1,122 @@
+using System.Drawing;
+
+namespace FlashCal.App.Host;
+
+internal sealed class TrayAndHotkeyService : IDisposable
+{
+    private const int HotkeyId = 0xFC01;
+
+    private readonly NotifyIcon _notifyIcon;
+    private readonly HotkeyMessageWindow _hotkeyWindow;
+    private readonly ToolStripMenuItem _toggleItem;
+    private readonly ToolStripMenuItem _syncItem;
+    private readonly ToolStripMenuItem _quitItem;
+
+    public event Action<Point?>? ToggleRequested;
+    public event Action? SyncRequested;
+    public event Action? QuitRequested;
+
+    public TrayAndHotkeyService(Icon appIcon, int hotkeyModifiers, string hotkeyKey, string language)
+    {
+        _toggleItem = new ToolStripMenuItem();
+        _syncItem = new ToolStripMenuItem();
+        _quitItem = new ToolStripMenuItem();
+
+        _toggleItem.Click += (_, _) => ToggleRequested?.Invoke(null);
+        _syncItem.Click += (_, _) => SyncRequested?.Invoke();
+        _quitItem.Click += (_, _) => QuitRequested?.Invoke();
+
+        var menu = new ContextMenuStrip();
+        menu.Items.AddRange([_toggleItem, _syncItem, new ToolStripSeparator(), _quitItem]);
+
+        _notifyIcon = new NotifyIcon
+        {
+            Text = "FlashCal",
+            Icon = (Icon)appIcon.Clone(),
+            ContextMenuStrip = menu,
+            Visible = true
+        };
+
+        _notifyIcon.MouseClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                ToggleRequested?.Invoke(Cursor.Position);
+            }
+        };
+
+        _hotkeyWindow = new HotkeyMessageWindow();
+        _hotkeyWindow.HotkeyPressed += () => ToggleRequested?.Invoke(null);
+
+        UpdateLanguage(language);
+        RegisterHotkey(hotkeyModifiers, hotkeyKey);
+    }
+
+    public void UpdateLanguage(string language)
+    {
+        var isFr = !string.Equals(language, "en", StringComparison.OrdinalIgnoreCase);
+        _toggleItem.Text = isFr ? "Afficher / Masquer FlashCal" : "Show / Hide FlashCal";
+        _syncItem.Text = isFr ? "Actualiser maintenant" : "Refresh now";
+        _quitItem.Text = isFr ? "Quitter FlashCal" : "Quit FlashCal";
+    }
+
+    public bool RegisterHotkey(int modifiers, string keyName)
+    {
+        _ = NativeWin32.UnregisterHotKey(_hotkeyWindow.Handle, HotkeyId);
+
+        if (!Enum.TryParse<Keys>(keyName, ignoreCase: true, out var key))
+        {
+            key = Keys.C;
+        }
+
+        uint mods = (uint)(modifiers <= 0 ? 3 : modifiers); // default Alt+Ctrl
+        return NativeWin32.RegisterHotKey(_hotkeyWindow.Handle, HotkeyId, mods, (uint)key);
+    }
+
+    public static string FormatHotkey(int modifiers, string keyName)
+    {
+        var parts = new List<string>();
+        if ((modifiers & 2) != 0) parts.Add("Ctrl");
+        if ((modifiers & 1) != 0) parts.Add("Alt");
+        if ((modifiers & 4) != 0) parts.Add("Shift");
+        if ((modifiers & 8) != 0) parts.Add("Win");
+        parts.Add(string.IsNullOrWhiteSpace(keyName) ? "C" : keyName.ToUpperInvariant());
+        return string.Join("+", parts);
+    }
+
+    public void ShowBalloon(string title, string message)
+    {
+        _notifyIcon.ShowBalloonTip(5000, title, message, ToolTipIcon.Info);
+    }
+
+    public void Dispose()
+    {
+        _ = NativeWin32.UnregisterHotKey(_hotkeyWindow.Handle, HotkeyId);
+        _hotkeyWindow.DestroyHandle();
+        _notifyIcon.Visible = false;
+        _notifyIcon.ContextMenuStrip?.Dispose();
+        _notifyIcon.Icon?.Dispose();
+        _notifyIcon.Dispose();
+    }
+
+    private sealed class HotkeyMessageWindow : NativeWindow
+    {
+        public event Action? HotkeyPressed;
+
+        public HotkeyMessageWindow()
+        {
+            CreateHandle(new CreateParams());
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == NativeWin32.WM_HOTKEY && m.WParam.ToInt32() == HotkeyId)
+            {
+                HotkeyPressed?.Invoke();
+                return;
+            }
+
+            base.WndProc(ref m);
+        }
+    }
+}
