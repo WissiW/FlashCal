@@ -137,7 +137,11 @@ public sealed class AppSettings
     public string HotkeyKey { get; set; } = "C";
     public bool AutoStart { get; set; } = true;
     public int ReminderLeadMinutes { get; set; } = 10;
-    public int SyncIntervalMinutes { get; set; } = 3;
+    public int SyncIntervalMinutes { get; set; } = 5;
+    public int FullSyncIntervalMinutes { get; set; } = 20;
+    public int WorkdayStartHour { get; set; } = 9;
+    public int WorkdayEndHour { get; set; } = 18;
+    public int MinFreeSlotMinutes { get; set; } = 30;
     public bool IsPinned { get; set; }
     public string? WorkIqPath { get; set; }
     public string? TimeZoneId { get; set; }

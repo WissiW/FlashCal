@@ -95,6 +95,25 @@ public static partial class MeetingLinkResolver
         return fallbackAllowed;
     }
 
+    public static string? GetMeetingProviderName(string? joinUrl)
+    {
+        var safe = SanitizeHttpsUrl(joinUrl);
+        if (safe is null || !Uri.TryCreate(safe, UriKind.Absolute, out var uri))
+        {
+            return null;
+        }
+
+        var host = uri.Host;
+        if (host.Contains("teams.", StringComparison.OrdinalIgnoreCase)) return "Teams";
+        if (string.Equals(host, "meet.google.com", StringComparison.OrdinalIgnoreCase)) return "Meet";
+        if (string.Equals(host, "zoom.us", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".zoom.us", StringComparison.OrdinalIgnoreCase)) return "Zoom";
+        if (string.Equals(host, "webex.com", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".webex.com", StringComparison.OrdinalIgnoreCase)) return "Webex";
+
+        return null;
+    }
+
     public static string? ToTeamsDeepLink(string? httpsJoinUrl)
     {
         var sanitized = SanitizeHttpsUrl(httpsJoinUrl);

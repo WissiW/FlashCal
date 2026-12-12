@@ -44,4 +44,14 @@ public sealed class MeetingLinkResolverTests
         Assert.Equal("https://contoso.zoom.us/j/987654321", extracted);
         Assert.Null(MeetingLinkResolver.ExtractFirstMeetingUrl("See https://evil.example.com/nope"));
     }
+
+    [Fact]
+    public void IdentifiesVideoMeetingProviderNames()
+    {
+        Assert.Equal("Teams", MeetingLinkResolver.GetMeetingProviderName("https://teams.microsoft.com/l/meetup-join/abc"));
+        Assert.Equal("Meet", MeetingLinkResolver.GetMeetingProviderName("https://meet.google.com/abc-defg-hij"));
+        Assert.Equal("Zoom", MeetingLinkResolver.GetMeetingProviderName("https://acme.zoom.us/j/123456"));
+        Assert.Equal("Webex", MeetingLinkResolver.GetMeetingProviderName("https://acme.webex.com/meet/room"));
+        Assert.Null(MeetingLinkResolver.GetMeetingProviderName("https://outlook.office.com/calendar"));
+    }
 }

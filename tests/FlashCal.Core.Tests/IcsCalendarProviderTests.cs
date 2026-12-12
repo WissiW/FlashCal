@@ -75,7 +75,37 @@ public sealed class IcsCalendarProviderTests
         Assert.Null(IcsCalendarProvider.NormalizeFeedUrl("http://insecure.example.com/cal.ics"));
         Assert.Null(IcsCalendarProvider.NormalizeFeedUrl("file:///C:/secret.ics"));
         Assert.Null(IcsCalendarProvider.NormalizeFeedUrl("javascript:alert(1)"));
+        Assert.Null(IcsCalendarProvider.NormalizeFeedUrl("https://localhost/cal.ics"));
+        Assert.Null(IcsCalendarProvider.NormalizeFeedUrl("https://127.0.0.1/cal.ics"));
+        Assert.Null(IcsCalendarProvider.NormalizeFeedUrl("https://169.254.169.254/latest/meta-data/"));
+        Assert.Null(IcsCalendarProvider.NormalizeFeedUrl("https://10.0.0.5/internal.ics"));
+        Assert.Null(IcsCalendarProvider.NormalizeFeedUrl("https://192.168.1.10/cal.ics"));
+        Assert.Null(IcsCalendarProvider.NormalizeFeedUrl("https://user:pass@calendar.google.com/cal.ics"));
         Assert.Null(IcsCalendarProvider.NormalizeFeedUrl(""));
+    }
+
+    [Fact]
+    public async Task BlocksUnsafeHttpDowngradeAndPrivateRedirects()
+    {
+        var handler = new StubHttpHandler(req =>
+        {
+            var resp = new HttpResponseMessage(HttpStatusCode.Found);
+            resp.Headers.Location = req.RequestUri!.AbsoluteUri.Contains("downgrade")
+                ? new Uri("http://calendar.google.com/insecure.ics")
+                : new Uri("https://127.0.0.1/secret.ics");
+            return resp;
+        });
+
+        using var http = new HttpClient(handler);
+        using var provider = new IcsCalendarProvider(() => [], _ => null, http);
+
+        var downgradeRes = await provider.ValidateFeedAsync("https://example.org/downgrade.ics");
+        Assert.False(downgradeRes.Ok);
+        Assert.Contains("unsafe redirect", downgradeRes.Error, StringComparison.OrdinalIgnoreCase);
+
+        var ssrfRes = await provider.ValidateFeedAsync("https://example.org/ssrf.ics");
+        Assert.False(ssrfRes.Ok);
+        Assert.Contains("unsafe redirect", ssrfRes.Error, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

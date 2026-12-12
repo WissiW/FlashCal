@@ -1,0 +1,55 @@
+using FlashCal.Core.Models;
+using FlashCal.Core.Services;
+
+namespace FlashCal.Core.Tests;
+
+public sealed class TrayTooltipFormatterTests
+{
+    [Fact]
+    public void FormatsLiveUpcomingAndClearStatesWithin63CharWin32Limit()
+    {
+        var now = DateTimeOffset.Parse("2026-12-11T13:50:00Z");
+        var tz = TimeZoneInfo.Utc;
+
+        var longTitle = "Extremely Long Executive Architecture Review Meeting With Many Stakeholders Across UKI";
+        var upcoming = MakeEvent("u1", "cal-1", "2026-12-11T14:00:00Z", "2026-12-11T15:00:00Z", longTitle);
+        var tipUp = TrayTooltipFormatter.Format([upcoming], ["cal-1"], now, tz, "fr");
+        Assert.True(tipUp.Length <= TrayTooltipFormatter.MaxWinFormsNotifyIconTextLength);
+        Assert.StartsWith("FlashCal · 14:00 (10m) ", tipUp);
+        Assert.EndsWith("…", tipUp);
+
+        var live = MakeEvent("l1", "cal-1", "2026-12-11T13:30:00Z", "2026-12-11T14:30:00Z", "Weekly Sync");
+        var tipLiveEn = TrayTooltipFormatter.Format([live], ["cal-1"], now, tz, "en");
+        Assert.Equal("FlashCal · Live: Weekly Sync", tipLiveEn);
+
+        var tipClearFr = TrayTooltipFormatter.Format([], ["cal-1"], now, tz, "fr");
+        Assert.Equal("FlashCal · Aucun autre RDV", tipClearFr);
+
+        var tipClearEn = TrayTooltipFormatter.Format([], ["cal-1"], now, tz, "en");
+        Assert.Equal("FlashCal · Clear for today", tipClearEn);
+    }
+
+    private static CalendarEvent MakeEvent(string id, string calId, string startIso, string endIso, string title) =>
+        new(
+            Id: id,
+            CalendarId: calId,
+            SeriesMasterId: null,
+            Title: title,
+            StartUtc: DateTimeOffset.Parse(startIso),
+            EndUtc: DateTimeOffset.Parse(endIso),
+            IsAllDay: false,
+            IsCancelled: false,
+            IsRecurring: false,
+            ShowAs: "busy",
+            ResponseStatus: "accepted",
+            Location: "",
+            OrganizerName: "",
+            OrganizerEmail: "",
+            Attendees: [],
+            Categories: [],
+            ColorPreset: "default",
+            JoinUrl: null,
+            TeamsDeepLink: null,
+            IsOnlineMeeting: false,
+            WebLink: null);
+}

@@ -1,5 +1,7 @@
 using System.Security;
 using FlashCal.Core.Models;
+using FlashCal.Core.Services;
+using Microsoft.Win32;
 using Windows.Data.Xml.Dom;
 using Windows.UI.Notifications;
 
@@ -23,7 +25,31 @@ internal sealed class ToastReminderService : IDisposable
         _getSnapshot = getSnapshot;
         _getSettings = getSettings;
         _fallbackNotify = fallbackNotify;
+        EnsureAumidRegistered();
         _timer = new System.Threading.Timer(_ => CheckReminders(), null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30));
+    }
+
+    public static void EnsureAumidRegistered()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey($@"Software\Classes\AppUserModelId\{AppUserModelId}");
+            if (key is null)
+            {
+                return;
+            }
+
+            key.SetValue("DisplayName", "FlashCal", RegistryValueKind.String);
+            var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "flashcal.ico");
+            if (File.Exists(iconPath))
+            {
+                key.SetValue("IconUri", iconPath, RegistryValueKind.String);
+            }
+        }
+        catch
+        {
+            // Keep reminders functional via tray balloon fallback if registry write is blocked
+        }
     }
 
     private void CheckReminders()
@@ -98,13 +124,19 @@ internal sealed class ToastReminderService : IDisposable
         var localEnd = ev.EndUtc.ToLocalTime();
         var timeLine = $"{localStart:HH:mm} - {localEnd:HH:mm}";
         var subtitle = string.IsNullOrWhiteSpace(ev.Location) ? timeLine : $"{timeLine} | {ev.Location}";
-        var joinText = isFr ? "Rejoindre Teams" : "Join Teams";
-        var joinTarget = ev.TeamsDeepLink ?? ev.JoinUrl;
+        var safeHttps = MeetingLinkResolver.SanitizeHttpsUrl(ev.JoinUrl);
+        var providerName = MeetingLinkResolver.GetMeetingProviderName(safeHttps);
+        var joinText = providerName is not null
+            ? (isFr ? $"Rejoindre {providerName}" : $"Join {providerName}")
+            : (isFr ? "Rejoindre" : "Join");
+        var safeDeep = MeetingLinkResolver.ToTeamsDeepLink(safeHttps);
+        var joinTarget = safeDeep ?? safeHttps;
 
         try
         {
             var safeTitle = SecurityElement.Escape(ev.Title) ?? "Meeting";
             var safeSub = SecurityElement.Escape(subtitle) ?? timeLine;
+            var safeJoinText = SecurityElement.Escape(joinText) ?? "Join";
             var actionXml = string.Empty;
 
             if (!string.IsNullOrWhiteSpace(joinTarget))
@@ -112,7 +144,7 @@ internal sealed class ToastReminderService : IDisposable
                 var safeTarget = SecurityElement.Escape(joinTarget);
                 actionXml = $"""
                     <actions>
-                      <action content="{joinText}" activationType="protocol" arguments="{safeTarget}" />
+                      <action content="{safeJoinText}" activationType="protocol" arguments="{safeTarget}" />
                     </actions>
                 """;
             }

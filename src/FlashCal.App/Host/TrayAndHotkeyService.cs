@@ -11,6 +11,8 @@ internal sealed class TrayAndHotkeyService : IDisposable
     private readonly ToolStripMenuItem _toggleItem;
     private readonly ToolStripMenuItem _syncItem;
     private readonly ToolStripMenuItem _quitItem;
+    private int _currentModifiers;
+    private string _currentKey = "C";
 
     public event Action<Point?>? ToggleRequested;
     public event Action? SyncRequested;
@@ -67,10 +69,55 @@ internal sealed class TrayAndHotkeyService : IDisposable
         if (!Enum.TryParse<Keys>(keyName, ignoreCase: true, out var key))
         {
             key = Keys.C;
+            keyName = "C";
         }
 
         uint mods = (uint)(modifiers <= 0 ? 3 : modifiers); // default Alt+Ctrl
-        return NativeWin32.RegisterHotKey(_hotkeyWindow.Handle, HotkeyId, mods, (uint)key);
+        var ok = NativeWin32.RegisterHotKey(_hotkeyWindow.Handle, HotkeyId, mods, (uint)key);
+        if (ok)
+        {
+            _currentModifiers = (int)mods;
+            _currentKey = keyName.ToUpperInvariant();
+        }
+
+        return ok;
+    }
+
+    public bool TryUpdateHotkey(int modifiers, string keyName)
+    {
+        if (modifiers <= 0 || string.IsNullOrWhiteSpace(keyName) || !Enum.TryParse<Keys>(keyName, ignoreCase: true, out _))
+        {
+            return false;
+        }
+
+        var prevMods = _currentModifiers > 0 ? _currentModifiers : 3;
+        var prevKey = string.IsNullOrWhiteSpace(_currentKey) ? "C" : _currentKey;
+
+        if (RegisterHotkey(modifiers, keyName))
+        {
+            return true;
+        }
+
+        // Restore previous working shortcut if Windows rejected the new combination
+        _ = RegisterHotkey(prevMods, prevKey);
+        return false;
+    }
+
+    public void UpdateTooltip(string tooltipText)
+    {
+        try
+        {
+            var safe = FlashCal.Core.Services.TrayTooltipFormatter.ClampWithEllipsis(
+                string.IsNullOrWhiteSpace(tooltipText) ? "FlashCal" : tooltipText);
+            if (!string.Equals(_notifyIcon.Text, safe, StringComparison.Ordinal))
+            {
+                _notifyIcon.Text = safe;
+            }
+        }
+        catch
+        {
+            // Ignore transient shell icon update issues
+        }
     }
 
     public static string FormatHotkey(int modifiers, string keyName)

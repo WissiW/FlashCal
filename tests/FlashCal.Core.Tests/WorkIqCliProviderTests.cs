@@ -147,5 +147,8 @@ public sealed class WorkIqCliProviderTests
         var raw = "https://graph.microsoft.com/v1.0/me/calendars('AAMk123=')/calendarView?$top=25&$skip=25";
         var normalized = WorkIqCliProvider.NormalizeNextLink(raw);
         Assert.Equal("/me/calendars/AAMk123=/calendarView?$top=25&$skip=25", normalized);
+
+        // External non-Graph hosts are rejected
+        Assert.Null(WorkIqCliProvider.NormalizeNextLink("https://evil.example.com/v1.0/me/events"));
     }
 }

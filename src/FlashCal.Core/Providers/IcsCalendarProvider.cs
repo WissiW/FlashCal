@@ -57,13 +57,13 @@ public sealed class IcsCalendarProvider : ICalendarProvider, IDisposable
             {
                 AutomaticDecompression = DecompressionMethods.All,
                 PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-                MaxAutomaticRedirections = 5
+                AllowAutoRedirect = false
             };
             _httpClient = new HttpClient(handler, disposeHandler: true)
             {
                 Timeout = TimeSpan.FromSeconds(20)
             };
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("FlashCal/1.1");
+            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("FlashCal/1.2");
             _httpClient.DefaultRequestHeaders.Accept.ParseAdd("text/calendar, text/plain;q=0.9, */*;q=0.1");
             _ownsHttpClient = true;
         }
@@ -105,12 +105,71 @@ public sealed class IcsCalendarProvider : ICalendarProvider, IDisposable
             return null;
         }
 
-        if (string.IsNullOrWhiteSpace(uri.Host))
+        if (string.IsNullOrWhiteSpace(uri.Host) || !string.IsNullOrEmpty(uri.UserInfo))
+        {
+            return null;
+        }
+
+        if (IsDisallowedPrivateOrLoopbackHost(uri))
         {
             return null;
         }
 
         return uri.AbsoluteUri;
+    }
+
+    private static bool IsDisallowedPrivateOrLoopbackHost(Uri uri)
+    {
+        if (uri.IsLoopback)
+        {
+            return true;
+        }
+
+        var host = uri.Host.Trim('[', ']');
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            if (IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast)
+            {
+                return true;
+            }
+
+            if (ip.IsIPv4MappedToIPv6)
+            {
+                ip = ip.MapToIPv4();
+            }
+
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                var b = ip.GetAddressBytes();
+                if (b[0] == 10
+                    || b[0] == 127
+                    || b[0] == 0
+                    || (b[0] == 169 && b[1] == 254)
+                    || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+                    || (b[0] == 192 && b[1] == 168))
+                {
+                    return true;
+                }
+            }
+            else if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+            {
+                var b = ip.GetAddressBytes();
+                // Unique local IPv6 (fc00::/7)
+                if ((b[0] & 0xFE) == 0xFC)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     public Task<bool> IsAvailableAsync(CancellationToken ct = default)
@@ -314,76 +373,125 @@ public sealed class IcsCalendarProvider : ICalendarProvider, IDisposable
             cached = entry;
         }
 
-        using var req = new HttpRequestMessage(HttpMethod.Get, normalizedUrl);
-        if (cached is not null)
+        var currentUrl = normalizedUrl;
+        HttpResponseMessage? resp = null;
+
+        try
         {
-            if (!string.IsNullOrWhiteSpace(cached.ETag) && EntityTagHeaderValue.TryParse(cached.ETag, out var etag))
+            const int maxRedirects = 5;
+            for (int hop = 0; hop <= maxRedirects; hop++)
             {
-                req.Headers.IfNoneMatch.Add(etag);
-            }
+                using var req = new HttpRequestMessage(HttpMethod.Get, currentUrl);
+                if (hop == 0 && cached is not null)
+                {
+                    if (!string.IsNullOrWhiteSpace(cached.ETag) && EntityTagHeaderValue.TryParse(cached.ETag, out var etag))
+                    {
+                        req.Headers.IfNoneMatch.Add(etag);
+                    }
 
-            if (cached.LastModified.HasValue)
-            {
-                req.Headers.IfModifiedSince = cached.LastModified.Value;
-            }
-        }
+                    if (cached.LastModified.HasValue)
+                    {
+                        req.Headers.IfModifiedSince = cached.LastModified.Value;
+                    }
+                }
 
-        using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
 
-        if (resp.StatusCode == HttpStatusCode.NotModified && cached is not null)
-        {
-            return cached.RawContent;
-        }
+                if (resp.StatusCode is HttpStatusCode.MovedPermanently
+                    or HttpStatusCode.Found
+                    or HttpStatusCode.SeeOther
+                    or HttpStatusCode.TemporaryRedirect
+                    or HttpStatusCode.PermanentRedirect)
+                {
+                    var loc = resp.Headers.Location;
+                    resp.Dispose();
+                    resp = null;
 
-        if (!resp.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException($"HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase ?? "error"}) from {hostHint}.");
-        }
+                    if (loc is null || hop == maxRedirects)
+                    {
+                        throw new InvalidOperationException($"Too many or invalid redirects from {hostHint}.");
+                    }
 
-        if (resp.Content.Headers.ContentLength is long declaredLen && declaredLen > MaxFeedBytes)
-        {
-            throw new InvalidOperationException("Calendar feed exceeds the 10 MB size limit.");
-        }
+                    var resolved = loc.IsAbsoluteUri
+                        ? loc.AbsoluteUri
+                        : new Uri(new Uri(currentUrl), loc).AbsoluteUri;
+                    var safeNext = NormalizeFeedUrl(resolved);
+                    if (safeNext is null)
+                    {
+                        throw new InvalidOperationException($"Blocked unsafe redirect from {hostHint}.");
+                    }
 
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var ms = new MemoryStream();
-        var buffer = new byte[16384];
-        int total = 0;
-        while (true)
-        {
-            var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
-            if (read <= 0)
-            {
+                    currentUrl = safeNext;
+                    continue;
+                }
+
                 break;
             }
 
-            total += read;
-            if (total > MaxFeedBytes)
+            if (resp is null)
+            {
+                throw new InvalidOperationException($"No response received from {hostHint}.");
+            }
+
+            if (resp.StatusCode == HttpStatusCode.NotModified && cached is not null)
+            {
+                return cached.RawContent;
+            }
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                throw new InvalidOperationException($"HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase ?? "error"}) from {hostHint}.");
+            }
+
+            if (resp.Content.Headers.ContentLength is long declaredLen && declaredLen > MaxFeedBytes)
             {
                 throw new InvalidOperationException("Calendar feed exceeds the 10 MB size limit.");
             }
 
-            ms.Write(buffer, 0, read);
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var ms = new MemoryStream();
+            var buffer = new byte[16384];
+            int total = 0;
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                total += read;
+                if (total > MaxFeedBytes)
+                {
+                    throw new InvalidOperationException("Calendar feed exceeds the 10 MB size limit.");
+                }
+
+                ms.Write(buffer, 0, read);
+            }
+
+            var encoding = ResolveCharset(resp.Content.Headers.ContentType?.CharSet);
+            var text = encoding.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+
+            if (!text.Contains("BEGIN:VCALENDAR", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("URL did not return a valid iCalendar (.ics) feed.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(feedId))
+            {
+                _httpCache[feedId] = new CachedFeedEntry(
+                    urlHash,
+                    resp.Headers.ETag?.ToString(),
+                    resp.Content.Headers.LastModified,
+                    text);
+            }
+
+            return text;
         }
-
-        var encoding = ResolveCharset(resp.Content.Headers.ContentType?.CharSet);
-        var text = encoding.GetString(ms.GetBuffer(), 0, (int)ms.Length);
-
-        if (!text.Contains("BEGIN:VCALENDAR", StringComparison.OrdinalIgnoreCase))
+        finally
         {
-            throw new InvalidOperationException("URL did not return a valid iCalendar (.ics) feed.");
+            resp?.Dispose();
         }
-
-        if (!string.IsNullOrWhiteSpace(feedId))
-        {
-            _httpCache[feedId] = new CachedFeedEntry(
-                urlHash,
-                resp.Headers.ETag?.ToString(),
-                resp.Content.Headers.LastModified,
-                text);
-        }
-
-        return text;
     }
 
     public static IcalCalendar ParseCalendar(string icsText)

@@ -1,0 +1,31 @@
+{
+    "version": "1.2.0",
+    "description": "Fast, compact Windows 11 taskbar calendar flyout for Microsoft 365 and live ICS feeds",
+    "homepage": "https://github.com/WissiW/FlashCal",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/WissiW/FlashCal/releases/download/v1.2.0/FlashCal-win-x64.zip"
+        },
+        "arm64": {
+            "url": "https://github.com/WissiW/FlashCal/releases/download/v1.2.0/FlashCal-win-arm64.zip"
+        }
+    },
+    "shortcuts": [
+        [
+            "FlashCal.exe",
+            "FlashCal"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/WissiW/FlashCal/releases/download/v$version/FlashCal-win-x64.zip"
+            },
+            "arm64": {
+                "url": "https://github.com/WissiW/FlashCal/releases/download/v$version/FlashCal-win-arm64.zip"
+            }
+        }
+    }
+}

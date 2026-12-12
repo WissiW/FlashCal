@@ -51,6 +51,18 @@ internal static class ExternalLauncher
         return true;
     }
 
+    public static bool OpenReleaseUrl(string? rawUrl)
+    {
+        var safe = UpdateChecker.SanitizeReleaseUrl(rawUrl);
+        if (string.IsNullOrWhiteSpace(safe))
+        {
+            return false;
+        }
+
+        LaunchUri(safe);
+        return true;
+    }
+
     private static void LaunchUri(string uri)
     {
         Process.Start(new ProcessStartInfo

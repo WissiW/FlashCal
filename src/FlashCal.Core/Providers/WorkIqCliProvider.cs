@@ -133,10 +133,25 @@ public static class WorkIqLocator
             foreach (var name in new[] { "workiq.exe", "workiq.cmd" })
             {
                 var full = Path.Combine(trimmed, name);
-                if (File.Exists(full))
+                if (!File.Exists(full))
                 {
-                    return full;
+                    continue;
                 }
+
+                if (name.Equals("workiq.cmd", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Prefer native PE workiq.exe over .cmd wrapper to avoid cmd.exe metacharacter parsing
+                    foreach (var ad in new[] { archDir, altArchDir })
+                    {
+                        var nativeExe = Path.Combine(trimmed, "node_modules", "@microsoft", "workiq", "bin", ad, "workiq.exe");
+                        if (File.Exists(nativeExe))
+                        {
+                            return nativeExe;
+                        }
+                    }
+                }
+
+                return full;
             }
         }
 
@@ -427,9 +442,21 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
             return null;
         }
 
-        var path = rawNext.StartsWith(GraphPrefix, StringComparison.OrdinalIgnoreCase)
-            ? rawNext[GraphPrefix.Length..]
-            : rawNext;
+        var trimmed = rawNext.Trim();
+        string path;
+        if (trimmed.StartsWith(GraphPrefix + "/", StringComparison.OrdinalIgnoreCase))
+        {
+            path = trimmed[GraphPrefix.Length..];
+        }
+        else if (trimmed.StartsWith('/'))
+        {
+            path = trimmed;
+        }
+        else
+        {
+            // Reject unexpected external nextLink hosts
+            return null;
+        }
 
         // Work IQ gateway expects slash key syntax (/me/calendars/{id}/...) rather than OData paren syntax (/me/calendars('{id}')/...)
         path = CalendarParenRegex().Replace(path, "/calendars/$1/");
@@ -531,6 +558,11 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
         {
             foreach (var c in catEl.EnumerateArray())
             {
+                if (c.ValueKind != JsonValueKind.String)
+                {
+                    continue;
+                }
+
                 var name = c.GetString();
                 if (!string.IsNullOrWhiteSpace(name))
                 {
@@ -670,7 +702,11 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
         var tzName = GetString(dtObj, "timeZone") ?? "UTC";
         var normalized = raw.Length >= 19 ? raw[..19] : raw;
 
-        if (!DateTime.TryParse(normalized, null, System.Globalization.DateTimeStyles.None, out var dt))
+        if (!DateTime.TryParse(
+                normalized,
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None,
+                out var dt))
         {
             return false;
         }

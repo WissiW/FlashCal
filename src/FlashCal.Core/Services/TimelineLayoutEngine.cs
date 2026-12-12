@@ -13,7 +13,17 @@ public static class TimelineLayoutEngine
         bool includeDeclined = true)
     {
         var dayStartLocal = new DateTime(date.Year, date.Month, date.Day, 0, 0, 0, DateTimeKind.Unspecified);
-        var dayEndLocal = dayStartLocal.AddDays(1);
+        if (timeZone.IsInvalidTime(dayStartLocal))
+        {
+            dayStartLocal = dayStartLocal.AddHours(1);
+        }
+
+        var dayEndLocal = dayStartLocal.Date.AddDays(1);
+        if (timeZone.IsInvalidTime(dayEndLocal))
+        {
+            dayEndLocal = dayEndLocal.AddHours(1);
+        }
+
         var dayStartUtc = new DateTimeOffset(dayStartLocal, timeZone.GetUtcOffset(dayStartLocal)).ToUniversalTime();
         var dayEndUtc = new DateTimeOffset(dayEndLocal, timeZone.GetUtcOffset(dayEndLocal)).ToUniversalTime();
 

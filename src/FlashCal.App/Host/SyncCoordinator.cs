@@ -1,8 +1,16 @@
 using FlashCal.Core.Models;
 using FlashCal.Core.Providers;
+using FlashCal.Core.Services;
 using FlashCal.Core.Storage;
+using Microsoft.Win32;
 
 namespace FlashCal.App.Host;
+
+internal enum SyncScope
+{
+    Fast,
+    Full
+}
 
 internal sealed class SyncCoordinator : IDisposable
 {
@@ -10,9 +18,12 @@ internal sealed class SyncCoordinator : IDisposable
     private readonly ICalendarProvider _provider;
     private readonly IcsCalendarProvider? _icsProvider;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
+    private readonly object _settingsLock = new();
     private readonly CancellationTokenSource _cts = new();
     private System.Threading.Timer? _periodicTimer;
     private DateTimeOffset _lastMetadataSyncUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastFullSyncUtc = DateTimeOffset.MinValue;
+    private bool _powerHooked;
 
     public AppSettings Settings { get; private set; }
     public SyncSnapshot Snapshot { get; private set; }
@@ -38,15 +49,74 @@ internal sealed class SyncCoordinator : IDisposable
 
     public void StartBackgroundSchedule()
     {
-        var interval = TimeSpan.FromMinutes(Math.Clamp(Settings.SyncIntervalMinutes, 1, 60));
+        var interval = TimeSpan.FromMinutes(Math.Clamp(Settings.SyncIntervalMinutes, 3, 60));
         _periodicTimer = new System.Threading.Timer(
-            _ => _ = SyncAsync(forceMetadata: false),
+            _ => _ = SyncScheduledAsync(),
             null,
             TimeSpan.FromSeconds(1),
             interval);
+
+        if (!_powerHooked)
+        {
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            _powerHooked = true;
+        }
     }
 
-    public async Task<SyncSnapshot> SyncAsync(bool forceMetadata = true, CancellationToken ct = default)
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode != PowerModes.Resume)
+        {
+            return;
+        }
+
+        // Wait briefly for network interfaces to reconnect after Modern Standby / sleep
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3), _cts.Token).ConfigureAwait(false);
+                await SyncAsync(forceMetadata: false, scope: SyncScope.Fast, ct: _cts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignore cancellation or transient wake errors
+            }
+        });
+    }
+
+    private Task SyncScheduledAsync()
+    {
+        var fullInterval = Math.Clamp(Settings.FullSyncIntervalMinutes, 10, 120);
+        var needsFull = _lastFullSyncUtc == DateTimeOffset.MinValue
+            || Snapshot.Calendars.Count == 0
+            || (DateTimeOffset.UtcNow - _lastFullSyncUtc).TotalMinutes >= fullInterval;
+
+        return SyncAsync(
+            forceMetadata: needsFull,
+            scope: needsFull ? SyncScope.Full : SyncScope.Fast);
+    }
+
+    public Task SyncIfStaleAsync(int maxAgeMinutes = 2)
+    {
+        if (IsSyncing)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (Snapshot.SyncedAtUtc == DateTimeOffset.MinValue
+            || (DateTimeOffset.UtcNow - Snapshot.SyncedAtUtc).TotalMinutes >= maxAgeMinutes)
+        {
+            return SyncAsync(forceMetadata: false, scope: SyncScope.Fast);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public async Task<SyncSnapshot> SyncAsync(
+        bool forceMetadata = true,
+        SyncScope? scope = null,
+        CancellationToken ct = default)
     {
         if (!await _syncLock.WaitAsync(0, ct).ConfigureAwait(false))
         {
@@ -75,12 +145,14 @@ internal sealed class SyncCoordinator : IDisposable
                 return Snapshot;
             }
 
+            var effectiveScope = scope ?? (forceMetadata ? SyncScope.Full : SyncScope.Fast);
             var calendars = Snapshot.Calendars;
             var categories = Snapshot.Categories;
             var metadataWarnings = new List<string>();
 
             if (forceMetadata || calendars.Count == 0 || (DateTimeOffset.UtcNow - _lastMetadataSyncUtc).TotalMinutes >= 30)
             {
+                effectiveScope = SyncScope.Full;
                 calendars = await _provider.GetCalendarsAsync(token).ConfigureAwait(false);
                 if (_provider is CompositeCalendarProvider compMeta && compMeta.LastWarnings.Count > 0)
                 {
@@ -90,38 +162,52 @@ internal sealed class SyncCoordinator : IDisposable
                 categories = await _provider.GetCategoriesAsync(token).ConfigureAwait(false);
                 _lastMetadataSyncUtc = DateTimeOffset.UtcNow;
 
-                var validCalIds = calendars.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
-                var cleanedEnabled = Settings.EnabledCalendarIds
-                    .Where(validCalIds.Contains)
-                    .Distinct(StringComparer.Ordinal)
-                    .ToList();
-
-                if (cleanedEnabled.Count == 0 && calendars.Count > 0)
+                // Only prune missing calendar IDs when all active providers reported metadata cleanly
+                if (metadataWarnings.Count == 0)
                 {
-                    var def = calendars.FirstOrDefault(c => c.IsDefault);
-                    if (def is not null)
+                    var validCalIds = calendars.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
+                    List<string> cleanedEnabled;
+                    bool changed;
+                    lock (_settingsLock)
                     {
-                        cleanedEnabled.Add(def.Id);
-                    }
+                        cleanedEnabled = Settings.EnabledCalendarIds
+                            .Where(validCalIds.Contains)
+                            .Distinct(StringComparer.Ordinal)
+                            .ToList();
 
-                    foreach (var icsCal in calendars.Where(c => IcsCalendarProvider.IsIcsCalendarId(c.Id)))
-                    {
-                        if (!cleanedEnabled.Contains(icsCal.Id, StringComparer.Ordinal))
+                        if (cleanedEnabled.Count == 0 && calendars.Count > 0)
                         {
-                            cleanedEnabled.Add(icsCal.Id);
+                            var def = calendars.FirstOrDefault(c => c.IsDefault);
+                            if (def is not null)
+                            {
+                                cleanedEnabled.Add(def.Id);
+                            }
+
+                            foreach (var icsCal in calendars.Where(c => IcsCalendarProvider.IsIcsCalendarId(c.Id)))
+                            {
+                                if (!cleanedEnabled.Contains(icsCal.Id, StringComparer.Ordinal))
+                                {
+                                    cleanedEnabled.Add(icsCal.Id);
+                                }
+                            }
+
+                            if (cleanedEnabled.Count == 0)
+                            {
+                                cleanedEnabled.Add(calendars[0].Id);
+                            }
+                        }
+
+                        changed = !cleanedEnabled.SequenceEqual(Settings.EnabledCalendarIds, StringComparer.Ordinal);
+                        if (changed)
+                        {
+                            Settings.EnabledCalendarIds = cleanedEnabled;
                         }
                     }
 
-                    if (cleanedEnabled.Count == 0)
+                    if (changed)
                     {
-                        cleanedEnabled.Add(calendars[0].Id);
+                        await _store.SaveSettingsAsync(Settings, token).ConfigureAwait(false);
                     }
-                }
-
-                if (!cleanedEnabled.SequenceEqual(Settings.EnabledCalendarIds, StringComparer.Ordinal))
-                {
-                    Settings.EnabledCalendarIds = cleanedEnabled;
-                    await _store.SaveSettingsAsync(Settings, token).ConfigureAwait(false);
                 }
             }
 
@@ -130,16 +216,37 @@ internal sealed class SyncCoordinator : IDisposable
                 c => c.ColorPreset,
                 StringComparer.OrdinalIgnoreCase);
 
-            var targetCalIds = Settings.EnabledCalendarIds.Count > 0
-                ? Settings.EnabledCalendarIds
+            var enabledSnapshot = GetEnabledCalendarIdsSnapshot();
+            var targetCalIds = enabledSnapshot.Count > 0
+                ? enabledSnapshot
                 : calendars.Where(c => c.IsDefault || IcsCalendarProvider.IsIcsCalendarId(c.Id)).Select(c => c.Id).ToList();
 
             var nowUtc = DateTimeOffset.UtcNow;
-            var windowStart = new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(-7), TimeSpan.Zero);
-            var windowEnd = new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(35), TimeSpan.Zero);
+            var windowStart = effectiveScope == SyncScope.Fast
+                ? new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(-1), TimeSpan.Zero)
+                : new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(-7), TimeSpan.Zero);
+            var windowEnd = effectiveScope == SyncScope.Fast
+                ? new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(4), TimeSpan.Zero)
+                : new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(35), TimeSpan.Zero);
 
-            var events = await _provider.GetEventsAsync(windowStart, windowEnd, targetCalIds, catMap, token)
+            var freshEvents = await _provider.GetEventsAsync(windowStart, windowEnd, targetCalIds, catMap, token)
                 .ConfigureAwait(false);
+
+            IReadOnlyList<CalendarEvent> finalEvents;
+            if (effectiveScope == SyncScope.Fast && Snapshot.Events.Count > 0)
+            {
+                finalEvents = EventWindowMerger.MergeWindow(
+                    Snapshot.Events,
+                    freshEvents,
+                    windowStart,
+                    windowEnd,
+                    targetCalIds);
+            }
+            else
+            {
+                finalEvents = freshEvents;
+                _lastFullSyncUtc = DateTimeOffset.UtcNow;
+            }
 
             var warnings = new List<string>(metadataWarnings);
             if (_provider is CompositeCalendarProvider compEvents && compEvents.LastWarnings.Count > 0)
@@ -159,7 +266,7 @@ internal sealed class SyncCoordinator : IDisposable
                 DateTimeOffset.UtcNow,
                 calendars,
                 categories,
-                events,
+                finalEvents,
                 LastError: lastErr);
 
             await _store.SaveCacheAsync(Snapshot, token).ConfigureAwait(false);
@@ -184,11 +291,34 @@ internal sealed class SyncCoordinator : IDisposable
         }
     }
 
-    public async Task SaveSettingsAsync(Action<AppSettings> mutate)
+    public IReadOnlyList<IcsFeedConfig> GetIcsFeedsSnapshot()
     {
-        mutate(Settings);
+        lock (_settingsLock)
+        {
+            return (Settings.IcsFeeds ?? []).ToList();
+        }
+    }
+
+    public List<string> GetEnabledCalendarIdsSnapshot()
+    {
+        lock (_settingsLock)
+        {
+            return (Settings.EnabledCalendarIds ?? []).ToList();
+        }
+    }
+
+    public async Task SaveSettingsAsync(Action<AppSettings> mutate, bool notifyStateChanged = true)
+    {
+        lock (_settingsLock)
+        {
+            mutate(Settings);
+        }
+
         await _store.SaveSettingsAsync(Settings, _cts.Token).ConfigureAwait(false);
-        StateChanged?.Invoke();
+        if (notifyStateChanged)
+        {
+            StateChanged?.Invoke();
+        }
     }
 
     public async Task SetEnabledCalendarsAsync(IReadOnlyList<string> calendarIds)
@@ -199,14 +329,20 @@ internal sealed class SyncCoordinator : IDisposable
             return;
         }
 
-        Settings.EnabledCalendarIds = clean;
+        lock (_settingsLock)
+        {
+            Settings.EnabledCalendarIds = clean;
+        }
+
         await _store.SaveSettingsAsync(Settings, _cts.Token).ConfigureAwait(false);
         StateChanged?.Invoke();
-        _ = SyncAsync(forceMetadata: false);
+        // Use Full scope so newly enabled secondary calendars populate the full 42-day view
+        _ = SyncAsync(forceMetadata: false, scope: SyncScope.Full);
     }
 
-    public async Task RespondToEventAsync(string eventId, RsvpAction action)
+    public async Task<(bool Ok, string? Error)> RespondToEventAsync(string eventId, RsvpAction action)
     {
+        var previousSnapshot = Snapshot;
         // Optimistic local state update
         var newResp = action switch
         {
@@ -223,8 +359,20 @@ internal sealed class SyncCoordinator : IDisposable
         await _store.SaveCacheAsync(Snapshot, _cts.Token).ConfigureAwait(false);
         StateChanged?.Invoke();
 
-        await _provider.RespondToEventAsync(eventId, action, sendResponse: true, _cts.Token).ConfigureAwait(false);
-        _ = SyncAsync(forceMetadata: false);
+        try
+        {
+            await _provider.RespondToEventAsync(eventId, action, sendResponse: true, _cts.Token).ConfigureAwait(false);
+            _ = SyncAsync(forceMetadata: false, scope: SyncScope.Fast);
+            return (true, null);
+        }
+        catch (Exception ex)
+        {
+            // Revert optimistic state on failure
+            Snapshot = previousSnapshot;
+            await _store.SaveCacheAsync(Snapshot, _cts.Token).ConfigureAwait(false);
+            StateChanged?.Invoke();
+            return (false, ex.Message);
+        }
     }
 
     public async Task<(bool Ok, string? Error)> CreateEventAsync(CreateEventRequest request)
@@ -253,7 +401,7 @@ internal sealed class SyncCoordinator : IDisposable
 
     public IReadOnlyList<IcsFeedSummary> GetIcsFeedSummaries()
     {
-        var feeds = Settings.IcsFeeds ?? [];
+        var feeds = GetIcsFeedsSnapshot();
         var errors = _icsProvider?.FeedErrors;
         var list = new List<IcsFeedSummary>(feeds.Count);
 
@@ -295,7 +443,7 @@ internal sealed class SyncCoordinator : IDisposable
             return (false, null, 0, validation.Error ?? "Could not load ICS calendar.");
         }
 
-        var existingUrls = Settings.IcsFeeds
+        var existingUrls = GetIcsFeedsSnapshot()
             .Select(f => IcsCalendarProvider.NormalizeFeedUrl(_store.UnprotectFeedUrl(f)))
             .Where(u => !string.IsNullOrWhiteSpace(u))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -326,17 +474,33 @@ internal sealed class SyncCoordinator : IDisposable
             Enabled = true
         };
 
-        Settings.IcsFeeds.Add(config);
-        if (!Settings.EnabledCalendarIds.Contains(id, StringComparer.Ordinal))
+        lock (_settingsLock)
         {
-            Settings.EnabledCalendarIds.Add(id);
+            Settings.IcsFeeds.Add(config);
+            if (!Settings.EnabledCalendarIds.Contains(id, StringComparer.Ordinal))
+            {
+                Settings.EnabledCalendarIds.Add(id);
+            }
         }
 
         await _store.SaveSettingsAsync(Settings, _cts.Token).ConfigureAwait(false);
-        StateChanged?.Invoke();
 
-        // Sync immediately so the new feed's events appear right away
-        _ = SyncAsync(forceMetadata: true);
+        // Immediately surface the new ICS calendar and its events without waiting for a full Work IQ cycle
+        var nowUtc = DateTimeOffset.UtcNow;
+        var winStart = new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(-7), TimeSpan.Zero);
+        var winEnd = new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(35), TimeSpan.Zero);
+        var icsCal = new CalendarSourceInfo(id, finalName, IsDefault: false, CanEdit: false, ColorToken: preset, ProviderId: "ics");
+        var icsEvents = await _icsProvider.GetEventsAsync(winStart, winEnd, [id], null, _cts.Token).ConfigureAwait(false);
+
+        Snapshot = Snapshot with
+        {
+            SyncedAtUtc = DateTimeOffset.UtcNow,
+            Calendars = Snapshot.Calendars.Where(c => !string.Equals(c.Id, id, StringComparison.Ordinal)).Append(icsCal).ToList(),
+            Events = EventWindowMerger.MergeWindow(Snapshot.Events, icsEvents, winStart, winEnd, [id])
+        };
+
+        await _store.SaveCacheAsync(Snapshot, _cts.Token).ConfigureAwait(false);
+        StateChanged?.Invoke();
 
         var summary = new IcsFeedSummary(
             id,
@@ -351,53 +515,89 @@ internal sealed class SyncCoordinator : IDisposable
 
     public async Task UpdateIcsFeedAsync(string feedId, string? name, string? colorPreset, bool? enabled)
     {
-        var feed = Settings.IcsFeeds.FirstOrDefault(f => string.Equals(f.Id, feedId, StringComparison.Ordinal));
-        if (feed is null)
-        {
-            return;
-        }
+        IcsFeedConfig? feed;
+        string updatedName;
+        string updatedPreset;
+        bool updatedEnabled;
 
-        if (!string.IsNullOrWhiteSpace(name))
+        lock (_settingsLock)
         {
-            var trimmed = name.Trim();
-            feed.Name = trimmed.Length > 60 ? trimmed[..60].Trim() : trimmed;
-        }
-
-        if (!string.IsNullOrWhiteSpace(colorPreset))
-        {
-            feed.ColorPreset = colorPreset.Trim();
-        }
-
-        if (enabled.HasValue)
-        {
-            feed.Enabled = enabled.Value;
-            if (enabled.Value)
+            feed = Settings.IcsFeeds.FirstOrDefault(f => string.Equals(f.Id, feedId, StringComparison.Ordinal));
+            if (feed is null)
             {
-                if (!Settings.EnabledCalendarIds.Contains(feed.Id, StringComparer.Ordinal))
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                var trimmed = name.Trim();
+                feed.Name = trimmed.Length > 60 ? trimmed[..60].Trim() : trimmed;
+            }
+
+            if (!string.IsNullOrWhiteSpace(colorPreset))
+            {
+                feed.ColorPreset = colorPreset.Trim();
+            }
+
+            if (enabled.HasValue)
+            {
+                feed.Enabled = enabled.Value;
+                if (enabled.Value)
                 {
-                    Settings.EnabledCalendarIds.Add(feed.Id);
+                    if (!Settings.EnabledCalendarIds.Contains(feed.Id, StringComparer.Ordinal))
+                    {
+                        Settings.EnabledCalendarIds.Add(feed.Id);
+                    }
+                }
+                else
+                {
+                    Settings.EnabledCalendarIds.RemoveAll(id => string.Equals(id, feed.Id, StringComparison.Ordinal));
                 }
             }
-            else
-            {
-                Settings.EnabledCalendarIds.RemoveAll(id => string.Equals(id, feed.Id, StringComparison.Ordinal));
-            }
+
+            updatedName = feed.Name;
+            updatedPreset = feed.ColorPreset;
+            updatedEnabled = feed.Enabled;
         }
 
         await _store.SaveSettingsAsync(Settings, _cts.Token).ConfigureAwait(false);
+
+        // Reflect rename / color change / disable immediately in the cached snapshot
+        var updatedCals = Snapshot.Calendars
+            .Select(c => string.Equals(c.Id, feedId, StringComparison.Ordinal)
+                ? c with { Name = updatedName, ColorToken = updatedPreset }
+                : c)
+            .ToList();
+        var updatedEvents = Snapshot.Events
+            .Where(e => updatedEnabled || !string.Equals(e.CalendarId, feedId, StringComparison.Ordinal))
+            .Select(e => string.Equals(e.CalendarId, feedId, StringComparison.Ordinal)
+                ? e with { ColorPreset = updatedPreset }
+                : e)
+            .ToList();
+
+        Snapshot = Snapshot with
+        {
+            Calendars = updatedCals,
+            Events = updatedEvents
+        };
+        await _store.SaveCacheAsync(Snapshot, _cts.Token).ConfigureAwait(false);
         StateChanged?.Invoke();
-        _ = SyncAsync(forceMetadata: true);
     }
 
     public async Task RemoveIcsFeedAsync(string feedId)
     {
-        var removed = Settings.IcsFeeds.RemoveAll(f => string.Equals(f.Id, feedId, StringComparison.Ordinal));
-        if (removed == 0)
+        int removed;
+        lock (_settingsLock)
         {
-            return;
+            removed = Settings.IcsFeeds.RemoveAll(f => string.Equals(f.Id, feedId, StringComparison.Ordinal));
+            if (removed == 0)
+            {
+                return;
+            }
+
+            Settings.EnabledCalendarIds.RemoveAll(id => string.Equals(id, feedId, StringComparison.Ordinal));
         }
 
-        Settings.EnabledCalendarIds.RemoveAll(id => string.Equals(id, feedId, StringComparison.Ordinal));
         _icsProvider?.ClearFeedCache(feedId);
 
         // Immediately drop cached events and calendar entry for responsive UX
@@ -415,6 +615,12 @@ internal sealed class SyncCoordinator : IDisposable
 
     public void Dispose()
     {
+        if (_powerHooked)
+        {
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            _powerHooked = false;
+        }
+
         _cts.Cancel();
         _periodicTimer?.Dispose();
         _syncLock.Dispose();

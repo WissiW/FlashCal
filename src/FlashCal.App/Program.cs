@@ -4,6 +4,7 @@ using System.IO.Pipes;
 using System.Text;
 using FlashCal.App.Host;
 using FlashCal.Core.Providers;
+using FlashCal.Core.Services;
 using FlashCal.Core.Storage;
 
 namespace FlashCal.App;
@@ -36,14 +37,16 @@ internal static class Program
 
         var store = new LocalCacheStore();
         var initialSettings = store.LoadSettings();
+        SyncCoordinator? coordinatorRef = null;
         var workIqProvider = new WorkIqCliProvider(
             executableResolver: () => WorkIqLocator.FindExecutable(initialSettings.WorkIqPath));
         var icsProvider = new IcsCalendarProvider(
-            feedConfigResolver: () => initialSettings.IcsFeeds,
+            feedConfigResolver: () => coordinatorRef?.GetIcsFeedsSnapshot() ?? initialSettings.IcsFeeds.ToList(),
             urlUnprotector: store.UnprotectFeedUrl);
         var provider = new CompositeCalendarProvider(workIqProvider, icsProvider);
 
         using var coordinator = new SyncCoordinator(store, provider, initialSettings, icsProvider);
+        coordinatorRef = coordinator;
         AutoStartManager.Apply(coordinator.Settings.AutoStart);
 
         using var appIcon = LoadAppIcon();
@@ -73,6 +76,44 @@ internal static class Program
             () => coordinator.Snapshot,
             () => coordinator.Settings,
             (title, msg) => trayService.ShowBalloon(title, msg));
+
+        void RefreshTrayTooltip()
+        {
+            try
+            {
+                var tip = TrayTooltipFormatter.Format(
+                    coordinator.Snapshot.Events,
+                    coordinator.GetEnabledCalendarIdsSnapshot(),
+                    DateTimeOffset.UtcNow,
+                    TimeZoneInfo.Local,
+                    coordinator.Settings.Language);
+                if (!window.IsDisposed && window.IsHandleCreated)
+                {
+                    window.BeginInvoke(() =>
+                    {
+                        if (!window.IsDisposed)
+                        {
+                            trayService.UpdateTooltip(tip);
+                        }
+                    });
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                // Window closed while timer tick fired
+            }
+            catch (InvalidOperationException)
+            {
+                // Handle torn down during shutdown
+            }
+        }
+
+        coordinator.StateChanged += RefreshTrayTooltip;
+        using var tooltipTimer = new System.Threading.Timer(
+            _ => RefreshTrayTooltip(),
+            null,
+            TimeSpan.FromSeconds(5),
+            TimeSpan.FromSeconds(60));
 
         StartPipeListener(window, pipeCts.Token);
 

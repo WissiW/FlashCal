@@ -25,6 +25,13 @@
       </div>
 
       <div class="topbar-actions">
+        <button class="icon-btn" id="freeSlotsBtn" type="button" aria-haspopup="true" aria-expanded="false">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M12 7v5l3 2"/>
+          </svg>
+        </button>
+
         <button class="icon-btn" id="calendarsBtn" type="button" aria-haspopup="true" aria-expanded="false">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 2L2 7l10 5 10-5-10-5z"/>
@@ -177,6 +184,41 @@
       <div class="month-grid" id="monthGrid"></div>
     </div>
 
+    <!-- Free Slots popover -->
+    <div class="popover slots-popover" id="freeSlotsPopover" hidden role="dialog" aria-modal="false">
+      <div class="popover-head-row">
+        <span class="popover-title" id="freeSlotsTitle"></span>
+        <div class="segmented small">
+          <button class="seg-btn active" id="slotModeDayBtn" type="button"></button>
+          <button class="seg-btn" id="slotModeWeekBtn" type="button"></button>
+        </div>
+      </div>
+
+      <div class="setting-group">
+        <span class="setting-label" id="workHoursLabel"></span>
+        <div class="hours-range">
+          <select class="compact-select" id="workStartSelect" aria-label="Start hour">
+            <option value="7">07:00</option>
+            <option value="8">08:00</option>
+            <option value="9">09:00</option>
+            <option value="10">10:00</option>
+          </select>
+          <span class="hours-sep">-</span>
+          <select class="compact-select" id="workEndSelect" aria-label="End hour">
+            <option value="16">16:00</option>
+            <option value="17">17:00</option>
+            <option value="18">18:00</option>
+            <option value="19">19:00</option>
+            <option value="20">20:00</option>
+          </select>
+        </div>
+      </div>
+
+      <pre class="slots-preview" id="freeSlotsPreview"></pre>
+
+      <button class="primary-btn full-width" id="copyFreeSlotsBtn" type="button"></button>
+    </div>
+
     <!-- Calendars popover -->
     <div class="popover calendars-popover" id="calendarsPopover" hidden role="dialog" aria-modal="false">
       <div class="popover-title" id="calendarsPopoverTitle"></div>
@@ -202,6 +244,7 @@
       <div class="setting-group">
         <span class="setting-label" id="themeSettingLabel"></span>
         <div class="segmented small">
+          <button class="seg-btn" id="themeAutoBtn" type="button"></button>
           <button class="seg-btn" id="themeDarkBtn" type="button"></button>
           <button class="seg-btn" id="themeLightBtn" type="button"></button>
         </div>
@@ -230,19 +273,26 @@
         <button class="compact-btn" id="manageIcsBtn" type="button"></button>
       </div>
 
+      <div class="setting-group">
+        <span class="setting-label" id="shortcutMetaLabel"></span>
+        <button class="keycap-btn" id="shortcutKeycapBtn" type="button">Ctrl+Alt+C</button>
+      </div>
+
       <label class="toggle-row">
         <input type="checkbox" id="autoStartCheckbox" />
         <span id="autoStartLabel"></span>
       </label>
 
-      <div class="setting-meta">
-        <span id="shortcutMetaLabel"></span>
-        <kbd class="keycap" id="shortcutKeycap">Ctrl+Alt+C</kbd>
-      </div>
+      <div class="popover-divider"></div>
 
       <div class="setting-meta">
         <span id="providerMetaLabel"></span>
         <span class="meta-val" id="providerMetaVal">Work IQ CLI</span>
+      </div>
+
+      <div class="setting-meta">
+        <span id="versionMetaLabel">v1.2.0</span>
+        <button class="footer-link update-btn" id="checkUpdateBtn" type="button"></button>
       </div>
 
       <div class="popover-divider"></div>
@@ -394,6 +444,10 @@
     <div class="toast" id="toast" hidden role="status" aria-live="polite"></div>
   </div>
 
-  <script src="app.js"></script>
+  <script src="js/i18n.js"></script>
+  <script src="js/palette.js"></script>
+  <script src="js/layout.js"></script>
+  <script src="js/preview.js"></script>
+  <script src="js/app.js"></script>
 </body>
 </html>

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 
 namespace FlashCal.App.Host;
 
@@ -60,5 +61,24 @@ internal static class NativeWin32
         // COLORREF is 0x00BBGGRR
         int borderColor = darkTheme ? 0x0046423E : 0x00D8D4CE;
         _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderColor, sizeof(int));
+    }
+
+    public static bool IsWindowsDarkMode()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", writable: false);
+            var val = key?.GetValue("AppsUseLightTheme");
+            if (val is int lightFlag)
+            {
+                return lightFlag == 0;
+            }
+        }
+        catch
+        {
+            // Fall back to dark mode if registry is unavailable
+        }
+
+        return true;
     }
 }
