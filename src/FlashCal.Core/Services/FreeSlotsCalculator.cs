@@ -43,6 +43,7 @@ public static class FreeSlotsCalculator
                 !e.IsCancelled
                 && !string.Equals(e.ResponseStatus, "declined", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(e.ShowAs, "free", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(e.ShowAs, "workingElsewhere", StringComparison.OrdinalIgnoreCase)
                 && (enabledSet is null || enabledSet.Contains(e.CalendarId)))
             .ToList();
 

@@ -192,7 +192,8 @@
     const busyEvents = state.events.filter((e) => {
       if (e.isCancelled) return false;
       if ((e.responseStatus || "").toLowerCase() === "declined") return false;
-      if ((e.showAs || "").toLowerCase() === "free") return false;
+      const showAs = (e.showAs || "").toLowerCase();
+      if (showAs === "free" || showAs === "workingelsewhere") return false;
       if (enabled.size > 0 && e.calendarId && !enabled.has(e.calendarId)) return false;
       return true;
     });

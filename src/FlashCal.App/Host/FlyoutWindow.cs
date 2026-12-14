@@ -74,6 +74,15 @@ internal sealed class FlyoutWindow : Form
         _ = Handle;
         ApplyThemeChrome();
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+    }
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+        {
+            _coordinator.TriggerResumeSync();
+        }
     }
 
     private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
@@ -88,6 +97,7 @@ internal sealed class FlyoutWindow : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _locationSaveTimer?.Dispose();
         _locationSaveTimer = null;
         base.OnFormClosed(e);
@@ -402,9 +412,9 @@ internal sealed class FlyoutWindow : Form
             var json = JsonSerializer.Serialize(message, JsonOptions);
             _webView.CoreWebView2.PostWebMessageAsJson(json);
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore transient WebView2 teardown or IPC errors
+            _coordinator.Log.Write("bridge", $"PostToWeb failed: {ex.GetType().Name}: {ex.Message}");
         }
     }
 

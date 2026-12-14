@@ -1,35 +1,37 @@
+using System.Diagnostics;
 using FlashCal.Core.Models;
 using FlashCal.Core.Providers;
-using FlashCal.Core.Services;
 using FlashCal.Core.Storage;
-using Microsoft.Win32;
 
-namespace FlashCal.App.Host;
+namespace FlashCal.Core.Services;
 
-internal enum SyncScope
+public enum SyncScope
 {
     Fast,
     Full
 }
 
-internal sealed class SyncCoordinator : IDisposable
+public sealed class SyncCoordinator : IDisposable
 {
     private readonly LocalCacheStore _store;
     private readonly ICalendarProvider _provider;
     private readonly IcsCalendarProvider? _icsProvider;
+    private readonly DiagnosticLog _log;
+    private readonly TimeSpan _fastWatchdog;
+    private readonly TimeSpan _fullWatchdog;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
     private readonly object _settingsLock = new();
     private readonly CancellationTokenSource _cts = new();
     private System.Threading.Timer? _periodicTimer;
     private DateTimeOffset _lastMetadataSyncUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastFullSyncUtc = DateTimeOffset.MinValue;
-    private bool _powerHooked;
 
     public AppSettings Settings { get; private set; }
     public SyncSnapshot Snapshot { get; private set; }
     public bool IsSyncing { get; private set; }
     public string ProviderDisplayName => _provider.DisplayName;
     public bool SupportsWrite => _provider.SupportsWrite;
+    public DiagnosticLog Log => _log;
 
     public event Action? StateChanged;
     public event Action<bool, string?>? SyncStatusChanged;
@@ -38,11 +40,17 @@ internal sealed class SyncCoordinator : IDisposable
         LocalCacheStore store,
         ICalendarProvider provider,
         AppSettings? initialSettings = null,
-        IcsCalendarProvider? icsProvider = null)
+        IcsCalendarProvider? icsProvider = null,
+        DiagnosticLog? log = null,
+        TimeSpan? fastWatchdog = null,
+        TimeSpan? fullWatchdog = null)
     {
-        _store = store;
-        _provider = provider;
+        _store = store ?? throw new ArgumentNullException(nameof(store));
+        _provider = provider ?? throw new ArgumentNullException(nameof(provider));
         _icsProvider = icsProvider ?? (provider as CompositeCalendarProvider)?.IcsProvider;
+        _log = log ?? new DiagnosticLog(store.BaseDirectory);
+        _fastWatchdog = fastWatchdog ?? TimeSpan.FromSeconds(90);
+        _fullWatchdog = fullWatchdog ?? TimeSpan.FromSeconds(180);
         Settings = initialSettings ?? _store.LoadSettings();
         Snapshot = _store.LoadCache();
     }
@@ -66,12 +74,24 @@ internal sealed class SyncCoordinator : IDisposable
             null,
             initialDelay,
             Timeout.InfiniteTimeSpan);
+        _log.Write("sync", $"scheduler started (initialDelay={initialDelay.TotalSeconds:F0}s, cachedEvents={Snapshot.Events.Count})");
+    }
 
-        if (!_powerHooked)
+    public void TriggerResumeSync()
+    {
+        _log.Write("sync", "system resume detected; scheduling fast sync in 3s");
+        _ = Task.Run(async () =>
         {
-            SystemEvents.PowerModeChanged += OnPowerModeChanged;
-            _powerHooked = true;
-        }
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3), _cts.Token).ConfigureAwait(false);
+                await SyncAsync(forceMetadata: false, scope: SyncScope.Fast, ct: _cts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignore cancellation or transient wake errors
+            }
+        });
     }
 
     private async Task RunScheduledTickAsync()
@@ -103,28 +123,6 @@ internal sealed class SyncCoordinator : IDisposable
         {
             // Coordinator disposed during shutdown
         }
-    }
-
-    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
-    {
-        if (e.Mode != PowerModes.Resume)
-        {
-            return;
-        }
-
-        // Wait briefly for network interfaces to reconnect after Modern Standby / sleep
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(3), _cts.Token).ConfigureAwait(false);
-                await SyncAsync(forceMetadata: false, scope: SyncScope.Fast, ct: _cts.Token).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Ignore cancellation or transient wake errors
-            }
-        });
     }
 
     private Task SyncScheduledAsync()
@@ -159,6 +157,7 @@ internal sealed class SyncCoordinator : IDisposable
     {
         if (IsSyncing)
         {
+            _log.Write("sync", "manual refresh clicked while sync already running");
             SyncStatusChanged?.Invoke(true, Snapshot.LastError);
             return (Started: false, AlreadyRunning: true, Error: null);
         }
@@ -185,16 +184,15 @@ internal sealed class SyncCoordinator : IDisposable
             return Snapshot;
         }
 
+        var sw = Stopwatch.StartNew();
+        var effectiveScope = scope ?? (forceMetadata ? SyncScope.Full : SyncScope.Fast);
+
         try
         {
             IsSyncing = true;
             SyncStatusChanged?.Invoke(true, null);
 
-            var effectiveScope = scope ?? (forceMetadata ? SyncScope.Full : SyncScope.Fast);
-            var watchdog = effectiveScope == SyncScope.Full
-                ? TimeSpan.FromSeconds(180)
-                : TimeSpan.FromSeconds(90);
-
+            var watchdog = effectiveScope == SyncScope.Full ? _fullWatchdog : _fastWatchdog;
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
             linked.CancelAfter(watchdog);
             var token = linked.Token;
@@ -211,6 +209,7 @@ internal sealed class SyncCoordinator : IDisposable
                 await _store.SaveCacheAsync(Snapshot, token).ConfigureAwait(false);
                 IsSyncing = false;
                 StateChanged?.Invoke();
+                _log.Write("sync", $"no active source ({sw.ElapsedMilliseconds}ms)");
                 return Snapshot;
             }
 
@@ -343,11 +342,13 @@ internal sealed class SyncCoordinator : IDisposable
             // Clear IsSyncing BEFORE invoking StateChanged so PushFullState never delivers stale isSyncing=true
             IsSyncing = false;
             StateChanged?.Invoke();
+            _log.Write("sync", $"{effectiveScope.ToString().ToLowerInvariant()} ok: cals={calendars.Count} events={finalEvents.Count} err={(lastErr ?? "none")} ({sw.ElapsedMilliseconds}ms)");
             return Snapshot;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && !_cts.IsCancellationRequested)
         {
             Snapshot = Snapshot with { LastError = "Sync timed out." };
+            _log.Write("sync", $"{effectiveScope.ToString().ToLowerInvariant()} timeout ({sw.ElapsedMilliseconds}ms)");
             return Snapshot;
         }
         catch (OperationCanceledException)
@@ -357,6 +358,7 @@ internal sealed class SyncCoordinator : IDisposable
         catch (Exception ex)
         {
             Snapshot = Snapshot with { LastError = ex.Message };
+            _log.Write("sync", $"{effectiveScope.ToString().ToLowerInvariant()} error: {ex.Message} ({sw.ElapsedMilliseconds}ms)");
             return Snapshot;
         }
         finally
@@ -438,6 +440,7 @@ internal sealed class SyncCoordinator : IDisposable
         try
         {
             await _provider.RespondToEventAsync(eventId, action, sendResponse: true, _cts.Token).ConfigureAwait(false);
+            _log.Write("rsvp", $"ok action={action}");
             _ = SyncAsync(forceMetadata: false, scope: SyncScope.Fast);
             return (true, null);
         }
@@ -447,6 +450,7 @@ internal sealed class SyncCoordinator : IDisposable
             Snapshot = previousSnapshot;
             await _store.SaveCacheAsync(Snapshot, _cts.Token).ConfigureAwait(false);
             StateChanged?.Invoke();
+            _log.Write("rsvp", $"failed action={action}: {ex.Message}");
             return (false, ex.Message);
         }
     }
@@ -466,11 +470,13 @@ internal sealed class SyncCoordinator : IDisposable
                 StateChanged?.Invoke();
             }
 
-            _ = SyncAsync(forceMetadata: false);
+            _log.Write("create", "event created ok");
+            _ = SyncAsync(forceMetadata: false, scope: SyncScope.Fast);
             return (true, null);
         }
         catch (Exception ex)
         {
+            _log.Write("create", $"event create failed: {ex.Message}");
             return (false, ex.Message);
         }
     }
@@ -516,6 +522,7 @@ internal sealed class SyncCoordinator : IDisposable
         var validation = await _icsProvider.ValidateFeedAsync(rawUrl, _cts.Token).ConfigureAwait(false);
         if (!validation.Ok || string.IsNullOrWhiteSpace(validation.NormalizedUrl))
         {
+            _log.Write("ics", $"add rejected host={validation.HostHint ?? "invalid"}: {validation.Error}");
             return (false, null, 0, validation.Error ?? "Could not load ICS calendar.");
         }
 
@@ -577,6 +584,7 @@ internal sealed class SyncCoordinator : IDisposable
 
         await _store.SaveCacheAsync(Snapshot, _cts.Token).ConfigureAwait(false);
         StateChanged?.Invoke();
+        _log.Write("ics", $"added feed host={validation.HostHint} events={icsEvents.Count}");
 
         var summary = new IcsFeedSummary(
             id,
@@ -686,17 +694,11 @@ internal sealed class SyncCoordinator : IDisposable
         await _store.SaveSettingsAsync(Settings, _cts.Token).ConfigureAwait(false);
         await _store.SaveCacheAsync(Snapshot, _cts.Token).ConfigureAwait(false);
         StateChanged?.Invoke();
-        _ = SyncAsync(forceMetadata: true);
+        _log.Write("ics", $"removed feed id={feedId}");
     }
 
     public void Dispose()
     {
-        if (_powerHooked)
-        {
-            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-            _powerHooked = false;
-        }
-
         _cts.Cancel();
         _periodicTimer?.Dispose();
         _syncLock.Dispose();

@@ -36,7 +36,7 @@
     capturingHotkey: false,
     providerName: "Work IQ CLI",
     canWrite: true,
-    appVersion: "1.2.0",
+    appVersion: "1.2.1",
     updateStatus: "idle", // idle | checking | upToDate | available | error
     latestVersion: null,
     releaseUrl: null,

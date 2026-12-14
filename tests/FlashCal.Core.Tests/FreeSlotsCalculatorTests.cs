@@ -80,6 +80,31 @@ public sealed class FreeSlotsCalculatorTests
         Assert.Equal("BST", FreeSlotsCalculator.FormatTimeZoneLabel(london, summer));
     }
 
+    [Fact]
+    public void WorkingElsewhereAllDayBannerDoesNotBlockFreeSlots()
+    {
+        var events = new[]
+        {
+            MakeEvent("remote", "cal-work", "2026-12-17T00:00:00Z", "2026-12-18T00:00:00Z", "workingElsewhere", "accepted", isAllDay: true),
+            MakeEvent("meeting", "cal-work", "2026-12-17T10:00:00Z", "2026-12-17T11:00:00Z", "busy", "accepted")
+        };
+
+        var days = FreeSlotsCalculator.Compute(
+            events,
+            ["cal-work"],
+            new DateOnly(2026, 12, 17),
+            dayCount: 1,
+            nowUtc: DateTimeOffset.Parse("2026-12-17T08:00:00Z"),
+            timeZone: TimeZoneInfo.Utc);
+
+        var day = Assert.Single(days);
+        Assert.Equal(2, day.Slots.Count);
+        Assert.Equal(9, day.Slots[0].StartLocal.Hour);
+        Assert.Equal(10, day.Slots[0].EndLocal.Hour);
+        Assert.Equal(11, day.Slots[1].StartLocal.Hour);
+        Assert.Equal(18, day.Slots[1].EndLocal.Hour);
+    }
+
     private static CalendarEvent MakeEvent(
         string id,
         string calId,

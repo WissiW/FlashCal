@@ -14,7 +14,7 @@ $distDir  = Join-Path $repoRoot "dist\FlashCal"
 
 Write-Host "[1/4] Stopping running FlashCal instances (if any)..."
 Get-Process -Name "FlashCal" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 600
 
 Write-Host "[2/4] Running unit tests..."
 dotnet test $testProj -c Release
@@ -22,7 +22,15 @@ if ($LASTEXITCODE -ne 0) { throw "Unit tests failed." }
 
 Write-Host "[3/4] Publishing FlashCal ($Runtime)..."
 if (Test-Path $distDir) {
-    Remove-Item -Recurse -Force $distDir
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            Remove-Item -Recurse -Force $distDir -ErrorAction Stop
+            break
+        } catch {
+            if ($attempt -eq 5) { throw }
+            Start-Sleep -Milliseconds 600
+        }
+    }
 }
 $scArg = if ($SelfContained) { "true" } else { "false" }
 dotnet publish $appProj -c Release -r $Runtime --self-contained $scArg -o $distDir
