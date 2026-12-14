@@ -259,6 +259,44 @@ public sealed class SyncCoordinatorTests
         }
     }
 
+    [Fact]
+    public async Task ManualRefreshKeepsFastSevenDayWindowEvenWhenMetadataRefreshes()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var store = new LocalCacheStore(dir);
+            var cached = new SyncSnapshot(
+                DateTimeOffset.UtcNow.AddMinutes(-20),
+                [new CalendarSourceInfo("cal-1", "Work", true, true)],
+                [],
+                [MakeEvent("e-far", "cal-1", "Next Month", DateTimeOffset.UtcNow.AddDays(20))]);
+            await store.SaveCacheAsync(cached);
+
+            TimeSpan? observedSpan = null;
+            var provider = new ControlledProvider(
+                calendars: [new CalendarSourceInfo("cal-1", "Work", true, true)],
+                events: [MakeEvent("e-today", "cal-1", "Today Standup", DateTimeOffset.UtcNow.AddHours(1))],
+                onGetEventsWindow: (s, e) => observedSpan = e - s);
+
+            using var coord = new SyncCoordinator(store, provider);
+            var res = await coord.RequestManualRefreshAsync();
+
+            Assert.True(res.Started);
+            Assert.False(res.AlreadyRunning);
+            Assert.NotNull(observedSpan);
+            // [-1d, +7d] = 8 days, NOT 42-day Full crawl!
+            Assert.Equal(8, (int)Math.Round(observedSpan!.Value.TotalDays));
+            // Far-future cached event outside the 8-day window is preserved
+            Assert.Contains(coord.Snapshot.Events, e => e.Id == "e-far");
+            Assert.Contains(coord.Snapshot.Events, e => e.Id == "e-today");
+        }
+        finally
+        {
+            Cleanup(dir);
+        }
+    }
+
     private static string CreateTempDir()
     {
         var dir = Path.Combine(Path.GetTempPath(), "FlashCalCoordTests_" + Guid.NewGuid().ToString("N"));
@@ -311,6 +349,7 @@ public sealed class SyncCoordinatorTests
         IReadOnlyList<CalendarSourceInfo> calendars,
         IReadOnlyList<CalendarEvent> events,
         Func<CancellationToken, Task>? onGetEvents = null,
+        Action<DateTimeOffset, DateTimeOffset>? onGetEventsWindow = null,
         bool throwOnFetch = false,
         bool throwOnRsvp = false) : ICalendarProvider
     {
@@ -339,6 +378,7 @@ public sealed class SyncCoordinatorTests
             CancellationToken ct = default)
         {
             Interlocked.Increment(ref _getEventsCalls);
+            onGetEventsWindow?.Invoke(startUtc, endUtc);
             if (onGetEvents is not null)
             {
                 await onGetEvents(ct).ConfigureAwait(false);

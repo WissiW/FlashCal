@@ -68,6 +68,10 @@ public sealed class SyncCoordinator : IDisposable
         {
             _lastFullSyncUtc = Snapshot.SyncedAtUtc;
         }
+        if (Snapshot.Calendars.Count > 0 && Snapshot.SyncedAtUtc != DateTimeOffset.MinValue)
+        {
+            _lastMetadataSyncUtc = Snapshot.SyncedAtUtc;
+        }
 
         _periodicTimer = new System.Threading.Timer(
             _ => _ = RunScheduledTickAsync(),
@@ -167,7 +171,7 @@ public sealed class SyncCoordinator : IDisposable
             || (DateTimeOffset.UtcNow - _lastMetadataSyncUtc).TotalMinutes >= 15;
         var snap = await SyncAsync(
             forceMetadata: needsMeta,
-            scope: needsMeta ? SyncScope.Full : SyncScope.Fast,
+            scope: Snapshot.Calendars.Count == 0 ? SyncScope.Full : SyncScope.Fast,
             fastDaysAhead: 7,
             ct: ct).ConfigureAwait(false);
         return (Started: true, AlreadyRunning: false, Error: snap.LastError);
@@ -219,7 +223,11 @@ public sealed class SyncCoordinator : IDisposable
 
             if (forceMetadata || calendars.Count == 0 || (DateTimeOffset.UtcNow - _lastMetadataSyncUtc).TotalMinutes >= 30)
             {
-                effectiveScope = SyncScope.Full;
+                // Only force Full event window when cache has no calendars yet; keep explicit Fast scope fast
+                if (calendars.Count == 0)
+                {
+                    effectiveScope = SyncScope.Full;
+                }
                 calendars = await _provider.GetCalendarsAsync(token).ConfigureAwait(false);
                 if (_provider is CompositeCalendarProvider compMeta && compMeta.LastWarnings.Count > 0)
                 {
