@@ -966,9 +966,10 @@
     }
 
     const attendees = ev.attendees || [];
-    dom.attendeesSection.hidden = attendees.length === 0;
-    if (attendees.length > 0) {
-      dom.attendeesHeading.textContent = `${tr.attendees} (${attendees.length})`;
+    const totalAttendees = Math.max(Number(ev.totalAttendeeCount || 0), attendees.length);
+    dom.attendeesSection.hidden = totalAttendees === 0;
+    if (totalAttendees > 0) {
+      dom.attendeesHeading.textContent = `${tr.attendees} (${totalAttendees})`;
       dom.attendeesList.innerHTML = "";
       for (const a of attendees.slice(0, 20)) {
         const row = document.createElement("div");
@@ -1233,7 +1234,13 @@
     dom.viewDayBtn.addEventListener("click", () => { state.view = "day"; render(); scrollTimelineToFocus(); });
     dom.viewAgendaBtn.addEventListener("click", () => { state.view = "agenda"; render(); });
     dom.addEventBtn.addEventListener("click", () => openCreateDrawer(state.selectedDate));
-    dom.refreshBtn.addEventListener("click", () => postHost("sync"));
+    dom.refreshBtn.addEventListener("click", () => {
+      if (!state.isSyncing) {
+        state.isSyncing = true;
+        renderSyncChrome();
+      }
+      postHost("sync");
+    });
 
     dom.pinBtn.addEventListener("click", () => {
       state.isPinned = !state.isPinned;
@@ -1508,9 +1515,27 @@
         state.updateStatus = "upToDate";
       }
       renderUpdateButton();
+    } else if (msg.type === "syncResult") {
+      if (msg.alreadyRunning) {
+        showToast(t().syncAlreadyRunning);
+      } else if (msg.ok) {
+        showToast(t().syncDone);
+      } else if (msg.error) {
+        showToast(msg.error);
+      }
     } else if (msg.type === "toast") {
       showToast(msg.message || "");
     } else if (msg.type === "windowShown") {
+      if (typeof msg.isSyncing === "boolean") {
+        state.isSyncing = msg.isSyncing;
+      }
+      if (msg.syncedAtUtc && !String(msg.syncedAtUtc).startsWith("0001")) {
+        state.syncedAtUtc = msg.syncedAtUtc;
+      }
+      if (msg.lastError !== undefined) {
+        state.lastError = msg.lastError;
+      }
+      renderSyncChrome();
       updateNowLine();
       renderNextMeetingPill(getVisibleEvents(state));
     }

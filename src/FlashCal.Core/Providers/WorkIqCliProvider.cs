@@ -595,7 +595,9 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
             organizerEmail = GetString(orgAddr, "address") ?? string.Empty;
         }
 
+        const int maxStoredAttendees = 25;
         var attendees = new List<CalendarAttendee>();
+        int totalAttendeeCount = 0;
         if (el.TryGetProperty("attendees", out var attEl) && attEl.ValueKind == JsonValueKind.Array)
         {
             foreach (var a in attEl.EnumerateArray())
@@ -613,6 +615,17 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
                     aEmail = GetString(addr, "address") ?? string.Empty;
                 }
 
+                if (string.IsNullOrWhiteSpace(aName) && string.IsNullOrWhiteSpace(aEmail))
+                {
+                    continue;
+                }
+
+                totalAttendeeCount++;
+                if (attendees.Count >= maxStoredAttendees)
+                {
+                    continue;
+                }
+
                 string aResp = "none";
                 if (a.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.Object)
                 {
@@ -620,10 +633,7 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
                 }
 
                 var aType = GetString(a, "type") ?? "required";
-                if (!string.IsNullOrWhiteSpace(aName) || !string.IsNullOrWhiteSpace(aEmail))
-                {
-                    attendees.Add(new CalendarAttendee(aName, aEmail, aResp, aType));
-                }
+                attendees.Add(new CalendarAttendee(aName, aEmail, aResp, aType));
             }
         }
 
@@ -682,7 +692,8 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
             JoinUrl: joinUrl,
             TeamsDeepLink: teamsDeepLink,
             IsOnlineMeeting: GetBool(el, "isOnlineMeeting") || joinUrl is not null,
-            WebLink: webLink);
+            WebLink: webLink,
+            TotalAttendeeCount: totalAttendeeCount);
     }
 
     private static bool TryParseGraphDateTime(JsonElement parent, string propertyName, out DateTimeOffset utc)

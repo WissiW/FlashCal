@@ -69,7 +69,7 @@ internal static class Program
         window = new FlyoutWindow(coordinator, trayService, appIcon, QuitApp);
 
         trayService.ToggleRequested += anchor => window.ToggleFlyout(anchor);
-        trayService.SyncRequested += () => _ = coordinator.SyncAsync(forceMetadata: true);
+        trayService.SyncRequested += () => _ = coordinator.RequestManualRefreshAsync();
         trayService.QuitRequested += QuitApp;
 
         using var reminders = new ToastReminderService(

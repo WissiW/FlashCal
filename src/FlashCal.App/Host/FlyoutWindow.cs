@@ -183,8 +183,14 @@ internal sealed class FlyoutWindow : Form
         _ = NativeWin32.SetForegroundWindow(Handle);
         _webView.Focus();
 
-        PostToWeb(new { type = "windowShown" });
-        _ = _coordinator.SyncIfStaleAsync(maxAgeMinutes: 2);
+        PostToWeb(new
+        {
+            type = "windowShown",
+            isSyncing = _coordinator.IsSyncing,
+            syncedAtUtc = _coordinator.Snapshot.SyncedAtUtc,
+            lastError = _coordinator.Snapshot.LastError
+        });
+        _ = _coordinator.SyncIfStaleAsync(maxAgeMinutes: 5);
     }
 
     public void HideFlyout()
@@ -386,13 +392,20 @@ internal sealed class FlyoutWindow : Form
 
     private void PostToWeb(object message)
     {
-        if (!_webReady || _webView.CoreWebView2 is null)
+        if (!_webReady || _webView.CoreWebView2 is null || IsDisposed)
         {
             return;
         }
 
-        var json = JsonSerializer.Serialize(message, JsonOptions);
-        _webView.CoreWebView2.PostWebMessageAsJson(json);
+        try
+        {
+            var json = JsonSerializer.Serialize(message, JsonOptions);
+            _webView.CoreWebView2.PostWebMessageAsJson(json);
+        }
+        catch
+        {
+            // Ignore transient WebView2 teardown or IPC errors
+        }
     }
 
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -416,7 +429,7 @@ internal sealed class FlyoutWindow : Form
                     break;
 
                 case "sync":
-                    _ = _coordinator.SyncAsync(forceMetadata: true);
+                    _ = HandleManualSyncAsync();
                     break;
 
                 case "hide":
@@ -600,6 +613,19 @@ internal sealed class FlyoutWindow : Form
         {
             AutoStartManager.Apply(autoStartChange.Value);
         }
+    }
+
+    private async Task HandleManualSyncAsync()
+    {
+        var (started, alreadyRunning, err) = await _coordinator.RequestManualRefreshAsync();
+        SafeUi(() => PostToWeb(new
+        {
+            type = "syncResult",
+            started,
+            alreadyRunning,
+            ok = string.IsNullOrWhiteSpace(err),
+            error = err
+        }));
     }
 
     private async Task HandleRsvpAsync(string eventId, RsvpAction action)

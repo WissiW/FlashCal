@@ -49,17 +49,59 @@ internal sealed class SyncCoordinator : IDisposable
 
     public void StartBackgroundSchedule()
     {
-        var interval = TimeSpan.FromMinutes(Math.Clamp(Settings.SyncIntervalMinutes, 3, 60));
+        // If cache is already fresh (< 5 min), wait before first background tick instead of immediately spinning on startup
+        var initialDelay = Snapshot.Events.Count > 0
+            && Snapshot.SyncedAtUtc != DateTimeOffset.MinValue
+            && (DateTimeOffset.UtcNow - Snapshot.SyncedAtUtc).TotalMinutes < 5
+            ? TimeSpan.FromMinutes(Math.Clamp(Settings.SyncIntervalMinutes, 5, 60))
+            : TimeSpan.FromSeconds(2);
+
+        if (Snapshot.Events.Count > 0 && Snapshot.SyncedAtUtc != DateTimeOffset.MinValue)
+        {
+            _lastFullSyncUtc = Snapshot.SyncedAtUtc;
+        }
+
         _periodicTimer = new System.Threading.Timer(
-            _ => _ = SyncScheduledAsync(),
+            _ => _ = RunScheduledTickAsync(),
             null,
-            TimeSpan.FromSeconds(1),
-            interval);
+            initialDelay,
+            Timeout.InfiniteTimeSpan);
 
         if (!_powerHooked)
         {
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             _powerHooked = true;
+        }
+    }
+
+    private async Task RunScheduledTickAsync()
+    {
+        try
+        {
+            await SyncScheduledAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            ScheduleNextTick();
+        }
+    }
+
+    private void ScheduleNextTick()
+    {
+        if (_cts.IsCancellationRequested || _periodicTimer is null)
+        {
+            return;
+        }
+
+        try
+        {
+            // Delay-after-completion avoids back-to-back sync storms when a full sync takes 30-60s
+            var interval = TimeSpan.FromMinutes(Math.Clamp(Settings.SyncIntervalMinutes, 5, 60));
+            _periodicTimer.Change(interval, Timeout.InfiniteTimeSpan);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Coordinator disposed during shutdown
         }
     }
 
@@ -97,7 +139,7 @@ internal sealed class SyncCoordinator : IDisposable
             scope: needsFull ? SyncScope.Full : SyncScope.Fast);
     }
 
-    public Task SyncIfStaleAsync(int maxAgeMinutes = 2)
+    public Task SyncIfStaleAsync(int maxAgeMinutes = 5)
     {
         if (IsSyncing)
         {
@@ -113,9 +155,29 @@ internal sealed class SyncCoordinator : IDisposable
         return Task.CompletedTask;
     }
 
+    public async Task<(bool Started, bool AlreadyRunning, string? Error)> RequestManualRefreshAsync(CancellationToken ct = default)
+    {
+        if (IsSyncing)
+        {
+            SyncStatusChanged?.Invoke(true, Snapshot.LastError);
+            return (Started: false, AlreadyRunning: true, Error: null);
+        }
+
+        // Fast-first manual refresh covers [-1d, +7d] so visible week updates quickly; refreshes metadata if empty or stale > 15m
+        var needsMeta = Snapshot.Calendars.Count == 0
+            || (DateTimeOffset.UtcNow - _lastMetadataSyncUtc).TotalMinutes >= 15;
+        var snap = await SyncAsync(
+            forceMetadata: needsMeta,
+            scope: needsMeta ? SyncScope.Full : SyncScope.Fast,
+            fastDaysAhead: 7,
+            ct: ct).ConfigureAwait(false);
+        return (Started: true, AlreadyRunning: false, Error: snap.LastError);
+    }
+
     public async Task<SyncSnapshot> SyncAsync(
         bool forceMetadata = true,
         SyncScope? scope = null,
+        int fastDaysAhead = 4,
         CancellationToken ct = default)
     {
         if (!await _syncLock.WaitAsync(0, ct).ConfigureAwait(false))
@@ -128,7 +190,13 @@ internal sealed class SyncCoordinator : IDisposable
             IsSyncing = true;
             SyncStatusChanged?.Invoke(true, null);
 
+            var effectiveScope = scope ?? (forceMetadata ? SyncScope.Full : SyncScope.Fast);
+            var watchdog = effectiveScope == SyncScope.Full
+                ? TimeSpan.FromSeconds(180)
+                : TimeSpan.FromSeconds(90);
+
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+            linked.CancelAfter(watchdog);
             var token = linked.Token;
 
             var isAvailable = await _provider.IsAvailableAsync(token).ConfigureAwait(false);
@@ -141,11 +209,11 @@ internal sealed class SyncCoordinator : IDisposable
                     [],
                     LastError: null);
                 await _store.SaveCacheAsync(Snapshot, token).ConfigureAwait(false);
+                IsSyncing = false;
                 StateChanged?.Invoke();
                 return Snapshot;
             }
 
-            var effectiveScope = scope ?? (forceMetadata ? SyncScope.Full : SyncScope.Fast);
             var calendars = Snapshot.Calendars;
             var categories = Snapshot.Categories;
             var metadataWarnings = new List<string>();
@@ -222,11 +290,12 @@ internal sealed class SyncCoordinator : IDisposable
                 : calendars.Where(c => c.IsDefault || IcsCalendarProvider.IsIcsCalendarId(c.Id)).Select(c => c.Id).ToList();
 
             var nowUtc = DateTimeOffset.UtcNow;
+            var clampedFastAhead = Math.Clamp(fastDaysAhead, 2, 14);
             var windowStart = effectiveScope == SyncScope.Fast
                 ? new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(-1), TimeSpan.Zero)
                 : new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(-7), TimeSpan.Zero);
             var windowEnd = effectiveScope == SyncScope.Fast
-                ? new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(4), TimeSpan.Zero)
+                ? new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(clampedFastAhead), TimeSpan.Zero)
                 : new DateTimeOffset(nowUtc.UtcDateTime.Date.AddDays(35), TimeSpan.Zero);
 
             var freshEvents = await _provider.GetEventsAsync(windowStart, windowEnd, targetCalIds, catMap, token)
@@ -270,7 +339,15 @@ internal sealed class SyncCoordinator : IDisposable
                 LastError: lastErr);
 
             await _store.SaveCacheAsync(Snapshot, token).ConfigureAwait(false);
+
+            // Clear IsSyncing BEFORE invoking StateChanged so PushFullState never delivers stale isSyncing=true
+            IsSyncing = false;
             StateChanged?.Invoke();
+            return Snapshot;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && !_cts.IsCancellationRequested)
+        {
+            Snapshot = Snapshot with { LastError = "Sync timed out." };
             return Snapshot;
         }
         catch (OperationCanceledException)
@@ -280,7 +357,6 @@ internal sealed class SyncCoordinator : IDisposable
         catch (Exception ex)
         {
             Snapshot = Snapshot with { LastError = ex.Message };
-            SyncStatusChanged?.Invoke(false, ex.Message);
             return Snapshot;
         }
         finally

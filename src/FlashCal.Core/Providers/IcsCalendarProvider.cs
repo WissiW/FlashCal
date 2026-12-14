@@ -624,7 +624,9 @@ public sealed class IcsCalendarProvider : ICalendarProvider, IDisposable
             organizerName = organizerEmail;
         }
 
+        const int maxStoredAttendees = 25;
         var attendees = new List<CalendarAttendee>();
+        int totalAttendeeCount = 0;
         if (src.Attendees is { Count: > 0 })
         {
             foreach (var a in src.Attendees)
@@ -632,6 +634,12 @@ public sealed class IcsCalendarProvider : ICalendarProvider, IDisposable
                 var email = StripMailto(a.Value?.ToString());
                 var name = a.CommonName?.Trim() ?? string.Empty;
                 if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(email))
+                {
+                    continue;
+                }
+
+                totalAttendeeCount++;
+                if (attendees.Count >= maxStoredAttendees)
                 {
                     continue;
                 }
@@ -687,7 +695,8 @@ public sealed class IcsCalendarProvider : ICalendarProvider, IDisposable
             JoinUrl: joinUrl,
             TeamsDeepLink: teamsDeepLink,
             IsOnlineMeeting: joinUrl is not null,
-            WebLink: webLink);
+            WebLink: webLink,
+            TotalAttendeeCount: totalAttendeeCount);
     }
 
     private static DateTimeOffset ToUtcOffset(CalDateTime dt)

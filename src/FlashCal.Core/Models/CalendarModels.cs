@@ -74,7 +74,8 @@ public sealed record CalendarEvent(
     string? JoinUrl,
     string? TeamsDeepLink,
     bool IsOnlineMeeting,
-    string? WebLink);
+    string? WebLink,
+    int TotalAttendeeCount = 0);
 
 public enum RsvpAction
 {

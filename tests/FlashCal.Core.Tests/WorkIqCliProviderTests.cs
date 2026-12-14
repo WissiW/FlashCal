@@ -151,4 +151,37 @@ public sealed class WorkIqCliProviderTests
         // External non-Graph hosts are rejected
         Assert.Null(WorkIqCliProvider.NormalizeNextLink("https://evil.example.com/v1.0/me/events"));
     }
+
+    [Fact]
+    public async Task CapsStoredAttendeesWhilePreservingTotalAttendeeCount()
+    {
+        var attJson = string.Join(",", Enumerable.Range(1, 60).Select(i =>
+            $"{{\"emailAddress\":{{\"name\":\"User {i}\",\"address\":\"u{i}@contoso.example\"}},\"status\":{{\"response\":\"accepted\"}},\"type\":\"required\"}}"));
+
+        var runner = new FakeRunner();
+        runner.Enqueue(0, $$"""
+        {
+          "value": [
+            {
+              "id": "evt-big",
+              "subject": "Org Office Hours",
+              "start": { "dateTime": "2026-12-14T10:00:00", "timeZone": "UTC" },
+              "end": { "dateTime": "2026-12-14T11:00:00", "timeZone": "UTC" },
+              "isAllDay": false,
+              "isCancelled": false,
+              "attendees": [{{attJson}}]
+            }
+          ]
+        }
+        """);
+
+        var provider = new WorkIqCliProvider(runner, () => "workiq.exe", (_, _) => Task.CompletedTask);
+        var events = await provider.GetEventsAsync(
+            DateTimeOffset.Parse("2026-12-14T00:00:00Z"),
+            DateTimeOffset.Parse("2026-12-15T00:00:00Z"));
+
+        var ev = Assert.Single(events);
+        Assert.Equal(25, ev.Attendees.Count);
+        Assert.Equal(60, ev.TotalAttendeeCount);
+    }
 }
