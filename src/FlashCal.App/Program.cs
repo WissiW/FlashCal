@@ -36,16 +36,19 @@ internal static class Program
         ApplicationConfiguration.Initialize();
 
         var store = new LocalCacheStore();
+        var log = new DiagnosticLog(store.BaseDirectory);
         var initialSettings = store.LoadSettings();
         SyncCoordinator? coordinatorRef = null;
         var workIqProvider = new WorkIqCliProvider(
-            executableResolver: () => WorkIqLocator.FindExecutable(initialSettings.WorkIqPath));
+            executableResolver: () => WorkIqLocator.FindExecutable(initialSettings.WorkIqPath),
+            usePersistentMcp: true,
+            log: log);
         var icsProvider = new IcsCalendarProvider(
             feedConfigResolver: () => coordinatorRef?.GetIcsFeedsSnapshot() ?? initialSettings.IcsFeeds.ToList(),
             urlUnprotector: store.UnprotectFeedUrl);
         var provider = new CompositeCalendarProvider(workIqProvider, icsProvider);
 
-        using var coordinator = new SyncCoordinator(store, provider, initialSettings, icsProvider);
+        using var coordinator = new SyncCoordinator(store, provider, initialSettings, icsProvider, log);
         coordinatorRef = coordinator;
         AutoStartManager.Apply(coordinator.Settings.AutoStart);
 
@@ -238,12 +241,16 @@ internal static class Program
             return 2;
         }
 
-        var workIqProvider = new WorkIqCliProvider(executableResolver: () => exe);
+        var log = new DiagnosticLog(store.BaseDirectory);
+        var workIqProvider = new WorkIqCliProvider(
+            executableResolver: () => exe,
+            usePersistentMcp: true,
+            log: log);
         var icsProvider = new IcsCalendarProvider(
             feedConfigResolver: () => settings.IcsFeeds,
             urlUnprotector: store.UnprotectFeedUrl);
         var provider = new CompositeCalendarProvider(workIqProvider, icsProvider);
-        using var coordinator = new SyncCoordinator(store, provider, settings, icsProvider);
+        using var coordinator = new SyncCoordinator(store, provider, settings, icsProvider, log);
         var snapshot = coordinator.SyncAsync(forceMetadata: true).GetAwaiter().GetResult();
 
         var joinCount = snapshot.Events.Count(e => !string.IsNullOrWhiteSpace(e.JoinUrl));

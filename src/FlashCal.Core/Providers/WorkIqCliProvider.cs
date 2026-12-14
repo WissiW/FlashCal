@@ -3,8 +3,10 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using FlashCal.Core.Models;
 using FlashCal.Core.Services;
+using FlashCal.Core.Storage;
 
 namespace FlashCal.Core.Providers;
 
@@ -159,9 +161,12 @@ public static class WorkIqLocator
     }
 }
 
-public sealed partial class WorkIqCliProvider : ICalendarProvider
+public sealed partial class WorkIqCliProvider : ICalendarProvider, IDisposable
 {
     private const string GraphPrefix = "https://graph.microsoft.com/v1.0";
+    private const string CalendarsUrl = "/me/calendars?$select=id,name,color,hexColor,isDefaultCalendar,canEdit&$top=50";
+    private const string CategoriesUrl = "/me/outlook/masterCategories";
+    private const int MaxMcpConcurrency = 3; // Stay 1 slot below Exchange Online's MailboxConcurrency = 4 ceiling
     private const string EventSelectFields =
         "id,subject,start,end,isAllDay,isCancelled,showAs,responseStatus,categories,location,organizer,attendees,onlineMeeting,onlineMeetingUrl,isOnlineMeeting,webLink,type,seriesMasterId";
 
@@ -169,22 +174,43 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
     private readonly Func<string?> _executableResolver;
     private readonly Func<int, CancellationToken, Task> _delayAsync;
     private readonly TimeSpan _commandTimeout;
+    private readonly IWorkIqMcpClient? _mcpClient;
+    private readonly bool _ownsMcpClient;
+    private readonly DiagnosticLog? _log;
+    private volatile bool _mcpFallbackToCli;
 
     public string ProviderId => "workiq";
-    public string DisplayName => "Work IQ CLI";
+    public string DisplayName => _mcpClient is not null && !_mcpFallbackToCli ? "Work IQ MCP" : "Work IQ CLI";
     public bool SupportsWrite => true;
 
     public WorkIqCliProvider(
         IProcessRunner? runner = null,
         Func<string?>? executableResolver = null,
         Func<int, CancellationToken, Task>? delayAsync = null,
-        TimeSpan? commandTimeout = null)
+        TimeSpan? commandTimeout = null,
+        IWorkIqMcpClient? mcpClient = null,
+        bool usePersistentMcp = false,
+        DiagnosticLog? log = null)
     {
         _runner = runner ?? new SilentProcessRunner();
         _executableResolver = executableResolver ?? (() => WorkIqLocator.FindExecutable());
         _delayAsync = delayAsync ?? ((ms, ct) => Task.Delay(ms, ct));
         _commandTimeout = commandTimeout ?? TimeSpan.FromSeconds(45);
+        _log = log;
+
+        if (mcpClient is not null)
+        {
+            _mcpClient = mcpClient;
+            _ownsMcpClient = false;
+        }
+        else if (usePersistentMcp)
+        {
+            _mcpClient = new WorkIqMcpClient(_executableResolver, _log, _commandTimeout);
+            _ownsMcpClient = true;
+        }
     }
+
+    private bool UseMcp => _mcpClient is not null && !_mcpFallbackToCli;
 
     public Task<bool> IsAvailableAsync(CancellationToken ct = default)
     {
@@ -192,13 +218,87 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
         return Task.FromResult(!string.IsNullOrWhiteSpace(exe) && File.Exists(exe));
     }
 
+    public async Task<(IReadOnlyList<CalendarSourceInfo> Calendars, IReadOnlyList<CalendarCategory> Categories)> GetMetadataAsync(
+        CancellationToken ct = default)
+    {
+        if (UseMcp)
+        {
+            try
+            {
+                // Single batched MCP fetch gets calendars + masterCategories in ~0.5s instead of ~7s
+                var batch = await _mcpClient!.FetchAsync([CalendarsUrl, CategoriesUrl], ct).ConfigureAwait(false);
+                if (batch.Count >= 2 && batch[0].StatusCode is >= 200 and < 300 && batch[0].Data is { } calPage)
+                {
+                    var calItems = await CollectPagedFromFirstPageMcpAsync(calPage, cap: 50, ct).ConfigureAwait(false);
+                    var catItems = batch[1].StatusCode is >= 200 and < 300 && batch[1].Data is { } catPage
+                        ? await CollectPagedFromFirstPageMcpAsync(catPage, cap: 100, ct).ConfigureAwait(false)
+                        : [];
+                    return (ParseCalendars(calItems), ParseCategories(catItems));
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ShouldFallbackToCli(ex))
+            {
+                DisableMcpWithLog("GetMetadata", ex);
+            }
+        }
+
+        var cals = await GetCalendarsAsync(ct).ConfigureAwait(false);
+        var cats = await GetCategoriesAsync(ct).ConfigureAwait(false);
+        return (cals, cats);
+    }
+
     public async Task<IReadOnlyList<CalendarSourceInfo>> GetCalendarsAsync(CancellationToken ct = default)
     {
-        var items = await FetchPagedValuesAsync(
-            "/me/calendars?$select=id,name,color,hexColor,isDefaultCalendar,canEdit&$top=50",
-            cap: 50,
-            ct).ConfigureAwait(false);
+        if (UseMcp)
+        {
+            try
+            {
+                var items = await FetchPagedValuesMcpAsync(CalendarsUrl, cap: 50, ct).ConfigureAwait(false);
+                return ParseCalendars(items);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ShouldFallbackToCli(ex))
+            {
+                DisableMcpWithLog("GetCalendars", ex);
+            }
+        }
 
+        var cliItems = await FetchPagedValuesAsync(CalendarsUrl, cap: 50, ct).ConfigureAwait(false);
+        return ParseCalendars(cliItems);
+    }
+
+    public async Task<IReadOnlyList<CalendarCategory>> GetCategoriesAsync(CancellationToken ct = default)
+    {
+        if (UseMcp)
+        {
+            try
+            {
+                var items = await FetchPagedValuesMcpAsync(CategoriesUrl, cap: 100, ct).ConfigureAwait(false);
+                return ParseCategories(items);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ShouldFallbackToCli(ex))
+            {
+                DisableMcpWithLog("GetCategories", ex);
+            }
+        }
+
+        var cliItems = await FetchPagedValuesAsync(CategoriesUrl, cap: 100, ct).ConfigureAwait(false);
+        return ParseCategories(cliItems);
+    }
+
+    private static IReadOnlyList<CalendarSourceInfo> ParseCalendars(List<JsonElement> items)
+    {
         var result = new List<CalendarSourceInfo>(items.Count);
         foreach (var el in items)
         {
@@ -222,9 +322,8 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
             .ToList();
     }
 
-    public async Task<IReadOnlyList<CalendarCategory>> GetCategoriesAsync(CancellationToken ct = default)
+    private static IReadOnlyList<CalendarCategory> ParseCategories(List<JsonElement> items)
     {
-        var items = await FetchPagedValuesAsync("/me/outlook/masterCategories", cap: 100, ct).ConfigureAwait(false);
         var result = new List<CalendarCategory>(items.Count);
 
         foreach (var el in items)
@@ -243,6 +342,34 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
         return result;
     }
 
+    public static IReadOnlyList<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)> SliceWindow(
+        DateTimeOffset startUtc,
+        DateTimeOffset endUtc)
+    {
+        var totalDays = (endUtc - startUtc).TotalDays;
+        if (totalDays <= 4.5)
+        {
+            return [(startUtc, endUtc)];
+        }
+
+        var chunkDays = totalDays > 10.5 ? 7 : 4;
+        var slices = new List<(DateTimeOffset, DateTimeOffset)>();
+        var cursor = startUtc;
+        while (cursor < endUtc)
+        {
+            var next = cursor.AddDays(chunkDays);
+            if (next > endUtc)
+            {
+                next = endUtc;
+            }
+
+            slices.Add((cursor, next));
+            cursor = next;
+        }
+
+        return slices;
+    }
+
     public async Task<IReadOnlyList<CalendarEvent>> GetEventsAsync(
         DateTimeOffset startUtc,
         DateTimeOffset endUtc,
@@ -250,24 +377,38 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
         IReadOnlyDictionary<string, string>? categoryPresetMap = null,
         CancellationToken ct = default)
     {
+        var calList = calendarIds is null || calendarIds.Count == 0
+            ? ["default"]
+            : calendarIds.Distinct(StringComparer.Ordinal).ToList();
+
+        if (UseMcp)
+        {
+            try
+            {
+                return await FetchEventsPipelinedMcpAsync(startUtc, endUtc, calList, categoryPresetMap, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ShouldFallbackToCli(ex))
+            {
+                DisableMcpWithLog("GetEvents", ex);
+            }
+        }
+
         var startIso = startUtc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
         var endIso = endUtc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
         var query = $"startDateTime={Uri.EscapeDataString(startIso)}&endDateTime={Uri.EscapeDataString(endIso)}&$top=100&$select={EventSelectFields}";
 
         var targets = new List<(string CalendarId, string Url)>();
-        if (calendarIds is null || calendarIds.Count == 0)
+        foreach (var calId in calList)
         {
-            targets.Add(("default", $"/me/calendarView?{query}"));
-        }
-        else
-        {
-            foreach (var calId in calendarIds.Distinct(StringComparer.Ordinal))
-            {
-                var url = string.Equals(calId, "default", StringComparison.OrdinalIgnoreCase)
-                    ? $"/me/calendarView?{query}"
-                    : $"/me/calendars/{Uri.EscapeDataString(calId)}/calendarView?{query}";
-                targets.Add((calId, url));
-            }
+            var url = string.Equals(calId, "default", StringComparison.OrdinalIgnoreCase)
+                ? $"/me/calendarView?{query}"
+                : $"/me/calendars/{Uri.EscapeDataString(calId)}/calendarView?{query}";
+            targets.Add((calId, url));
         }
 
         var all = new List<CalendarEvent>();
@@ -298,6 +439,237 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
             .ToList();
     }
 
+    private async Task<IReadOnlyList<CalendarEvent>> FetchEventsPipelinedMcpAsync(
+        DateTimeOffset startUtc,
+        DateTimeOffset endUtc,
+        IReadOnlyList<string> calList,
+        IReadOnlyDictionary<string, string>? categoryPresetMap,
+        CancellationToken ct)
+    {
+        var slices = SliceWindow(startUtc, endUtc);
+        var channel = Channel.CreateUnbounded<(string CalendarId, string Url, int Attempt)>();
+        int pending = 0;
+
+        foreach (var calId in calList)
+        {
+            foreach (var (sStart, sEnd) in slices)
+            {
+                var startIso = sStart.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
+                var endIso = sEnd.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
+                var query = $"startDateTime={Uri.EscapeDataString(startIso)}&endDateTime={Uri.EscapeDataString(endIso)}&$top=100&$select={EventSelectFields}";
+                var url = string.Equals(calId, "default", StringComparison.OrdinalIgnoreCase)
+                    ? $"/me/calendarView?{query}"
+                    : $"/me/calendars/{Uri.EscapeDataString(calId)}/calendarView?{query}";
+
+                Interlocked.Increment(ref pending);
+                channel.Writer.TryWrite((calId, url, 0));
+            }
+        }
+
+        if (pending == 0)
+        {
+            return [];
+        }
+
+        var collectLock = new object();
+        var all = new List<CalendarEvent>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        Exception? firstError = null;
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var linkedToken = linkedCts.Token;
+
+        var workerCount = Math.Min(MaxMcpConcurrency, pending);
+        var workers = Enumerable.Range(0, workerCount).Select(_ => Task.Run(async () =>
+        {
+            try
+            {
+                await foreach (var job in channel.Reader.ReadAllAsync(linkedToken).ConfigureAwait(false))
+                {
+                    try
+                    {
+                        var batch = await _mcpClient!.FetchAsync([job.Url], linkedToken).ConfigureAwait(false);
+                        if (batch.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        var item = batch[0];
+                        if (item.StatusCode == 429 && job.Attempt < 3)
+                        {
+                            var delayMs = item.RetryAfterSeconds.HasValue
+                                ? item.RetryAfterSeconds.Value * 1000
+                                : 1500 * (job.Attempt + 1);
+                            _log?.Write("mcp", $"429 throttled on calendarView page; retrying in {delayMs}ms (attempt {job.Attempt + 1})");
+                            await _delayAsync(delayMs, linkedToken).ConfigureAwait(false);
+                            Interlocked.Increment(ref pending);
+                            channel.Writer.TryWrite((job.CalendarId, job.Url, job.Attempt + 1));
+                            continue;
+                        }
+
+                        if (item.StatusCode < 200 || item.StatusCode >= 300)
+                        {
+                            throw new InvalidOperationException(item.ErrorMessage ?? $"Work IQ fetch failed with HTTP {item.StatusCode}.");
+                        }
+
+                        if (!item.Data.HasValue)
+                        {
+                            continue;
+                        }
+
+                        var root = item.Data.Value;
+                        if (root.TryGetProperty("value", out var valueArray) && valueArray.ValueKind == JsonValueKind.Array)
+                        {
+                            var pageMapped = new List<CalendarEvent>();
+                            foreach (var el in valueArray.EnumerateArray())
+                            {
+                                var mapped = MapEvent(el, job.CalendarId, categoryPresetMap);
+                                if (mapped is not null)
+                                {
+                                    pageMapped.Add(mapped);
+                                }
+                            }
+
+                            lock (collectLock)
+                            {
+                                foreach (var ev in pageMapped)
+                                {
+                                    if (seen.Add($"{job.CalendarId}::{ev.Id}"))
+                                    {
+                                        all.Add(ev);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (root.TryGetProperty("@odata.nextLink", out var nextProp) && nextProp.ValueKind == JsonValueKind.String)
+                        {
+                            var nextUrl = NormalizeNextLink(nextProp.GetString());
+                            if (!string.IsNullOrWhiteSpace(nextUrl))
+                            {
+                                Interlocked.Increment(ref pending);
+                                channel.Writer.TryWrite((job.CalendarId, nextUrl, 0));
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (Interlocked.Decrement(ref pending) == 0)
+                        {
+                            channel.Writer.TryComplete();
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (linkedToken.IsCancellationRequested)
+            {
+                // Cancelled by caller or sibling failure
+            }
+            catch (Exception ex)
+            {
+                Interlocked.CompareExchange(ref firstError, ex, null);
+                channel.Writer.TryComplete();
+                try { linkedCts.Cancel(); } catch { }
+            }
+        }, CancellationToken.None)).ToArray();
+
+        await Task.WhenAll(workers).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+
+        if (firstError is not null)
+        {
+            throw firstError;
+        }
+
+        return all
+            .OrderBy(e => e.StartUtc)
+            .ThenBy(e => e.EndUtc)
+            .ToList();
+    }
+
+    private async Task<List<JsonElement>> FetchPagedValuesMcpAsync(string initialRelativeUrl, int cap, CancellationToken ct)
+    {
+        var batch = await _mcpClient!.FetchAsync([initialRelativeUrl], ct).ConfigureAwait(false);
+        if (batch.Count == 0)
+        {
+            return [];
+        }
+
+        var first = batch[0];
+        if (first.StatusCode < 200 || first.StatusCode >= 300)
+        {
+            throw new InvalidOperationException(first.ErrorMessage ?? $"Work IQ fetch failed with HTTP {first.StatusCode}.");
+        }
+
+        if (!first.Data.HasValue)
+        {
+            return [];
+        }
+
+        return await CollectPagedFromFirstPageMcpAsync(first.Data.Value, cap, ct).ConfigureAwait(false);
+    }
+
+    private async Task<List<JsonElement>> CollectPagedFromFirstPageMcpAsync(JsonElement firstPage, int cap, CancellationToken ct)
+    {
+        var collected = new List<JsonElement>();
+        JsonElement? current = firstPage;
+
+        while (current.HasValue && collected.Count < cap)
+        {
+            var root = current.Value;
+            if (root.TryGetProperty("value", out var valueArray) && valueArray.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in valueArray.EnumerateArray())
+                {
+                    collected.Add(item.Clone());
+                    if (collected.Count >= cap)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            string? nextUrl = null;
+            if (collected.Count < cap
+                && root.TryGetProperty("@odata.nextLink", out var nextProp)
+                && nextProp.ValueKind == JsonValueKind.String)
+            {
+                nextUrl = NormalizeNextLink(nextProp.GetString());
+            }
+
+            if (string.IsNullOrWhiteSpace(nextUrl))
+            {
+                break;
+            }
+
+            var batch = await _mcpClient!.FetchAsync([nextUrl], ct).ConfigureAwait(false);
+            if (batch.Count == 0 || batch[0].StatusCode < 200 || batch[0].StatusCode >= 300 || batch[0].Data is not { } nextPage)
+            {
+                break;
+            }
+
+            current = nextPage;
+        }
+
+        return collected;
+    }
+
+    private bool ShouldFallbackToCli(Exception ex) =>
+        _ownsMcpClient && ex is IOException or TimeoutException;
+
+    private void DisableMcpWithLog(string op, Exception ex)
+    {
+        _mcpFallbackToCli = true;
+        _log?.Write("mcp", $"{op} falling back to CLI after {ex.GetType().Name}: {ex.Message}");
+    }
+
+    public void Dispose()
+    {
+        if (_ownsMcpClient)
+        {
+            _mcpClient?.Dispose();
+        }
+    }
+
     public async Task RespondToEventAsync(
         string eventId,
         RsvpAction action,
@@ -317,9 +689,27 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
             _ => throw new ArgumentOutOfRangeException(nameof(action))
         };
 
+        var actionPath = $"/me/events/{Uri.EscapeDataString(eventId)}/{verb}";
+        if (UseMcp)
+        {
+            try
+            {
+                _ = await _mcpClient!.DoActionAsync(actionPath, new { sendResponse }, ct).ConfigureAwait(false);
+                return;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ShouldFallbackToCli(ex))
+            {
+                DisableMcpWithLog("RespondToEvent", ex);
+            }
+        }
+
         var payload = JsonSerializer.Serialize(new { sendResponse });
         await InvokeWorkIqJsonAsync(
-            ["do-action", "-u", $"/me/events/{Uri.EscapeDataString(eventId)}/{verb}", "-b", payload],
+            ["do-action", "-u", actionPath, "-b", payload],
             allowEmptySuccess: true,
             ct).ConfigureAwait(false);
     }
@@ -385,6 +775,25 @@ public sealed partial class WorkIqCliProvider : ICalendarProvider
             || string.Equals(request.CalendarId, "default", StringComparison.OrdinalIgnoreCase)
             ? "/me/events"
             : $"/me/calendars/{Uri.EscapeDataString(request.CalendarId)}/events";
+
+        if (UseMcp)
+        {
+            try
+            {
+                var createdEl = await _mcpClient!.CreateEntityAsync(path, body, ct).ConfigureAwait(false);
+                return createdEl.HasValue
+                    ? MapEvent(createdEl.Value, request.CalendarId ?? "default", null)
+                    : null;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ShouldFallbackToCli(ex))
+            {
+                DisableMcpWithLog("CreateEvent", ex);
+            }
+        }
 
         var jsonPayload = JsonSerializer.Serialize(body);
         using var doc = await InvokeWorkIqJsonAsync(["create", "-u", path, "-b", jsonPayload], allowEmptySuccess: false, ct)

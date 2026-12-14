@@ -2,7 +2,7 @@ using FlashCal.Core.Models;
 
 namespace FlashCal.Core.Providers;
 
-public sealed class CompositeCalendarProvider : ICalendarProvider
+public sealed class CompositeCalendarProvider : ICalendarProvider, IDisposable
 {
     private readonly ICalendarProvider? _workIqProvider;
     private readonly IcsCalendarProvider _icsProvider;
@@ -39,6 +39,51 @@ public sealed class CompositeCalendarProvider : ICalendarProvider
         _workIqAvailable = _workIqProvider is not null && await _workIqProvider.IsAvailableAsync(ct).ConfigureAwait(false);
         _icsAvailable = await _icsProvider.IsAvailableAsync(ct).ConfigureAwait(false);
         return _workIqAvailable || _icsAvailable;
+    }
+
+    public async Task<(IReadOnlyList<CalendarSourceInfo> Calendars, IReadOnlyList<CalendarCategory> Categories)> GetMetadataAsync(
+        CancellationToken ct = default)
+    {
+        await IsAvailableAsync(ct).ConfigureAwait(false);
+
+        var warnings = new List<string>();
+        var calendars = new List<CalendarSourceInfo>();
+        IReadOnlyList<CalendarCategory> categories = [];
+
+        var icsTask = _icsAvailable
+            ? _icsProvider.GetCalendarsAsync(ct)
+            : Task.FromResult<IReadOnlyList<CalendarSourceInfo>>([]);
+
+        if (_workIqAvailable && _workIqProvider is not null)
+        {
+            try
+            {
+                var (workCals, workCats) = await _workIqProvider.GetMetadataAsync(ct).ConfigureAwait(false);
+                calendars.AddRange(workCals);
+                categories = workCats;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                var icsFallback = await icsTask.ConfigureAwait(false);
+                if (icsFallback.Count == 0)
+                {
+                    throw;
+                }
+
+                warnings.Add($"Work IQ: {ex.Message}");
+                calendars.AddRange(icsFallback);
+                _lastWarnings = warnings;
+                return (calendars, categories);
+            }
+        }
+
+        calendars.AddRange(await icsTask.ConfigureAwait(false));
+        _lastWarnings = warnings;
+        return (calendars, categories);
     }
 
     public async Task<IReadOnlyList<CalendarSourceInfo>> GetCalendarsAsync(CancellationToken ct = default)
@@ -222,5 +267,11 @@ public sealed class CompositeCalendarProvider : ICalendarProvider
         }
 
         return _workIqProvider.CreateEventAsync(request, ct);
+    }
+
+    public void Dispose()
+    {
+        (_workIqProvider as IDisposable)?.Dispose();
+        _icsProvider.Dispose();
     }
 }

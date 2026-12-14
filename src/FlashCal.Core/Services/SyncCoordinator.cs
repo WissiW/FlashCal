@@ -228,13 +228,12 @@ public sealed class SyncCoordinator : IDisposable
                 {
                     effectiveScope = SyncScope.Full;
                 }
-                calendars = await _provider.GetCalendarsAsync(token).ConfigureAwait(false);
+                (calendars, categories) = await _provider.GetMetadataAsync(token).ConfigureAwait(false);
                 if (_provider is CompositeCalendarProvider compMeta && compMeta.LastWarnings.Count > 0)
                 {
                     metadataWarnings.AddRange(compMeta.LastWarnings);
                 }
 
-                categories = await _provider.GetCategoriesAsync(token).ConfigureAwait(false);
                 _lastMetadataSyncUtc = DateTimeOffset.UtcNow;
 
                 // Only prune missing calendar IDs when all active providers reported metadata cleanly
@@ -711,6 +710,13 @@ public sealed class SyncCoordinator : IDisposable
         _periodicTimer?.Dispose();
         _syncLock.Dispose();
         _cts.Dispose();
-        _icsProvider?.Dispose();
+        if (_provider is IDisposable disposableProvider)
+        {
+            disposableProvider.Dispose();
+        }
+        else
+        {
+            _icsProvider?.Dispose();
+        }
     }
 }
