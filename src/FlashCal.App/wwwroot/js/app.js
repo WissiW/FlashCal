@@ -19,7 +19,7 @@
   const state = {
     theme: "dark",
     resolvedTheme: "dark",
-    lang: "fr",
+    lang: "en",
     view: "day",
     selectedDate: toDateKey(new Date()),
     monthCursor: new Date(new Date().getFullYear(), new Date().getMonth(), 1),
@@ -123,8 +123,9 @@
     themeDarkBtn: $("themeDarkBtn"),
     themeLightBtn: $("themeLightBtn"),
     langSettingLabel: $("langSettingLabel"),
-    langFrBtn: $("langFrBtn"),
     langEnBtn: $("langEnBtn"),
+    langFrBtn: $("langFrBtn"),
+    langEsBtn: $("langEsBtn"),
     reminderSettingLabel: $("reminderSettingLabel"),
     reminderLeadSelect: $("reminderLeadSelect"),
     icsSettingLabel: $("icsSettingLabel"),
@@ -191,11 +192,13 @@
   let toastTimer = null;
 
   function t() {
-    return FC.I18N[state.lang] || FC.I18N.fr;
+    return FC.I18N[state.lang] || FC.I18N.en;
   }
 
   function locale() {
-    return state.lang === "fr" ? "fr-FR" : "en-GB";
+    if (state.lang === "fr") return "fr-FR";
+    if (state.lang === "es") return "es-ES";
+    return "en-GB";
   }
 
   function resolveThemePreference(pref) {
@@ -325,8 +328,9 @@
     dom.themeAutoBtn.classList.toggle("active", state.theme === "system");
     dom.themeDarkBtn.classList.toggle("active", state.theme === "dark");
     dom.themeLightBtn.classList.toggle("active", state.theme === "light");
-    dom.langFrBtn.classList.toggle("active", state.lang === "fr");
     dom.langEnBtn.classList.toggle("active", state.lang === "en");
+    dom.langFrBtn.classList.toggle("active", state.lang === "fr");
+    dom.langEsBtn.classList.toggle("active", state.lang === "es");
     dom.reminderLeadSelect.value = String(state.reminderLeadMinutes);
     dom.autoStartCheckbox.checked = Boolean(state.autoStart);
     dom.showDeclinedCheckbox.checked = Boolean(state.showDeclined);
@@ -1276,18 +1280,15 @@
     dom.themeDarkBtn.addEventListener("click", () => setTheme("dark"));
     dom.themeLightBtn.addEventListener("click", () => setTheme("light"));
 
-    dom.langFrBtn.addEventListener("click", () => {
-      state.lang = "fr";
+    const setLang = (lang) => {
+      state.lang = lang;
       dom.toast.hidden = true;
-      postHost("updateSettings", { language: "fr" });
+      postHost("updateSettings", { language: lang });
       render();
-    });
-    dom.langEnBtn.addEventListener("click", () => {
-      state.lang = "en";
-      dom.toast.hidden = true;
-      postHost("updateSettings", { language: "en" });
-      render();
-    });
+    };
+    dom.langEnBtn.addEventListener("click", () => setLang("en"));
+    dom.langFrBtn.addEventListener("click", () => setLang("fr"));
+    dom.langEsBtn.addEventListener("click", () => setLang("es"));
     dom.reminderLeadSelect.addEventListener("change", () => {
       state.reminderLeadMinutes = Number(dom.reminderLeadSelect.value);
       postHost("updateSettings", { reminderLeadMinutes: state.reminderLeadMinutes });
@@ -1439,7 +1440,7 @@
       if (msg.settings) {
         state.theme = msg.settings.theme || "dark";
         state.resolvedTheme = msg.settings.resolvedTheme || resolveThemePreference(state.theme);
-        state.lang = msg.settings.language || "fr";
+        state.lang = msg.settings.language || "en";
         state.isPinned = Boolean(msg.settings.isPinned);
         state.autoStart = Boolean(msg.settings.autoStart);
         state.reminderLeadMinutes = Number(msg.settings.reminderLeadMinutes ?? 10);

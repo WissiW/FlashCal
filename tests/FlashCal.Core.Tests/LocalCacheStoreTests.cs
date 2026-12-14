@@ -12,6 +12,8 @@ public sealed class LocalCacheStoreTests
         try
         {
             var store = new LocalCacheStore(dir);
+            Assert.Equal("en", store.LoadSettings().Language);
+
             var settings = new AppSettings
             {
                 Theme = "light",

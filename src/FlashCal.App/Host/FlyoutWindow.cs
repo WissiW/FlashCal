@@ -590,7 +590,12 @@ internal sealed class FlyoutWindow : Form
             }
             if (TryGetString(root, "language") is { Length: > 0 } lang)
             {
-                s.Language = lang;
+                s.Language = lang.Trim().ToLowerInvariant() switch
+                {
+                    "fr" => "fr",
+                    "es" => "es",
+                    _ => "en"
+                };
             }
             if (root.TryGetProperty("showDeclined", out var sd) && (sd.ValueKind == JsonValueKind.True || sd.ValueKind == JsonValueKind.False))
             {

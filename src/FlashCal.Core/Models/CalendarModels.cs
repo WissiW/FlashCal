@@ -131,7 +131,7 @@ public sealed record ContextualNextMeeting(
 public sealed class AppSettings
 {
     public string Theme { get; set; } = "dark";
-    public string Language { get; set; } = "fr";
+    public string Language { get; set; } = "en";
     public List<string> EnabledCalendarIds { get; set; } = [];
     public bool ShowDeclined { get; set; } = true;
     public int HotkeyModifiers { get; set; } = 3; // MOD_ALT (1) | MOD_CONTROL (2)

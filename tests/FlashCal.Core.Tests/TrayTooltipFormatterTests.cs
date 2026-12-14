@@ -22,11 +22,17 @@ public sealed class TrayTooltipFormatterTests
         var tipLiveEn = TrayTooltipFormatter.Format([live], ["cal-1"], now, tz, "en");
         Assert.Equal("FlashCal · Live: Weekly Sync", tipLiveEn);
 
+        var tipLiveEs = TrayTooltipFormatter.Format([live], ["cal-1"], now, tz, "es");
+        Assert.Equal("FlashCal · En curso: Weekly Sync", tipLiveEs);
+
         var tipClearFr = TrayTooltipFormatter.Format([], ["cal-1"], now, tz, "fr");
         Assert.Equal("FlashCal · Aucun autre RDV", tipClearFr);
 
         var tipClearEn = TrayTooltipFormatter.Format([], ["cal-1"], now, tz, "en");
         Assert.Equal("FlashCal · Clear for today", tipClearEn);
+
+        var tipClearEs = TrayTooltipFormatter.Format([], ["cal-1"], now, tz, "es");
+        Assert.Equal("FlashCal · Sin más reuniones", tipClearEs);
     }
 
     private static CalendarEvent MakeEvent(string id, string calId, string startIso, string endIso, string title) =>

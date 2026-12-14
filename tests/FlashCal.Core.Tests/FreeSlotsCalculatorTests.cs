@@ -103,6 +103,10 @@ public sealed class FreeSlotsCalculatorTests
         Assert.Equal(10, day.Slots[0].EndLocal.Hour);
         Assert.Equal(11, day.Slots[1].StartLocal.Hour);
         Assert.Equal(18, day.Slots[1].EndLocal.Hour);
+
+        Assert.StartsWith("Availability (UTC):", FreeSlotsCalculator.Format(days, TimeZoneInfo.Utc, "en"));
+        Assert.StartsWith("Disponibilités (UTC) :", FreeSlotsCalculator.Format(days, TimeZoneInfo.Utc, "fr"));
+        Assert.StartsWith("Disponibilidad (UTC):", FreeSlotsCalculator.Format(days, TimeZoneInfo.Utc, "es"));
     }
 
     private static CalendarEvent MakeEvent(

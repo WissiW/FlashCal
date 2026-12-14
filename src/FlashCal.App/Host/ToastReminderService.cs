@@ -119,7 +119,12 @@ internal sealed class ToastReminderService : IDisposable
 
     private void ShowReminder(CalendarEvent ev, string language)
     {
-        var isFr = !string.Equals(language, "en", StringComparison.OrdinalIgnoreCase);
+        var lang = language?.Trim().ToLowerInvariant() switch
+        {
+            "fr" => "fr",
+            "es" => "es",
+            _ => "en"
+        };
         var localStart = ev.StartUtc.ToLocalTime();
         var localEnd = ev.EndUtc.ToLocalTime();
         var timeLine = $"{localStart:HH:mm} - {localEnd:HH:mm}";
@@ -127,8 +132,18 @@ internal sealed class ToastReminderService : IDisposable
         var safeHttps = MeetingLinkResolver.SanitizeHttpsUrl(ev.JoinUrl);
         var providerName = MeetingLinkResolver.GetMeetingProviderName(safeHttps);
         var joinText = providerName is not null
-            ? (isFr ? $"Rejoindre {providerName}" : $"Join {providerName}")
-            : (isFr ? "Rejoindre" : "Join");
+            ? lang switch
+            {
+                "fr" => $"Rejoindre {providerName}",
+                "es" => $"Unirse a {providerName}",
+                _ => $"Join {providerName}"
+            }
+            : lang switch
+            {
+                "fr" => "Rejoindre",
+                "es" => "Unirse",
+                _ => "Join"
+            };
         var safeDeep = MeetingLinkResolver.ToTeamsDeepLink(safeHttps);
         var joinTarget = safeDeep ?? safeHttps;
 

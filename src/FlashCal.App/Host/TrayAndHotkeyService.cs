@@ -56,10 +56,30 @@ internal sealed class TrayAndHotkeyService : IDisposable
 
     public void UpdateLanguage(string language)
     {
-        var isFr = !string.Equals(language, "en", StringComparison.OrdinalIgnoreCase);
-        _toggleItem.Text = isFr ? "Afficher / Masquer FlashCal" : "Show / Hide FlashCal";
-        _syncItem.Text = isFr ? "Actualiser maintenant" : "Refresh now";
-        _quitItem.Text = isFr ? "Quitter FlashCal" : "Quit FlashCal";
+        var lang = language?.Trim().ToLowerInvariant() switch
+        {
+            "fr" => "fr",
+            "es" => "es",
+            _ => "en"
+        };
+        _toggleItem.Text = lang switch
+        {
+            "fr" => "Afficher / Masquer FlashCal",
+            "es" => "Mostrar / Ocultar FlashCal",
+            _ => "Show / Hide FlashCal"
+        };
+        _syncItem.Text = lang switch
+        {
+            "fr" => "Actualiser maintenant",
+            "es" => "Actualizar ahora",
+            _ => "Refresh now"
+        };
+        _quitItem.Text = lang switch
+        {
+            "fr" => "Quitter FlashCal",
+            "es" => "Salir de FlashCal",
+            _ => "Quit FlashCal"
+        };
     }
 
     public bool RegisterHotkey(int modifiers, string keyName)

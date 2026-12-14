@@ -224,7 +224,7 @@
 
     const lines = [];
     let totalSlots = 0;
-    const loc = state.lang === "fr" ? "fr-FR" : "en-GB";
+    const loc = state.lang === "fr" ? "fr-FR" : (state.lang === "es" ? "es-ES" : "en-GB");
     const fmt = new Intl.DateTimeFormat(loc, { weekday: "short", day: "numeric", month: "short" });
 
     for (const d of dates) {
@@ -286,7 +286,9 @@
     const tzLabel = offsetMin === 0
       ? "GMT"
       : `UTC${offsetMin >= 0 ? "+" : "-"}${String(Math.floor(Math.abs(offsetMin) / 60)).padStart(2, "0")}:${String(Math.abs(offsetMin) % 60).padStart(2, "0")}`;
-    const head = state.lang === "fr" ? `Disponibilités (${tzLabel}) :` : `Availability (${tzLabel}):`;
+    const head = state.lang === "fr"
+      ? `Disponibilités (${tzLabel}) :`
+      : (state.lang === "es" ? `Disponibilidad (${tzLabel}):` : `Availability (${tzLabel}):`);
     return { slotCount: totalSlots, text: `${head}\n${lines.join("\n")}` };
   }
 

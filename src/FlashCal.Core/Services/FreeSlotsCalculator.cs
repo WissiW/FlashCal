@@ -173,18 +173,33 @@ public static class FreeSlotsCalculator
         TimeZoneInfo timeZone,
         string language)
     {
-        var isFr = !string.Equals(language, "en", StringComparison.OrdinalIgnoreCase);
-        var culture = isFr ? CultureInfo.GetCultureInfo("fr-FR") : CultureInfo.GetCultureInfo("en-GB");
+        var lang = NormalizeLanguage(language);
+        var culture = lang switch
+        {
+            "fr" => CultureInfo.GetCultureInfo("fr-FR"),
+            "es" => CultureInfo.GetCultureInfo("es-ES"),
+            _ => CultureInfo.GetCultureInfo("en-GB")
+        };
         var withSlots = days.Where(d => d.Slots.Count > 0).ToList();
         if (withSlots.Count == 0)
         {
-            return isFr ? "Aucun créneau libre sur cette période." : "No free slots in this period.";
+            return lang switch
+            {
+                "fr" => "Aucun créneau libre sur cette période.",
+                "es" => "No hay huecos libres en este periodo.",
+                _ => "No free slots in this period."
+            };
         }
 
         var sampleLocal = withSlots[0].Slots[0].StartLocal;
         var tzLabel = FormatTimeZoneLabel(timeZone, sampleLocal);
         var sb = new StringBuilder();
-        sb.AppendLine(isFr ? $"Disponibilités ({tzLabel}) :" : $"Availability ({tzLabel}):");
+        sb.AppendLine(lang switch
+        {
+            "fr" => $"Disponibilités ({tzLabel}) :",
+            "es" => $"Disponibilidad ({tzLabel}):",
+            _ => $"Availability ({tzLabel}):"
+        });
 
         foreach (var day in withSlots)
         {
@@ -196,11 +211,19 @@ public static class FreeSlotsCalculator
             }
 
             var ranges = string.Join(", ", day.Slots.Select(s => $"{s.StartLocal:HH:mm}-{s.EndLocal:HH:mm}"));
-            sb.AppendLine(isFr ? $"- {dayLabel} : {ranges}" : $"- {dayLabel}: {ranges}");
+            sb.AppendLine(lang == "fr" ? $"- {dayLabel} : {ranges}" : $"- {dayLabel}: {ranges}");
         }
 
         return sb.ToString().TrimEnd();
     }
+
+    private static string NormalizeLanguage(string? language) =>
+        language?.Trim().ToLowerInvariant() switch
+        {
+            "fr" => "fr",
+            "es" => "es",
+            _ => "en"
+        };
 
     public static string FormatTimeZoneLabel(TimeZoneInfo tz, DateTimeOffset sample)
     {

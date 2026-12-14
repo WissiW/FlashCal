@@ -13,7 +13,12 @@ public static class TrayTooltipFormatter
         TimeZoneInfo timeZone,
         string language)
     {
-        var isFr = !string.Equals(language, "en", StringComparison.OrdinalIgnoreCase);
+        var lang = language?.Trim().ToLowerInvariant() switch
+        {
+            "fr" => "fr",
+            "es" => "es",
+            _ => "en"
+        };
         var enabledSet = enabledCalendarIds is { Count: > 0 }
             ? new HashSet<string>(enabledCalendarIds, StringComparer.Ordinal)
             : null;
@@ -59,11 +64,21 @@ public static class TrayTooltipFormatter
 
         if (live is not null)
         {
-            var prefix = isFr ? "FlashCal · En cours: " : "FlashCal · Live: ";
+            var prefix = lang switch
+            {
+                "fr" => "FlashCal · En cours: ",
+                "es" => "FlashCal · En curso: ",
+                _ => "FlashCal · Live: "
+            };
             return ClampWithEllipsis(prefix + live.Title.Trim());
         }
 
-        return isFr ? "FlashCal · Aucun autre RDV" : "FlashCal · Clear for today";
+        return lang switch
+        {
+            "fr" => "FlashCal · Aucun autre RDV",
+            "es" => "FlashCal · Sin más reuniones",
+            _ => "FlashCal · Clear for today"
+        };
     }
 
     public static string ClampWithEllipsis(string text, int maxLength = MaxWinFormsNotifyIconTextLength)
