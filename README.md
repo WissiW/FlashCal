@@ -32,6 +32,14 @@ Both builds are packaged automatically by GitHub Actions on each release tag (`v
      ```
      If `workiq.exe` is installed outside `PATH` or `%APPDATA%\npm`, set `FLASHCAL_WORKIQ_PATH` or `"workIqPath"` in `%LocalAppData%\FlashCal\settings.json`.
 
+## Updating
+Your settings, selected calendars, encrypted ICS feeds, and cache live separately under `%LocalAppData%\FlashCal`, so updating never erases your data:
+1. Open **Settings > Check** (next to the version) to open the latest GitHub Release and download `FlashCal-win-x64.zip` or `FlashCal-win-arm64.zip`.
+2. Right-click the FlashCal tray icon and select **Quit FlashCal**.
+3. Extract the new zip over your existing FlashCal folder (replacing the old files) and launch `FlashCal.exe`.
+
+If you installed via Scoop, simply run `scoop update flashcal`.
+
 ## Build from source
 Requires [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
 
@@ -51,6 +59,7 @@ FlashCal isolates calendar access behind `ICalendarProvider` (`src/FlashCal.Core
 - v1.0: `WorkIqCliProvider` (zero Entra app registration needed for Microsoft 365 Copilot / Work IQ users).
 - v1.1: `IcsCalendarProvider` (RFC 5545 live `https://` and `webcal://` feeds with recurrence expansion, timezone conversion, video link detection, conditional ETag caching, and Windows DPAPI URL encryption).
 - v1.2: two-tier smart sync (`EventWindowMerger`) with wake-from-sleep refresh, native Windows 11 polish (AUMID toast registration, adaptive toast Join labels, live next-meeting tray tooltip, System theme tracking, editable global hotkey), 1-click Free Slots copy (`FreeSlotsCalculator`), modular frontend, and manual GitHub release check + Scoop manifest.
+- v1.3: persistent `workiq.exe mcp` stdio sync engine (`WorkIqMcpClient`) with 10-minute idle auto-shutdown, 3-worker pipelined window slicing (~6-7x faster full sync), batched metadata fetch, fast MCP writes, and 5 UI languages (EN default, FR, ES, NL, PT). See [`CHANGELOG.md`](CHANGELOG.md).
 - Planned: bring-your-own-Client-ID Microsoft Graph provider.
 
 ## Privacy
