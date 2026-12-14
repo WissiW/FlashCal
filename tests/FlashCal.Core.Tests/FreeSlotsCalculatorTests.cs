@@ -107,6 +107,8 @@ public sealed class FreeSlotsCalculatorTests
         Assert.StartsWith("Availability (UTC):", FreeSlotsCalculator.Format(days, TimeZoneInfo.Utc, "en"));
         Assert.StartsWith("Disponibilités (UTC) :", FreeSlotsCalculator.Format(days, TimeZoneInfo.Utc, "fr"));
         Assert.StartsWith("Disponibilidad (UTC):", FreeSlotsCalculator.Format(days, TimeZoneInfo.Utc, "es"));
+        Assert.StartsWith("Beschikbaarheid (UTC):", FreeSlotsCalculator.Format(days, TimeZoneInfo.Utc, "nl"));
+        Assert.StartsWith("Disponibilidade (UTC):", FreeSlotsCalculator.Format(days, TimeZoneInfo.Utc, "pt"));
     }
 
     private static CalendarEvent MakeEvent(

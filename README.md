@@ -8,11 +8,11 @@ A fast, compact Windows 11 taskbar calendar flyout for Microsoft 365 and live IC
 - Instant taskbar flyout anchored above the active monitor taskbar (HiDPI-aware across x64 and ARM64) with click-outside hide, Escape dismiss, pin/detach always-on-top mode, live next-meeting tray tooltip, and customizable global hotkey (default `Ctrl+Alt+C`).
 - Multi-source calendars: combine Microsoft 365 (via Work IQ CLI) with one or more live `.ics` / `webcal://` subscriptions (Google Calendar, Apple iCloud, Outlook.com, Proton Calendar, Nextcloud), or run in pure ICS mode without installing Work IQ.
 - Two-tier smart sync: fast near-term refresh (`-1d` to `+4d`, plus automatic wake-from-sleep and stale-open refresh) merged cleanly into a 42-day local cache, reducing battery usage and API calls.
-- One-click Copy Free Slots: computes your available windows locally across all enabled Work IQ and ICS calendars (configurable work hours, weekend skipping, timezone label) and copies EN/FR/ES availability straight to your clipboard.
+- One-click Copy Free Slots: computes your available windows locally across all enabled Work IQ and ICS calendars (configurable work hours, weekend skipping, timezone label) and copies EN/FR/ES/NL/PT availability straight to your clipboard.
 - Real Outlook category colors (all 25 Microsoft Graph presets, pushed directly from Core), per-feed custom Fluent color presets for ICS feeds, tentative diagonal stripes, declined muted styling, and side-by-side overlap lanes.
 - One-click Join directly from meeting cards and Windows 11 toast reminders (Teams desktop `msteams:` deep link with HTTPS fallback, plus Google Meet, Zoom, and Webex links with adaptive provider labels), one-click RSVP (Accept / Tentative / Decline), and inline quick event creation on Microsoft 365 calendars.
 - Contextual Next-Meeting pill that appears only when a meeting is live or starts within 15 minutes, keeping the panel uncluttered the rest of the day.
-- Day and Agenda views, 7-day strip, mini month picker, live search across cached events, multi-calendar toggles, System/Dark/Light Fluent themes (tracks Windows 11 theme live), English (default), French, and Spanish UI, and optional manual GitHub update check in Settings.
+- Day and Agenda views, 7-day strip, mini month picker, live search across cached events, multi-calendar toggles, System/Dark/Light Fluent themes (tracks Windows 11 theme live), English (default), French, Spanish, Dutch, and Portuguese UI, and optional manual GitHub update check in Settings.
 - Local JSON cache in `%LocalAppData%\FlashCal` so opening never waits on the network, with secret ICS subscription URLs encrypted at rest via Windows DPAPI (`CurrentUser`).
 
 ## Supported architectures

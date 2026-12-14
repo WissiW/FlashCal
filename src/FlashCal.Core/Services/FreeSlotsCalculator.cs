@@ -178,6 +178,8 @@ public static class FreeSlotsCalculator
         {
             "fr" => CultureInfo.GetCultureInfo("fr-FR"),
             "es" => CultureInfo.GetCultureInfo("es-ES"),
+            "nl" => CultureInfo.GetCultureInfo("nl-NL"),
+            "pt" => CultureInfo.GetCultureInfo("pt-PT"),
             _ => CultureInfo.GetCultureInfo("en-GB")
         };
         var withSlots = days.Where(d => d.Slots.Count > 0).ToList();
@@ -187,6 +189,8 @@ public static class FreeSlotsCalculator
             {
                 "fr" => "Aucun créneau libre sur cette période.",
                 "es" => "No hay huecos libres en este periodo.",
+                "nl" => "Geen vrije tijdsloten in deze periode.",
+                "pt" => "Sem horários livres neste período.",
                 _ => "No free slots in this period."
             };
         }
@@ -198,6 +202,8 @@ public static class FreeSlotsCalculator
         {
             "fr" => $"Disponibilités ({tzLabel}) :",
             "es" => $"Disponibilidad ({tzLabel}):",
+            "nl" => $"Beschikbaarheid ({tzLabel}):",
+            "pt" => $"Disponibilidade ({tzLabel}):",
             _ => $"Availability ({tzLabel}):"
         });
 
@@ -222,6 +228,8 @@ public static class FreeSlotsCalculator
         {
             "fr" => "fr",
             "es" => "es",
+            "nl" => "nl",
+            "pt" => "pt",
             _ => "en"
         };
 

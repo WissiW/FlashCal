@@ -25,6 +25,12 @@ public sealed class TrayTooltipFormatterTests
         var tipLiveEs = TrayTooltipFormatter.Format([live], ["cal-1"], now, tz, "es");
         Assert.Equal("FlashCal · En curso: Weekly Sync", tipLiveEs);
 
+        var tipLiveNl = TrayTooltipFormatter.Format([live], ["cal-1"], now, tz, "nl");
+        Assert.Equal("FlashCal · Bezig: Weekly Sync", tipLiveNl);
+
+        var tipLivePt = TrayTooltipFormatter.Format([live], ["cal-1"], now, tz, "pt");
+        Assert.Equal("FlashCal · Em curso: Weekly Sync", tipLivePt);
+
         var tipClearFr = TrayTooltipFormatter.Format([], ["cal-1"], now, tz, "fr");
         Assert.Equal("FlashCal · Aucun autre RDV", tipClearFr);
 
@@ -33,6 +39,12 @@ public sealed class TrayTooltipFormatterTests
 
         var tipClearEs = TrayTooltipFormatter.Format([], ["cal-1"], now, tz, "es");
         Assert.Equal("FlashCal · Sin más reuniones", tipClearEs);
+
+        var tipClearNl = TrayTooltipFormatter.Format([], ["cal-1"], now, tz, "nl");
+        Assert.Equal("FlashCal · Geen afspraken meer", tipClearNl);
+
+        var tipClearPt = TrayTooltipFormatter.Format([], ["cal-1"], now, tz, "pt");
+        Assert.Equal("FlashCal · Sem mais reuniões", tipClearPt);
     }
 
     private static CalendarEvent MakeEvent(string id, string calId, string startIso, string endIso, string title) =>

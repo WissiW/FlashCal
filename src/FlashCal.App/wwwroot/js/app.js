@@ -123,9 +123,7 @@
     themeDarkBtn: $("themeDarkBtn"),
     themeLightBtn: $("themeLightBtn"),
     langSettingLabel: $("langSettingLabel"),
-    langEnBtn: $("langEnBtn"),
-    langFrBtn: $("langFrBtn"),
-    langEsBtn: $("langEsBtn"),
+    langSelect: $("langSelect"),
     reminderSettingLabel: $("reminderSettingLabel"),
     reminderLeadSelect: $("reminderLeadSelect"),
     icsSettingLabel: $("icsSettingLabel"),
@@ -198,6 +196,8 @@
   function locale() {
     if (state.lang === "fr") return "fr-FR";
     if (state.lang === "es") return "es-ES";
+    if (state.lang === "nl") return "nl-NL";
+    if (state.lang === "pt") return "pt-PT";
     return "en-GB";
   }
 
@@ -328,9 +328,7 @@
     dom.themeAutoBtn.classList.toggle("active", state.theme === "system");
     dom.themeDarkBtn.classList.toggle("active", state.theme === "dark");
     dom.themeLightBtn.classList.toggle("active", state.theme === "light");
-    dom.langEnBtn.classList.toggle("active", state.lang === "en");
-    dom.langFrBtn.classList.toggle("active", state.lang === "fr");
-    dom.langEsBtn.classList.toggle("active", state.lang === "es");
+    dom.langSelect.value = FC.I18N[state.lang] ? state.lang : "en";
     dom.reminderLeadSelect.value = String(state.reminderLeadMinutes);
     dom.autoStartCheckbox.checked = Boolean(state.autoStart);
     dom.showDeclinedCheckbox.checked = Boolean(state.showDeclined);
@@ -1280,15 +1278,13 @@
     dom.themeDarkBtn.addEventListener("click", () => setTheme("dark"));
     dom.themeLightBtn.addEventListener("click", () => setTheme("light"));
 
-    const setLang = (lang) => {
+    dom.langSelect.addEventListener("change", () => {
+      const lang = FC.I18N[dom.langSelect.value] ? dom.langSelect.value : "en";
       state.lang = lang;
       dom.toast.hidden = true;
       postHost("updateSettings", { language: lang });
       render();
-    };
-    dom.langEnBtn.addEventListener("click", () => setLang("en"));
-    dom.langFrBtn.addEventListener("click", () => setLang("fr"));
-    dom.langEsBtn.addEventListener("click", () => setLang("es"));
+    });
     dom.reminderLeadSelect.addEventListener("change", () => {
       state.reminderLeadMinutes = Number(dom.reminderLeadSelect.value);
       postHost("updateSettings", { reminderLeadMinutes: state.reminderLeadMinutes });

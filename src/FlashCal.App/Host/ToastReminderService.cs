@@ -123,6 +123,8 @@ internal sealed class ToastReminderService : IDisposable
         {
             "fr" => "fr",
             "es" => "es",
+            "nl" => "nl",
+            "pt" => "pt",
             _ => "en"
         };
         var localStart = ev.StartUtc.ToLocalTime();
@@ -136,12 +138,16 @@ internal sealed class ToastReminderService : IDisposable
             {
                 "fr" => $"Rejoindre {providerName}",
                 "es" => $"Unirse a {providerName}",
+                "nl" => $"Deelnemen aan {providerName}",
+                "pt" => $"Entrar em {providerName}",
                 _ => $"Join {providerName}"
             }
             : lang switch
             {
                 "fr" => "Rejoindre",
                 "es" => "Unirse",
+                "nl" => "Deelnemen",
+                "pt" => "Entrar",
                 _ => "Join"
             };
         var safeDeep = MeetingLinkResolver.ToTeamsDeepLink(safeHttps);

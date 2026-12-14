@@ -60,24 +60,32 @@ internal sealed class TrayAndHotkeyService : IDisposable
         {
             "fr" => "fr",
             "es" => "es",
+            "nl" => "nl",
+            "pt" => "pt",
             _ => "en"
         };
         _toggleItem.Text = lang switch
         {
             "fr" => "Afficher / Masquer FlashCal",
             "es" => "Mostrar / Ocultar FlashCal",
+            "nl" => "FlashCal tonen / verbergen",
+            "pt" => "Mostrar / Ocultar FlashCal",
             _ => "Show / Hide FlashCal"
         };
         _syncItem.Text = lang switch
         {
             "fr" => "Actualiser maintenant",
             "es" => "Actualizar ahora",
+            "nl" => "Nu vernieuwen",
+            "pt" => "Atualizar agora",
             _ => "Refresh now"
         };
         _quitItem.Text = lang switch
         {
             "fr" => "Quitter FlashCal",
             "es" => "Salir de FlashCal",
+            "nl" => "FlashCal afsluiten",
+            "pt" => "Sair do FlashCal",
             _ => "Quit FlashCal"
         };
     }

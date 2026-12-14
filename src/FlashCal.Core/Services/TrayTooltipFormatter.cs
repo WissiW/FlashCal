@@ -17,6 +17,8 @@ public static class TrayTooltipFormatter
         {
             "fr" => "fr",
             "es" => "es",
+            "nl" => "nl",
+            "pt" => "pt",
             _ => "en"
         };
         var enabledSet = enabledCalendarIds is { Count: > 0 }
@@ -68,6 +70,8 @@ public static class TrayTooltipFormatter
             {
                 "fr" => "FlashCal · En cours: ",
                 "es" => "FlashCal · En curso: ",
+                "nl" => "FlashCal · Bezig: ",
+                "pt" => "FlashCal · Em curso: ",
                 _ => "FlashCal · Live: "
             };
             return ClampWithEllipsis(prefix + live.Title.Trim());
@@ -77,6 +81,8 @@ public static class TrayTooltipFormatter
         {
             "fr" => "FlashCal · Aucun autre RDV",
             "es" => "FlashCal · Sin más reuniones",
+            "nl" => "FlashCal · Geen afspraken meer",
+            "pt" => "FlashCal · Sem mais reuniões",
             _ => "FlashCal · Clear for today"
         };
     }

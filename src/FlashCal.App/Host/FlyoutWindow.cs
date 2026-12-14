@@ -594,6 +594,8 @@ internal sealed class FlyoutWindow : Form
                 {
                     "fr" => "fr",
                     "es" => "es",
+                    "nl" => "nl",
+                    "pt" => "pt",
                     _ => "en"
                 };
             }
