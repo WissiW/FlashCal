@@ -1,0 +1,21 @@
+// Embeds icon, manifest (PerMonitorV2, Windows 10/11) and version info with llvm-mingw windres,
+// using the windres of the target architecture (ARM64 or x64).
+fn main() {
+    println!("cargo:rerun-if-changed=assets/app.rc");
+    println!("cargo:rerun-if-changed=assets/app.manifest");
+    println!("cargo:rerun-if-changed=assets/flashcal.ico");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "aarch64".into());
+    let windres = match arch.as_str() {
+        "x86_64" => "x86_64-w64-mingw32-windres",
+        _ => "aarch64-w64-mingw32-windres",
+    };
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("app.res.o");
+    let st = std::process::Command::new(windres)
+        .args(["-I", "assets", "-O", "coff", "-i", "assets/app.rc", "-o"])
+        .arg(&out)
+        .status();
+    match st {
+        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", out.display()),
+        _ => println!("cargo:warning={windres} not found: building without icon/manifest"),
+    }
+}

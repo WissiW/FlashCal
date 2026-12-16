@@ -1,10 +1,5 @@
-bin/
-obj/
+target/
 dist/
-.vs/
-*.user
-*.suo
-*.log
-*.tmp
-TestResults/
-coverage/
+tools/webview2-baseline/bin/
+tools/webview2-baseline/obj/
+.private-terms

@@ -1,69 +1,92 @@
 # FlashCal
 
-A fast, compact Windows 11 taskbar calendar flyout for Microsoft 365 and live ICS calendars, built with .NET 10 and Edge WebView2.
+A fast, compact Windows 11 taskbar calendar flyout for Microsoft 365 (through the Work IQ CLI) and live ICS calendars.
 
-![FlashCal preview](docs/preview.png)
+Version 2 is a native rewrite in Rust: Win32, Direct2D, DirectWrite and DirectComposition. No WebView2, no .NET, one exe of about 1 MB with nothing to install next to it. It looks and behaves like 1.3, and an update from 1.3 keeps your settings, calendars, ICS feeds, shortcut and reminders.
+
+![Why we rebuilt FlashCal in Rust](docs/why-rust-comparison.png)
+
+<img src="docs/shots/readme-day-dark.png" alt="FlashCal 2: day view" width="340">
 
 ## Features
-- Instant taskbar flyout anchored above the active monitor taskbar (HiDPI-aware across x64 and ARM64) with click-outside hide, Escape dismiss, pin/detach always-on-top mode, live next-meeting tray tooltip, and customizable global hotkey (default `Ctrl+Alt+C`).
-- Multi-source calendars: combine Microsoft 365 (via Work IQ CLI) with one or more live `.ics` / `webcal://` subscriptions (Google Calendar, Apple iCloud, Outlook.com, Proton Calendar, Nextcloud), or run in pure ICS mode without installing Work IQ.
-- Two-tier smart sync over a persistent `workiq.exe mcp` stdio session (with automatic 10-minute idle shutdown and CLI fallback): pipelined 3-worker window slicing cuts full 42-day syncs from ~63s to ~8-10s and near-term refreshes to ~2-3s, merged cleanly into a 42-day local cache.
-- One-click Copy Free Slots: computes your available windows locally across all enabled Work IQ and ICS calendars (configurable work hours, weekend skipping, timezone label) and copies EN/FR/ES/NL/PT availability straight to your clipboard.
-- Real Outlook category colors (all 25 Microsoft Graph presets, pushed directly from Core), per-feed custom Fluent color presets for ICS feeds, tentative diagonal stripes, declined muted styling, and side-by-side overlap lanes.
-- One-click Join directly from meeting cards and Windows 11 toast reminders (Teams desktop `msteams:` deep link with HTTPS fallback, plus Google Meet, Zoom, and Webex links with adaptive provider labels), one-click RSVP (Accept / Tentative / Decline), and inline quick event creation on Microsoft 365 calendars.
-- Contextual Next-Meeting pill that appears only when a meeting is live or starts within 15 minutes, keeping the panel uncluttered the rest of the day.
-- Day and Agenda views, 7-day strip, mini month picker, live search across cached events, multi-calendar toggles, System/Dark/Light Fluent themes (tracks Windows 11 theme live), English (default), French, Spanish, Dutch, and Portuguese UI, and optional manual GitHub update check in Settings.
-- Local JSON cache in `%LocalAppData%\FlashCal` so opening never waits on the network, with secret ICS subscription URLs encrypted at rest via Windows DPAPI (`CurrentUser`).
+- Flyout above the taskbar of the active monitor, hidden on click outside or Escape, pin to keep it on top and drag it anywhere. Global shortcut, `Ctrl+Alt+C` by default, editable in Settings.
+- Microsoft 365 through the [Work IQ CLI](https://github.com/microsoft/work-iq) (no app registration), live `.ics`, `webcal://` and `webcals://` feeds (Google Calendar, iCloud, Outlook.com, Proton, Nextcloud), or ICS feeds alone without Work IQ.
+- Day and Agenda views, 7-day strip, month picker, search, calendar toggles, the 25 Outlook category colours, a colour per ICS feed, tentative stripes, declined events muted, side-by-side overlaps.
+- One-click Join (Teams, Google Meet, Zoom, Webex), RSVP, quick event creation on Microsoft 365 calendars, toast reminders with a Join button.
+- Copy free slots: your free time across every enabled calendar, with work hours and weekends skipped, copied as text in English, French, Spanish, Dutch or Portuguese. When the last sync failed, was partial or is old, the panel and the copied text say so ("data from 14:05"), so a failed calendar never reads as free time.
+- Live tray tooltip with the next or current meeting, Auto / Dark / Light theme that follows Windows live, 5 languages.
+- Fast sync: a refresh covers the next 8 days in a few seconds, a full 42-day sync runs every 20 minutes (10 to 120). Throttling (`429 Retry-After`) is honoured, and a page that fails never deletes the events already cached for that week.
 
-## Supported architectures
-- Windows 11 x64 (`win-x64`)
-- Windows 11 ARM64 (`win-arm64`)
+<p>
+<img src="docs/shots/readme-agenda-light.png" alt="Agenda" width="260">
+<img src="docs/shots/readme-slots-light.png" alt="Free slots" width="260">
+<img src="docs/shots/readme-ics-dark.png" alt="ICS feeds" width="260">
+</p>
 
-Both builds are packaged automatically by GitHub Actions on each release tag (`v*`).
-
-## Prerequisites
-1. Windows 11 (built-in Microsoft Edge WebView2 Runtime).
-2. Choose at least one calendar source (or combine both):
-   - **Live ICS subscriptions (no CLI needed):** open **Calendars > Add ICS feed** (or **Settings > ICS feeds**) and paste any `https://` or `webcal://` subscription URL from Google Calendar, Apple iCloud, Outlook.com, Proton, or Nextcloud. FlashCal polls feeds automatically using `ETag` / `Last-Modified` conditional requests and encrypts URLs locally with Windows DPAPI.
-   - **Microsoft 365 via [Microsoft Work IQ CLI](https://github.com/microsoft/work-iq)** (enables categories, RSVP, and quick event creation):
+## Install
+1. Download `FlashCal-win-x64.zip` (Intel or AMD PCs) or `FlashCal-win-arm64.zip` (Snapdragon PCs) from [Releases](https://github.com/WissiW/FlashCal/releases).
+2. Extract it to a folder of your choice and run `FlashCal.exe`. It sits in the notification area.
+3. Choose at least one calendar source:
+   - ICS feeds: open Calendars > Add ICS feed and paste an `https://` or `webcal://` subscription URL.
+   - Microsoft 365: install the Work IQ CLI.
      ```powershell
      npm install -g @microsoft/workiq
      workiq accept-eula
      ```
-     If `workiq.exe` is installed outside `PATH` or `%APPDATA%\npm`, set `FLASHCAL_WORKIQ_PATH` or `"workIqPath"` in `%LocalAppData%\FlashCal\settings.json`.
+     If `workiq.exe` is not on `PATH` or in `%APPDATA%\npm`, set `FLASHCAL_WORKIQ_PATH` or `"workIqPath"` in Settings.
 
-## Updating
-Your settings, selected calendars, encrypted ICS feeds, and cache live separately under `%LocalAppData%\FlashCal`, so updating never erases your data:
-1. Open **Settings > Check** (next to the version) to open the latest GitHub Release and download `FlashCal-win-x64.zip` or `FlashCal-win-arm64.zip`.
-2. Right-click the FlashCal tray icon and select **Quit FlashCal**.
-3. Extract the new zip over your existing FlashCal folder (replacing the old files) and launch `FlashCal.exe`.
 
-If you installed via Scoop, simply run `scoop update flashcal`.
+## Update from 1.x
+Same gesture as before:
+1. Right-click the FlashCal tray icon > Quit FlashCal.
+2. Extract the 2.0 zip over your FlashCal folder (replace `FlashCal.exe`) and run `FlashCal.exe`.
 
-## Build from source
-Requires [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
+On first start FlashCal 2 imports, read-only, what 1.3 saved in `%LocalAppData%\FlashCal`: theme, language, shortcut, reminders, enabled and declined calendars, sync intervals, work hours, Work IQ path, window size and position, ICS feeds (URLs decrypted and encrypted again for 2.0), and the event cache, so the first open is instant. It keeps the same notification identity and the same start-with-Windows entry, so notifications and autostart carry on.
 
-```powershell
-# Run unit tests
-dotnet test tests\FlashCal.Core.Tests\FlashCal.Core.Tests.csproj -c Release
+FlashCal 2 writes its own data to `%LocalAppData%\FlashCal-Rust` and never changes the 1.3 files. The old .NET files stay in the folder and are not used, so you can delete everything except `FlashCal.exe`. To go back to 1.3, extract the 1.3 zip over the folder again.
 
-# Build and publish for your Windows architecture (auto-detects win-x64 or win-arm64)
-.\scripts\Publish-FlashCal.ps1
+If you installed 1.x with Scoop, `scoop update flashcal` does the same (manifest in `packaging/scoop`).
 
-# Or build a standalone self-contained x64 package
-.\scripts\Publish-FlashCal.ps1 -Runtime win-x64 -SelfContained -NoLaunch
-```
+Later updates: Settings > Check opens the latest release.
 
-## Architecture and roadmap
-FlashCal isolates calendar access behind `ICalendarProvider` (`src/FlashCal.Core/Providers/ICalendarProvider.cs`) composed through `CompositeCalendarProvider`, with a modular WebView2 frontend (`wwwroot/js/{i18n,palette,layout,preview,app}.js`):
-- v1.0: `WorkIqCliProvider` (zero Entra app registration needed for Microsoft 365 Copilot / Work IQ users).
-- v1.1: `IcsCalendarProvider` (RFC 5545 live `https://` and `webcal://` feeds with recurrence expansion, timezone conversion, video link detection, conditional ETag caching, and Windows DPAPI URL encryption).
-- v1.2: two-tier smart sync (`EventWindowMerger`) with wake-from-sleep refresh, native Windows 11 polish (AUMID toast registration, adaptive toast Join labels, live next-meeting tray tooltip, System theme tracking, editable global hotkey), 1-click Free Slots copy (`FreeSlotsCalculator`), modular frontend, and manual GitHub release check + Scoop manifest.
-- v1.3: persistent `workiq.exe mcp` stdio sync engine (`WorkIqMcpClient`) with 10-minute idle auto-shutdown, 3-worker pipelined window slicing (~6-7x faster full sync), batched metadata fetch, fast MCP writes, and 5 UI languages (EN default, FR, ES, NL, PT). See [`CHANGELOG.md`](CHANGELOG.md).
-- Planned: bring-your-own-Client-ID Microsoft Graph provider.
+## Numbers
+Same Windows 11 ARM64 laptop, 16 December 2026, median of 5 runs, warm disk cache.
+
+| | 1.3 (C# + WebView2) | 2.0 ARM64 | 2.0 x64 |
+|---|---|---|---|
+| App folder | 28.8 MB, 27 files, plus the .NET runtime | 1.0 MB, 1 file | 1.17 MB, 1 file |
+| Start to first frame | about 540 ms | 77 ms | 104 ms (emulated) |
+| Open from the tray | not measured | 9 ms, 28 ms after 60 s hidden | 9 ms, 32 ms (emulated) |
+| Private memory, first frame | 235 MB, 8 processes | 25 MB, 1 process | 38 MB (emulated) |
+| Private memory, hidden | 347 MB, 8 processes | 22 MB, 7.5 MB after 60 s | 28 MB after 60 s (emulated) |
+| Event cache on disk | 1.08 MB | 0.80 MB | 0.80 MB |
+
+Method:
+- Memory is the private bytes of the whole process tree. The Work IQ CLI is left out on both sides, since both versions use the same one.
+- 1.3 start time and first-frame memory: a WinForms + WebView2 host with the same HTML and data, runs 2 to 5 (run 1 was disk-cold). 1.3 hidden memory: the real 1.3 running in the tray. 2.0: `FlashCal.exe --bench`, a real window placed off screen. Start times vary from run to run: 74 to 92 ms on ARM64 over three bench runs that day (the infographic uses 90 ms).
+- The x64 build was measured on the same ARM64 PC under the x64 emulator, which is slower and uses more memory than a real x64 PC. Its sizes are exact, its times and memory are upper bounds.
+- The floor, the same exe drawing a plain colour only, is 72 ms to first frame and 7.0 MB after 60 s hidden on ARM64: what is left above it is the cost of Windows itself.
 
 ## Privacy
-All settings and calendar caches remain strictly local under `%LocalAppData%\FlashCal`. Secret ICS subscription URLs are encrypted on disk with Windows DPAPI (`DataProtectionScope.CurrentUser`) and are never exposed to the WebView2 UI or error logs. Update checks only run when you click **Check** in Settings (one HTTPS request to GitHub Releases API). No telemetry, no external servers.
+Everything stays on your PC. ICS URLs are encrypted with Windows DPAPI (current user) and never written to logs or file names (feeds are stored under a hash). The diagnostic log, `%LocalAppData%\FlashCal-Rust\flashcal-rs.log`, is a 128 KB ring with URLs cut to the host, and never holds titles, attendees or secrets. ICS feeds are fetched over `https` only, with private, loopback and link-local addresses refused, every redirect checked, and 10 MB at most. The update check is one request to the GitHub Releases API, only when you click Check. No telemetry.
+
+## Build from source
+Rust stable with the `aarch64-pc-windows-gnullvm` and `x86_64-pc-windows-gnullvm` targets and [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH` (user install, no Visual Studio needed).
+
+```bash
+cargo build --release                                        # ARM64
+cargo build --release --target x86_64-pc-windows-gnullvm     # x64
+cargo test --release
+scripts/package.sh                                           # both zips + Scoop manifest in dist/
+```
+
+The exe only links Windows system DLLs (d2d1, dwrite, dcomp, d3d11, user32, winhttp, the universal CRT).
+
+## Tests
+- `scripts/prove_arch.sh arm64|x64`: unit tests, a real Work IQ sync, `--selftest` (every screen and action for 20 rounds, memory per round), `--test-recovery` (the Work IQ process is killed mid-session, the next sync must recover), layout parity with 1.3's `layout.js` on the same data (0 differences), layered rendering equal to a one-pass render (0 differing pixels), ICS parity with 1.3's Ical.Net parser on the files in `tests/ics` (0 differences), snapshots and benches. All of it runs in a sandboxed data folder.
+- `scripts/sandbox_upgrade.py`: a copy of a 1.3 folder, the zip extracted over it, then the import, autostart, notification id and shortcut are checked, with Work IQ + ICS and with ICS alone.
+
+Other modes: `--snapshot out.png` (offscreen render), `--bench out.json`, `--sync-once out.json`, `--dump-layout`, `--run-offscreen 30`, `--background`.
 
 ## License
 MIT

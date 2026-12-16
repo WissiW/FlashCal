@@ -1,0 +1,1534 @@
+//! The flyout, drawn immediate-mode each frame with Direct2D. Same tokens and metrics as
+//! wwwroot/styles.css (sizes in DIPs = CSS px), so it reads like FlashCal v1.3.
+
+use crate::gfx::{Align, Gfx};
+use crate::i18n::{Tr, tr};
+use crate::layout;
+use crate::model::{Cache, Event, Settings};
+use crate::palette::{Color, Theme, event_colors, theme};
+use chrono::{DateTime, Duration, Local, NaiveDate, Timelike};
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum View { Day, Agenda }
+
+pub enum Body { Day(Vec<usize>, Vec<layout::Placed>), List(Vec<(NaiveDate, Vec<usize>)>, &'static str) }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    FreeSlots, Calendars, Refresh, Pin, Settings, BeginDrag,
+    SearchFocus, SearchClear,
+    Today, ViewDay, ViewAgenda, Add,
+    WeekPrev, WeekNext, SelectDay(NaiveDate),
+    Open(usize), Join(usize),
+    CloseOverlay, CopyLink(usize), OpenWeb(usize), Rsvp(usize, &'static str),
+    SlotDay, SlotWeek, CopySlots, WorkStart, WorkEnd,
+    OpenOutlook, Swallow, ToggleBackdrop,
+    // popovers and sheets added in 0.2
+    DatePicker, MonthPrev, MonthNext, PickDate(NaiveDate),
+    ToggleCal(usize), ToggleDeclined, AddIcs,
+    SetTheme(u8), OpenMenu(u8), SetLang(usize), SetReminder(u32), CaptureHotkey, ToggleAutostart, ToggleMica, Quit,
+    Focus(Field), Dur(i64), ToggleAllDay, ToggleTeams, Create, CreateDate, MoreInOutlook,
+    // 2.0.0: ICS feeds sheet, update check
+    IcsColor(usize), IcsCycle(usize), IcsDelete(usize), IcsSubmit, CheckUpdate, OpenRelease,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Hash)]
+pub enum Field { None, Title, Start, End, Attendees, Location, IcsUrl, IcsName }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Pop { None, Calendars, Settings, Month, Create, Ics }
+
+pub struct CreateForm {
+    pub title: String, pub date: NaiveDate, pub start: String, pub end: String,
+    pub all_day: bool, pub teams: bool, pub attendees: String, pub location: String,
+    pub error: Option<String>, pub busy: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct R { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+impl R {
+    pub fn has(&self, px: f32, py: f32) -> bool { px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h }
+    pub fn clip_to(&self, o: &R) -> R { self.inter(o) }
+    fn inter(&self, o: &R) -> R {
+        let x0 = self.x.max(o.x); let y0 = self.y.max(o.y);
+        let x1 = (self.x + self.w).min(o.x + o.w); let y1 = (self.y + self.h).min(o.y + o.h);
+        R { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
+    }
+}
+
+pub struct Frame { pub hits: Vec<(R, Act)>, clip: Option<R>, pub mouse: (f32, f32), pub content_h: f32, pub view_h: f32, pub animating: bool }
+impl Frame {
+    pub fn new(mouse: (f32, f32)) -> Frame { Frame { hits: vec![], clip: None, mouse, content_h: 0.0, view_h: 0.0, animating: false } }
+    fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, a: Act) {
+        let mut r = R { x, y, w, h };
+        if let Some(c) = &self.clip { r = r.inter(c); }
+        if r.w > 0.0 && r.h > 0.0 { self.hits.push((r, a)); }
+    }
+    fn hov(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let inside = R { x, y, w, h }.has(self.mouse.0, self.mouse.1);
+        inside && self.clip.map(|c| c.has(self.mouse.0, self.mouse.1)).unwrap_or(true)
+    }
+}
+
+pub struct App {
+    pub cache: Cache,
+    pub source: &'static str,
+    pub st: Settings,
+    pub tr: Tr,
+    pub dark: bool,
+    pub mica: bool,
+    pub vis: Vec<usize>,
+    pub sel: NaiveDate,
+    pub view: View,
+    pub query: String,
+    pub search_focus: bool,
+    pub scroll: f32,
+    pub scroll_target: f32,
+    pub detail: Option<usize>,
+    pub detail_t0: Instant,
+    pub slots_open: bool,
+    pub slots_t0: Instant,
+    pub slot_week: bool,
+    pub toast: Option<(String, Instant)>,
+    pub now_override: Option<DateTime<Local>>,
+    pub started: Instant,
+    pub syncing: bool,
+    pub pinned: bool,
+    pub w: f32,
+    pub h: f32,
+    pub need_initial_scroll: bool,
+    pub no_anim: bool,
+    /// bumped whenever events change (content cache key)
+    pub data_ver: u64,
+    pub pop: Pop,
+    pub pop_t0: Instant,
+    /// open dropdown in the settings popover: 1 language, 2 reminders
+    pub menu: u8,
+    pub month_view: NaiveDate,
+    pub month_for_create: bool,
+    pub form: CreateForm,
+    pub focus: Field,
+    pub capturing_hotkey: bool,
+    pub version: &'static str,
+    pub quit: bool,
+    /// last sync attempt failed (cache kept, data may be stale)
+    pub sync_failed: bool,
+    /// sync asked for by a click, started by the main loop (it owns the scheduler state)
+    pub want_sync: Option<crate::mcp::Trigger>,
+    pub ics: IcsForm,
+    /// last update check: Ok(update) or an error code; `update_busy` while it runs
+    pub update: Option<Result<crate::update::Update, String>>,
+    pub update_busy: bool,
+    /// Work IQ found on this PC (else ICS-only mode)
+    pub has_workiq: bool,
+}
+
+/// ICS sheet state; `hosts` caches each feed's host (the URL is decrypted once, never shown)
+#[derive(Default)]
+pub struct IcsForm { pub url: String, pub name: String, pub color: String, pub busy: bool, pub error: Option<String>, pub hosts: Vec<(String, String)> }
+
+pub const FOOTER: f32 = 32.0;
+
+impl App {
+    pub fn new(cache: Cache, source: &'static str, st: Settings, dark: bool) -> App {
+        let tr = tr(&st.language);
+        let mica = st.mica;
+        let pinned = st.is_pinned;
+        let mut a = App {
+            cache, source, tr, dark, mica, vis: vec![], sel: Local::now().date_naive(), view: View::Day, query: String::new(),
+            search_focus: false, scroll: 0.0, scroll_target: 0.0, detail: None, detail_t0: Instant::now(), slots_open: false,
+            slots_t0: Instant::now(), slot_week: false, toast: None, now_override: None, started: Instant::now(), syncing: false,
+            pinned, w: st.window_width.unwrap_or(460) as f32, h: st.window_height.unwrap_or(760) as f32, st,
+            need_initial_scroll: true, no_anim: false, data_ver: 0,
+            pop: Pop::None, pop_t0: Instant::now(), menu: 0, month_view: Local::now().date_naive(), month_for_create: false,
+            form: CreateForm { title: String::new(), date: Local::now().date_naive(), start: "09:00".into(), end: "09:30".into(), all_day: false, teams: true, attendees: String::new(), location: String::new(), error: None, busy: false },
+            focus: Field::None, capturing_hotkey: false, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, has_workiq: true,
+        };
+        a.refresh_visible();
+        a
+    }
+    pub fn now(&self) -> DateTime<Local> { self.now_override.unwrap_or_else(Local::now) }
+    pub fn th(&self) -> Theme { theme(self.dark) }
+    pub fn refresh_visible(&mut self) { self.vis = layout::visible_in(&self.cache.events, &self.st, &self.cache.calendars); self.data_ver += 1; }
+    pub fn set_cache(&mut self, mut c: Cache) {
+        c.finalize();
+        let keep = self.detail.and_then(|i| self.cache.events.get(i)).map(|e| e.id.clone());
+        self.cache = c;
+        self.detail = keep.and_then(|id| self.cache.events.iter().position(|e| e.id == id));
+        self.refresh_visible();
+    }
+    pub fn initial_scroll(&mut self) {
+        let now = self.now();
+        let y = if self.sel == now.date_naive() { ((now.hour() as f32) - 1.0).max(0.0) * 60.0 } else { 8.0 * 60.0 };
+        self.scroll = y; self.scroll_target = y;
+        self.need_initial_scroll = false;
+    }
+    pub fn select(&mut self, d: NaiveDate) {
+        self.sel = d;
+        self.initial_scroll();
+    }
+    pub fn toast(&mut self, s: &str) { self.toast = Some((s.to_string(), Instant::now())); }
+
+    /// "Données du 09:42, incomplètes" when the data behind free slots is doubtful: last sync
+    /// failed, partial (a page, a calendar or an ICS feed missing) or older than 15 minutes.
+    /// Rule of the ics-calendar plugin: a failed feed must never pass for free time.
+    pub fn data_note(&self) -> Option<String> {
+        let now = self.now();
+        let synced = self.cache.synced_local();
+        let partial = self.cache.last_error.as_deref().map(|e| !e.is_empty()).unwrap_or(false);
+        let stale_after = (self.st.sync_interval_minutes.max(1) as i64 * 3).max(15);
+        let stale = synced.map(|s| (now - s).num_minutes() > stale_after).unwrap_or(true);
+        if !stale && !partial && !self.sync_failed { return None; }
+        let x = self.tr.x;
+        let when = match synced {
+            Some(s) if s.date_naive() == now.date_naive() => layout::hm(s),
+            Some(s) => format!("{} {}", self.tr.date_short(s.date_naive()), layout::hm(s)),
+            None => "-".into(),
+        };
+        let mut t = Tr::fill(x.data_from, when);
+        if self.sync_failed { t = format!("{t}, {}", x.sync_failed); } else if partial { t = format!("{t}, {}", x.incomplete); }
+        Some(t)
+    }
+
+    /// Text put on the clipboard by "Copy free slots" (with the data note when doubtful)
+    pub fn slots_copy_text(&self) -> String {
+        let text = layout::free_slots(&self.cache.events, &self.st, self.sel, self.slot_week, self.now(), &self.tr).1;
+        match self.data_note() { Some(n) => format!("{text}\n({n})"), None => text }
+    }
+
+    fn anim(&self, t0: Instant, ms: f32) -> f32 {
+        if self.no_anim { return 1.0; }
+        let t = (t0.elapsed().as_secs_f32() * 1000.0 / ms).clamp(0.0, 1.0);
+        // cubic-bezier(0.23, 1, 0.32, 1) is close to easeOutQuint
+        1.0 - (1.0 - t).powi(5)
+    }
+
+    /// Overlays (sheet, popover, toast) are drawn in one immediate pass; otherwise the window
+    /// is split in a base layer (chrome) and a scrolled content surface moved by DirectComposition.
+    pub fn overlay_active(&self) -> bool {
+        self.detail.is_some() || self.slots_open || self.pop != Pop::None || self.toast.as_ref().map(|(_, t0)| t0.elapsed().as_secs_f32() < 1.8).unwrap_or(false)
+    }
+
+    fn body_model(&self) -> Body {
+        let searching = !self.query.trim().is_empty();
+        if self.view == View::Day && !searching {
+            let (all_day, placed) = layout::day_layout(&self.cache.events, &self.vis, self.sel);
+            Body::Day(all_day, placed)
+        } else {
+            let groups = if searching { layout::search(&self.cache.events, &self.vis, &self.query) } else { layout::agenda(&self.cache.events, &self.vis, self.sel) };
+            Body::List(groups, if searching { self.tr.no_results } else { self.tr.no_events_agenda })
+        }
+    }
+
+    pub fn body_height(&self, body: &Body) -> f32 {
+        match body {
+            Body::Day(..) => 8.0 + 1440.0 + 16.0,
+            Body::List(groups, _) => {
+                let mut y: f32 = 8.0;
+                for (_, list) in groups {
+                    y += 18.0 + 4.0 + 1.0 + 6.0;
+                    for &i in list {
+                        let e = &self.cache.events[i];
+                        let has_sub = e.location.as_deref().filter(|s| !s.is_empty()).or(e.organizer_name.as_deref()).is_some();
+                        y += if has_sub { 52.0 } else { 36.0 } + 4.0;
+                    }
+                    y += 10.0;
+                }
+                (y + 16.0).max(80.0)
+            }
+        }
+    }
+
+    /// Everything above the scrolled body. Returns the body top.
+    fn chrome(&self, g: &Gfx, f: &mut Frame, t: &Theme, body: &Body) -> f32 {
+        let w = self.w;
+        let mut y = 0.0;
+        self.topbar(g, f, t, w);
+        y += 40.0;
+        self.search(g, f, t, w, y);
+        y += 40.0;
+        self.controls(g, f, t, w, y);
+        y += 38.0;
+        y = self.week(g, f, t, w, y);
+        let now = self.now();
+        if self.query.trim().is_empty() {
+            if let Some(n) = layout::next_meeting(&self.cache.events, &self.vis, now.timestamp()) {
+                y = self.next_pill(g, f, t, w, y, &n);
+            }
+        }
+        if let Some(err) = self.cache.last_error.as_deref().filter(|e| !e.is_empty()) {
+            y += 8.0;
+            g.fill_rr(12.0, y, w - 24.0, 28.0, 7.0, Color::rgba(230, 188, 60, 0.14));
+            g.stroke_rr(12.0, y, w - 24.0, 28.0, 7.0, Color::rgba(230, 188, 60, 0.35), 1.0);
+            g.text(err, 11.5, 400, 22.0, y, w - 44.0, 28.0, t.ink, Align::Left);
+            y += 28.0;
+        }
+        if let Body::Day(all_day, _) = body { if !all_day.is_empty() { y = self.all_day(g, f, t, w, y, all_day); } }
+        y
+    }
+
+    fn body(&self, g: &Gfx, f: &mut Frame, t: &Theme, top: f32, bottom: f32, body: &Body, scroll: f32, bar: bool) {
+        let now = self.now();
+        let today = now.date_naive();
+        match body {
+            Body::Day(all_day, placed) => self.timeline(g, f, t, self.w, top, bottom, placed, !all_day.is_empty(), today, now, scroll, bar),
+            Body::List(groups, empty) => self.agenda(g, f, t, self.w, top, bottom, groups, today, empty, scroll, bar),
+        }
+    }
+
+    fn bg(&self, t: &Theme) -> Color { if self.mica { t.bg.with_alpha(if t.dark { 0.80 } else { 0.84 }) } else { t.bg } }
+
+    /// Full immediate frame (snapshots, overlays, and the comparison mode)
+    fn paint_bg(&self, g: &Gfx, t: &Theme) {
+        g.clear(self.bg(t));
+        if self.st.backdrop {
+            let p = crate::model::own_dir().join("backdrop.png");
+            if p.exists() { g.backdrop(&p, self.w, self.h, g.dpi(), backdrop_opacity(t.dark), self.bg(t)); }
+        }
+    }
+
+    pub fn draw(&self, g: &Gfx, f: &mut Frame) {
+        let t = self.th();
+        self.paint_bg(g, &t);
+        if crate::gfx::dbg("clear") { return; }
+        let body = self.body_model();
+        let top = self.chrome(g, f, &t, &body);
+        self.body(g, f, &t, top, self.h - FOOTER, &body, self.scroll, true);
+        self.footer(g, f, &t, self.w, self.h);
+        self.overlays(g, f, &t);
+    }
+
+    /// Base layer only: background + chrome + footer. Returns (body top, body bottom, body height).
+    pub fn draw_base(&self, g: &Gfx, f: &mut Frame) -> (f32, f32, f32) {
+        let t = self.th();
+        self.paint_bg(g, &t);
+        let body = self.body_model();
+        let top = self.chrome(g, f, &t, &body);
+        self.footer(g, f, &t, self.w, self.h);
+        (top, self.h - FOOTER, self.body_height(&body))
+    }
+
+    /// Window of the scrolled content kept in the surface: three screens around the viewport,
+    /// so a long agenda never allocates a giant bitmap. Returns (s0, height).
+    pub fn content_window(content_h: f32, view_h: f32, scroll: f32, cur_s0: Option<f32>) -> (f32, f32) {
+        let hgt = content_h.min(view_h * 3.0).max(1.0);
+        let max_s0 = (content_h - hgt).max(0.0);
+        if let Some(s0) = cur_s0 { if scroll >= s0 && scroll + view_h <= s0 + hgt && s0 <= max_s0 { return (s0, hgt); } }
+        (((scroll - view_h).max(0.0)).min(max_s0).floor(), hgt)
+    }
+
+    /// Scrolled content from s0, transparent background, `hgt` tall.
+    pub fn draw_content(&self, g: &Gfx, f: &mut Frame, s0: f32, hgt: f32) -> f32 {
+        let t = self.th();
+        let body = self.body_model();
+        let ch = self.body_height(&body);
+        g.clip(0.0, 0.0, self.w, hgt);
+        self.body(g, f, &t, -s0, hgt, &body, 0.0, false);
+        g.unclip();
+        ch
+    }
+
+    fn key<T: std::hash::Hash>(&self, extra: T) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.sel, self.view == View::Day, &self.query, self.dark, self.mica, self.data_ver, (self.w * 4.0) as u32, self.st.backdrop).hash(&mut h);
+        let now = self.now();
+        (now.date_naive(), now.hour(), now.minute()).hash(&mut h);
+        extra.hash(&mut h);
+        h.finish()
+    }
+    pub fn content_key<T: std::hash::Hash>(&self, extra: T) -> u64 { self.key(("content", extra)) }
+    pub fn base_key(&self, hover: Option<usize>) -> u64 {
+        let caret = self.search_focus && (self.started.elapsed().as_millis() / 530) % 2 == 0;
+        let spin = if self.syncing { self.started.elapsed().as_millis() / 8 } else { 0 };
+        self.key(("base", hover, self.search_focus, caret, spin, self.syncing, self.pinned, self.cache.last_error.is_some(), self.slots_open))
+    }
+
+    fn overlays(&self, g: &Gfx, f: &mut Frame, t: &Theme) {
+        let (w, h) = (self.w, self.h);
+        if self.slots_open { self.slots_popover(g, f, t, w); }
+        match self.pop {
+            Pop::Calendars => self.calendars_popover(g, f, t, w),
+            Pop::Settings => self.settings_popover(g, f, t, w),
+            Pop::Month => self.month_popover(g, f, t),
+            Pop::Create => self.create_sheet(g, f, t, w, h),
+            Pop::Ics => self.ics_sheet(g, f, t, w, h),
+            Pop::None => {}
+        }
+        if let Some(i) = self.detail { self.detail_sheet(g, f, t, w, h, i); }
+        if let Some((msg, t0)) = &self.toast {
+            let age = t0.elapsed().as_secs_f32();
+            if age < 1.8 {
+                let a = if age < 0.15 { age / 0.15 } else if age > 1.5 { (1.8 - age) / 0.3 } else { 1.0 };
+                let tw = g.measure(msg, 12.0, 500) + 24.0;
+                let tx = (w - tw) / 2.0;
+                let ty = h - FOOTER - 44.0;
+                g.shadow(tx, ty, tw, 32.0, 8.0, t.shadow.with_alpha(a), 10.0, 6.0);
+                g.fill_rr(tx, ty, tw, 32.0, 8.0, t.popover.with_alpha(a));
+                g.stroke_rr(tx, ty, tw, 32.0, 8.0, t.border_strong.with_alpha(a), 1.0);
+                g.text(msg, 12.0, 500, tx, ty, tw, 32.0, t.ink.with_alpha(a), Align::Center);
+                f.animating = true;
+            }
+        }
+    }
+
+    fn icon_btn(&self, g: &Gfx, f: &mut Frame, t: &Theme, x: f32, y: f32, icon: &str, act: Act, pressed: bool) {
+        let hov = f.hov(x, y, 28.0, 28.0);
+        if pressed { g.fill_rr(x, y, 28.0, 28.0, 6.0, t.accent_soft); }
+        else if hov { g.fill_rr(x, y, 28.0, 28.0, 6.0, t.surface_hover); }
+        let c = if pressed { t.accent } else if hov { t.ink } else { t.ink2 };
+        let rot = icon == "refresh" && self.syncing;
+        if rot {
+            let ang = self.started.elapsed().as_secs_f32() * 360.0 / 0.65;
+            unsafe {
+                let m = windows_numerics::Matrix3x2::rotation_around(ang, windows_numerics::Vector2 { x: x + 14.0, y: y + 14.0 });
+                g.dc.SetTransform(&m);
+            }
+            f.animating = true;
+        }
+        g.icon(icon, x + 6.0, y + 6.0, 16.0, c, 1.7);
+        if rot { unsafe { g.dc.SetTransform(&windows_numerics::Matrix3x2::identity()); } }
+        f.hit(x, y, 28.0, 28.0, act);
+    }
+
+    fn topbar(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32) {
+        g.icon("brand", 12.0, 11.0, 18.0, t.ink, 1.6);
+        g.icon("bolt", 12.0, 11.0, 18.0, t.accent, 0.0);
+        let nw = g.text("FlashCal", 14.0, 600, 38.0, 0.0, 120.0, 40.0, t.ink, Align::Left);
+        // v1.3 drag handle: the brand moves the pinned (detached) window
+        if self.pinned { f.hit(6.0, 2.0, 32.0 + nw + 20.0, 36.0, Act::BeginDrag); }
+        let dot = if self.syncing { t.accent } else if self.cache.last_error.is_some() { t.danger } else { t.ok };
+        g.circle(38.0 + nw + 8.0 + 3.5, 20.0, 3.5, dot.with_alpha(0.9));
+        let mut x = w - 12.0 - 28.0;
+        let y = 6.0;
+        self.icon_btn(g, f, t, x, y, "gear", Act::Settings, self.pop == Pop::Settings); x -= 32.0;
+        self.icon_btn(g, f, t, x, y, "pin", Act::Pin, self.pinned); x -= 32.0;
+        self.icon_btn(g, f, t, x, y, "refresh", Act::Refresh, false); x -= 32.0;
+        self.icon_btn(g, f, t, x, y, "layers", Act::Calendars, self.pop == Pop::Calendars); x -= 32.0;
+        self.icon_btn(g, f, t, x, y, "clock", Act::FreeSlots, self.slots_open);
+    }
+
+    fn search(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, y: f32) {
+        let (x, bw) = (12.0, w - 24.0);
+        g.fill_rr(x, y, bw, 32.0, 8.0, t.surface);
+        g.stroke_rr(x, y, bw, 32.0, 8.0, if self.search_focus { t.accent } else { t.border }, 1.0);
+        g.icon("search", x + 10.0, y + 8.5, 15.0, t.muted, 1.8);
+        let tx = x + 10.0 + 15.0 + 8.0 + 3.0;
+        let tw = bw - (tx - x) - 34.0;
+        f.hit(x, y, bw, 32.0, Act::SearchFocus);
+        if self.query.is_empty() {
+            g.text(self.tr.search, 12.5, 400, tx, y, tw, 32.0, t.muted, Align::Left);
+            if self.search_focus { self.caret(g, t, tx, y); }
+        } else {
+            let qw = g.text(&self.query, 12.5, 400, tx, y, tw, 32.0, t.ink, Align::Left);
+            if self.search_focus { self.caret(g, t, tx + qw + 1.0, y); }
+            let cx = x + bw - 6.0 - 20.0;
+            let hov = f.hov(cx, y + 6.0, 20.0, 20.0);
+            if hov { g.fill_rr(cx, y + 6.0, 20.0, 20.0, 4.0, t.surface_hover); }
+            g.icon("close", cx + 3.5, y + 9.5, 13.0, if hov { t.ink } else { t.muted }, 2.0);
+            f.hit(cx, y + 6.0, 20.0, 20.0, Act::SearchClear);
+        }
+    }
+    fn caret(&self, g: &Gfx, t: &Theme, x: f32, y: f32) {
+        let on = self.no_anim || (self.started.elapsed().as_millis() / 530) % 2 == 0;
+        if on { g.fill_rect(x, y + 9.0, 1.0, 14.0, t.ink); }
+    }
+
+    fn controls(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, y: f32) {
+        let label = self.tr.date_long(self.sel);
+        let lw = g.measure(&label, 15.0, 600);
+        let bw = 4.0 + lw + 6.0 + 14.0 + 8.0;
+        if f.hov(12.0, y, bw, 30.0) { g.fill_rr(12.0, y, bw, 30.0, 6.0, t.surface_hover); }
+        g.text(&label, 15.0, 600, 16.0, y, lw + 2.0, 30.0, t.ink, Align::Left);
+        g.icon("down", 16.0 + lw + 6.0, y + 8.0, 14.0, t.ink, 2.0);
+        f.hit(12.0, y, bw, 30.0, Act::DatePicker);
+        let today = self.now().date_naive();
+        if self.sel != today {
+            let tx = 12.0 + bw + 6.0;
+            let tw = g.measure(self.tr.today, 11.5, 500) + 16.0;
+            let hov = f.hov(tx, y + 3.0, tw, 24.0);
+            g.fill_rr(tx, y + 3.0, tw, 24.0, 6.0, if hov { t.surface_hover } else { t.surface });
+            g.stroke_rr(tx, y + 3.0, tw, 24.0, 6.0, t.border_strong, 1.0);
+            g.text(self.tr.today, 11.5, 500, tx, y + 3.0, tw, 24.0, t.accent, Align::Center);
+            f.hit(tx, y + 3.0, tw, 24.0, Act::Today);
+        }
+        // add button
+        let ax = w - 12.0 - 28.0;
+        let hov = f.hov(ax, y + 1.0, 28.0, 28.0);
+        g.fill_rr(ax, y + 1.0, 28.0, 28.0, 7.0, if hov { t.accent_solid_hover } else { t.accent_solid });
+        g.icon("plus", ax + 6.5, y + 7.5, 15.0, Color::hex(0xFFFFFF), 2.2);
+        f.hit(ax, y + 1.0, 28.0, 28.0, Act::Add);
+        // segmented
+        let w1 = g.measure(self.tr.day, 12.0, 600) + 20.0;
+        let w2 = g.measure(self.tr.agenda, 12.0, 600) + 20.0;
+        let sw = w1 + w2 + 6.0;
+        let sx = ax - 6.0 - sw;
+        g.fill_rr(sx, y + 1.0, sw, 30.0 - 2.0, 7.0, t.surface);
+        g.stroke_rr(sx, y + 1.0, sw, 28.0, 7.0, t.border, 1.0);
+        for (i, (lbl, bwid, act, active)) in [(self.tr.day, w1, Act::ViewDay, self.view == View::Day), (self.tr.agenda, w2, Act::ViewAgenda, self.view == View::Agenda)].into_iter().enumerate() {
+            let bx = sx + 3.0 + if i == 0 { 0.0 } else { w1 };
+            let by = y + 3.0;
+            let hov = f.hov(bx, by, bwid, 24.0);
+            if active { g.fill_rr(bx, by, bwid, 24.0, 5.0, t.seg_active); }
+            else if hov { g.fill_rr(bx, by, bwid, 24.0, 5.0, t.surface_hover); }
+            g.text(lbl, 12.0, if active { 600 } else { 500 }, bx, by, bwid, 24.0, if active { t.ink } else { t.ink2 }, Align::Center);
+            f.hit(bx, by, bwid, 24.0, act);
+        }
+    }
+
+    fn week(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, y: f32) -> f32 {
+        let ph = 58.0;
+        let today = self.now().date_naive();
+        let ws = layout::week_start(self.sel);
+        let ny = y + (ph - 36.0) / 2.0;
+        for (x, icon, act) in [(8.0, "left", Act::WeekPrev), (w - 8.0 - 24.0, "right", Act::WeekNext)] {
+            let hov = f.hov(x, ny, 24.0, 36.0);
+            if hov { g.fill_rr(x, ny, 24.0, 36.0, 6.0, t.surface_hover); }
+            g.icon(icon, x + 5.0, ny + 11.0, 14.0, if hov { t.ink } else { t.muted }, 2.0);
+            f.hit(x, ny, 24.0, 36.0, act);
+        }
+        let gx = 8.0 + 24.0 + 4.0;
+        let gw = w - 2.0 * gx;
+        let cw = (gw - 6.0 * 2.0) / 7.0;
+        for i in 0..7 {
+            let d = ws + Duration::days(i);
+            let x = gx + i as f32 * (cw + 2.0);
+            let hov = f.hov(x, y, cw, ph);
+            if hov { g.fill_rr(x, y, cw, ph, 8.0, t.surface_hover); }
+            g.text(self.tr.weekdays_short[i as usize], 11.0, 500, x, y + 4.0, cw, 15.0, t.muted, Align::Center);
+            let cx = x + cw / 2.0;
+            let cy = y + 4.0 + 15.0 + 3.0 + 13.0;
+            let selected = d == self.sel;
+            let is_today = d == today;
+            if selected { g.circle(cx, cy, 13.0, t.accent_solid); }
+            let num = format!("{}", chrono::Datelike::day(&d));
+            let (col, wt) = if selected { (Color::hex(0xFFFFFF), 600) } else if is_today { (t.accent, 600) } else { (t.ink, 500) };
+            g.text(&num, 12.5, wt, cx - 13.0, cy - 13.0, 26.0, 26.0, col, Align::Center);
+            let has = self.vis.iter().any(|&k| layout::on_date(&self.cache.events[k], d));
+            if has { g.circle(cx, cy + 13.0 + 3.0 + 2.0, 2.0, if selected { t.accent } else { t.muted }); }
+            f.hit(x, y, cw, ph, Act::SelectDay(d));
+        }
+        let by = y + ph + 8.0;
+        g.fill_rect(0.0, by, w, 1.0, t.border);
+        by + 1.0
+    }
+
+    fn next_pill(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, y: f32, n: &layout::Next) -> f32 {
+        let e = &self.cache.events[n.idx];
+        let y = y + 8.0;
+        let (x, pw, ph) = (12.0, w - 24.0, if e.join_url.is_some() { 38.0 } else { 32.0 });
+        g.fill_rr(x, y, pw, ph, 8.0, t.surface);
+        g.stroke_rr(x, y, pw, ph, 8.0, t.border_strong, 1.0);
+        let badge = if n.live { self.tr.live_now.to_string() } else { self.tr.in_minutes(n.mins) };
+        let bw = g.text(&badge, 11.0, 600, x + 10.0, y, 120.0, ph, if n.live { t.now } else { t.accent }, Align::Left);
+        let mut right = x + pw - 8.0;
+        if e.join_url.is_some() {
+            let lbl = self.tr.join_short;
+            let jw = g.measure(lbl, 11.5, 600) + 20.0;
+            let jx = right - jw;
+            let hov = f.hov(jx, y + 7.0, jw, 24.0);
+            g.fill_rr(jx, y + 7.0, jw, 24.0, 6.0, if hov { t.accent_solid_hover } else { t.accent_solid });
+            g.text(lbl, 11.5, 600, jx, y + 7.0, jw, 24.0, Color::hex(0xFFFFFF), Align::Center);
+            f.hit(jx, y + 7.0, jw, 24.0, Act::Join(n.idx));
+            right = jx - 8.0;
+        }
+        let tx = x + 10.0 + bw + 8.0;
+        g.text(&e.title, 12.5, 500, tx, y, right - tx, ph, t.ink, Align::Left);
+        f.hit(x, y, right - x, ph, Act::Open(n.idx));
+        y + ph
+    }
+
+    fn all_day(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, y: f32, list: &[usize]) -> f32 {
+        let mut x = 12.0;
+        let mut cy = y + 8.0;
+        for &i in list {
+            let e = &self.cache.events[i];
+            let c = event_colors(e.color_preset.as_deref(), t.dark);
+            let tw = (g.measure(&e.title, 11.5, 500) + 8.0 + 3.0 + 6.0 + 8.0).min(w - 24.0);
+            if x + tw > w - 12.0 && x > 12.0 { x = 12.0; cy += 30.0; }
+            let hov = f.hov(x, cy, tw, 24.0);
+            let k = if hov { 1.08 } else { 1.0 };
+            g.fill_rr(x, cy, tw, 24.0, 6.0, c.surface.brighten(k));
+            g.stroke_rr(x, cy, tw, 24.0, 6.0, c.border, 1.0);
+            g.fill_rr(x + 8.0, cy + 6.0, 3.0, 12.0, 2.0, c.accent);
+            g.text(&e.title, 11.5, 500, x + 17.0, cy, tw - 25.0, 24.0, c.text, Align::Left);
+            f.hit(x, cy, tw, 24.0, Act::Open(i));
+            x += tw + 6.0;
+        }
+        let by = cy + 24.0 + 8.0;
+        g.fill_rect(0.0, by, w, 1.0, t.border);
+        by + 1.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn timeline(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, top: f32, bottom: f32, placed: &[layout::Placed], has_all_day: bool, today: NaiveDate, now: DateTime<Local>, scroll: f32, bar: bool) {
+        let vh = bottom - top;
+        f.view_h = vh;
+        f.content_h = 8.0 + 1440.0 + 16.0;
+        let clip = R { x: 0.0, y: top, w, h: vh };
+        g.clip(0.0, top, w, vh);
+        f.clip = Some(clip);
+        let oy = top - scroll;
+        let gx = 4.0 + 48.0;
+        let gr = w - 12.0;
+        // grid
+        g.fill_rect(gx, oy + 8.0, 1.0, 1440.0, t.grid_hour);
+        for hr in 0..24 {
+            let ly = oy + 8.0 + hr as f32 * 60.0;
+            if ly > bottom + 60.0 || ly < top - 60.0 { continue; }
+            g.fill_rect(gx, ly, gr - gx, 1.0, t.grid_hour);
+            g.line_dashed(gx, ly + 30.5, gr, ly + 30.5, t.grid_half, 1.0);
+            let under_pill = self.sel == today && (now.hour() as f32 * 60.0 + now.minute() as f32 - hr as f32 * 60.0).abs() < 12.0;
+            if hr > 0 && !under_pill {
+                let lbl = format!("{:02}:00", hr);
+                g.text(&lbl, 11.0, 400, 4.0, ly - 8.0, 48.0 - 8.0, 16.0, t.muted, Align::Right);
+            }
+        }
+        // events
+        let x0 = gx + 1.0 + 3.0;
+        let cw = gr - x0;
+        for p in placed {
+            let e = &self.cache.events[p.idx];
+            let ex = x0 + (p.lane as f32 / p.lanes as f32) * cw + 2.0;
+            let ew = (p.span as f32 / p.lanes as f32) * cw - 4.0;
+            let ey = oy + 8.0 + p.top + 1.0;
+            let eh = (p.height - 2.0).max(22.0);
+            if ey > bottom || ey + eh < top { continue; }
+            self.event_card(g, f, t, e, p.idx, ex, ey, ew, eh);
+        }
+        // now line
+        if self.sel == today {
+            let mins = now.hour() as f32 * 60.0 + now.minute() as f32;
+            let ny = oy + 8.0 + mins;
+            let lx = gx - 4.0;
+            g.circle(lx + 3.5, ny, 3.5, t.now);
+            g.fill_rect(lx + 7.0, ny - 0.75, gr - lx - 7.0, 1.5, t.now);
+            let lbl = layout::hm(now);
+            let bw = g.measure(&lbl, 10.0, 600) + 8.0;
+            let bx = lx - 8.0 - bw;
+            g.fill_rr(bx, ny - 7.5, bw, 15.0, 4.0, t.now);
+            g.text(&lbl, 10.0, 600, bx, ny - 7.5, bw, 15.0, Color::hex(0xFFFFFF), Align::Center);
+        }
+        if placed.is_empty() && !has_all_day {
+            let ey = top + 24.0;
+            g.text(self.tr.no_events_day, 13.0, 400, gx, ey, gr - gx, 40.0, t.muted, Align::Center);
+        }
+        f.clip = None;
+        g.unclip();
+        if bar { self.scrollbar(g, t, w, top, vh, f.content_h, scroll); }
+    }
+
+    /// (x, y, w, h) of the scrollbar thumb, None when everything fits
+    pub fn thumb(w: f32, top: f32, vh: f32, ch: f32, scroll: f32) -> Option<(f32, f32, f32, f32)> {
+        if ch <= vh + 0.5 { return None; }
+        let th = (vh * vh / ch).max(24.0);
+        let ty = top + (scroll / (ch - vh)).clamp(0.0, 1.0) * (vh - th);
+        Some((w - 6.0, ty, 6.0, th))
+    }
+
+    fn scrollbar(&self, g: &Gfx, t: &Theme, w: f32, top: f32, vh: f32, ch: f32, scroll: f32) {
+        if let Some((x, y, tw, th)) = Self::thumb(w, top, vh, ch, scroll) { g.fill_rr(x, y, tw, th, 3.0, t.border_strong); }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn event_card(&self, g: &Gfx, f: &mut Frame, t: &Theme, e: &Event, idx: usize, x: f32, y: f32, w: f32, h: f32) {
+        let c = event_colors(e.color_preset.as_deref(), t.dark);
+        let resp = e.resp();
+        let show = e.show();
+        let declined = resp == "declined";
+        let tentative = !declined && (show == "tentative" || resp == "tentativelyaccepted");
+        let free = !declined && !tentative && show == "free";
+        let hov = f.hov(x, y, w, h);
+        let k = if hov { 1.09 } else { 1.0 };
+        let (surface, border, accent, ink, muted) = if declined {
+            (t.surface.with_alpha(0.72), t.border, t.muted.with_alpha(0.72), t.muted.with_alpha(0.72), t.muted.with_alpha(0.72))
+        } else {
+            (if free { Color { a: 0.0, ..c.surface } } else { c.surface.brighten(k) }, if free { c.accent } else { c.border.brighten(k) }, c.accent, c.text, c.muted)
+        };
+        g.fill_rr(x, y, w, h, 7.0, surface);
+        if tentative { g.stroke_rr_dashed(x, y, w, h, 7.0, border, 1.0); } else { g.stroke_rr(x, y, w, h, 7.0, border, 1.0); }
+        // accent bar clipped to the card's left edge
+        g.clip(x, y, 3.0, h);
+        if tentative {
+            let mut sy = y - 6.0;
+            while sy < y + h + 6.0 {
+                g.line(x - 1.0, sy + 4.0, x + 4.0, sy - 1.0, accent, 2.1);
+                sy += 6.0;
+            }
+        } else {
+            g.fill_rr(x, y, 10.0, h, 7.0, accent);
+        }
+        g.unclip();
+        // badges
+        let mut right = x + w - 6.0;
+        if e.join_url.is_some() && !declined {
+            let bx = right - 22.0;
+            let by = y + 3.0;
+            let bh = (h - 6.0).min(20.0);
+            let hb = f.hov(bx, by, 22.0, bh);
+            g.fill_rr(bx, by, 22.0, bh, 5.0, if hb { t.accent_solid_hover } else { t.accent_solid });
+            g.icon("video", bx + 5.0, by + bh / 2.0 - 6.0, 12.0, Color::hex(0xFFFFFF), 2.0);
+            f.hit(x, y, w, h, Act::Open(idx));
+            f.hit(bx, by, 22.0, bh, Act::Join(idx));
+            right = bx - 4.0;
+        } else {
+            f.hit(x, y, w, h, Act::Open(idx));
+        }
+        if e.is_recurring && w >= 96.0 {
+            let iy = if e.join_url.is_some() && !declined { y + 3.0 + ((h - 6.0).min(20.0) - 11.0) / 2.0 } else { y + 5.0 };
+            g.icon("recur", right - 11.0, iy, 11.0, muted.with_alpha(0.85), 2.0);
+            right -= 15.0;
+        }
+        let tx = x + 9.0;
+        let tw = right - tx;
+        let tall = h >= 54.0;
+        g.clip(x, y, w, h);
+        let title_h = if tall {
+            g.text_wrap(&e.title, 12.0, 600, tx, y + 3.0, tw, 30.0, ink, Some(15.0));
+            if g.measure(&e.title, 12.0, 600) > tw { 30.0 } else { 15.0 }
+        } else {
+            if declined { g.text_strike(&e.title, 12.0, 600, tx, y + 3.0, tw, 15.0, ink); } else { g.text(&e.title, 12.0, 600, tx, y + 3.0, tw, 15.0, ink, Align::Left); }
+            15.0
+        };
+        if h >= 38.0 {
+            let sub = e.location.as_deref().filter(|s| !s.is_empty()).or(e.organizer_name.as_deref());
+            if let Some(s) = sub {
+                let sy = y + 3.0 + title_h + 1.0;
+                if sy + 14.0 <= y + h + 2.0 { g.text(s, 11.0, 400, tx, sy, x + w - 6.0 - tx, 15.0, muted, Align::Left); }
+            }
+        }
+        g.unclip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn agenda(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, top: f32, bottom: f32, groups: &[(NaiveDate, Vec<usize>)], today: NaiveDate, empty: &str, scroll: f32, bar: bool) {
+        let vh = bottom - top;
+        f.view_h = vh;
+        g.clip(0.0, top, w, vh);
+        f.clip = Some(R { x: 0.0, y: top, w, h: vh });
+        let mut y = top + 8.0 - scroll;
+        if groups.is_empty() {
+            g.text(empty, 13.0, 400, 12.0, top + 40.0, w - 24.0, 20.0, t.muted, Align::Center);
+        }
+        for (d, list) in groups {
+            g.text(&if self.query.trim().is_empty() { self.tr.date_agenda(*d) } else { self.tr.date_search(*d) }, 12.0, 600, 12.0, y, w - 24.0, 18.0, if *d == today { t.accent } else { t.ink2 }, Align::Left);
+            y += 18.0 + 4.0;
+            g.fill_rect(12.0, y, w - 24.0, 1.0, t.border);
+            y += 1.0 + 6.0;
+            for &i in list {
+                let e = &self.cache.events[i];
+                let c = event_colors(e.color_preset.as_deref(), t.dark);
+                let has_sub = e.location.as_deref().filter(|s| !s.is_empty()).or(e.organizer_name.as_deref()).is_some();
+                let rh = if has_sub { 52.0 } else { 36.0 };
+                let (x, rw) = (12.0, w - 24.0);
+                if y + rh >= top && y <= bottom {
+                    let hov = f.hov(x, y, rw, rh);
+                    g.fill_rr(x, y, rw, rh, 8.0, if hov { t.surface_hover } else { t.surface });
+                    g.stroke_rr(x, y, rw, rh, 8.0, if hov { t.border_strong } else { t.border }, 1.0);
+                    g.fill_rr(x + 8.0, y + 8.0, 3.0, rh - 16.0, 2.0, c.accent);
+                    let time = if e.is_all_day { self.tr.all_day.to_string() } else { format!("{} - {}", layout::hm(e.start_local()), layout::hm(e.end_local())) };
+                    if e.is_all_day && g.measure(&time, 11.5, 400) > 74.0 {
+                        let th = g.measure_wrap(&time, 11.5, 400, 74.0);
+                        g.text_wrap(&time, 11.5, 400, x + 8.0 + 3.0 + 10.0, y + ((rh - th) / 2.0).max(2.0), 74.0, th + 1.0, t.ink2, Some(15.0));
+                    } else {
+                        g.text(&time, 11.5, 400, x + 8.0 + 3.0 + 10.0, y, 74.0, rh, t.ink2, Align::Left);
+                    }
+                    let bx = x + 8.0 + 3.0 + 10.0 + 74.0 + 10.0;
+                    let mut right = x + rw - 8.0;
+                    f.hit(x, y, rw, rh, Act::Open(i));
+                    if e.join_url.is_some() && !e.is_declined() {
+                        let jx = right - 22.0;
+                        let jy = y + (rh - 20.0) / 2.0;
+                        let hb = f.hov(jx, jy, 22.0, 20.0);
+                        g.fill_rr(jx, jy, 22.0, 20.0, 5.0, if hb { t.accent_solid_hover } else { t.accent_solid });
+                        g.icon("video", jx + 5.0, jy + 4.0, 12.0, Color::hex(0xFFFFFF), 2.0);
+                        f.hit(jx, jy, 22.0, 20.0, Act::Join(i));
+                        right = jx - 10.0;
+                    }
+                    let ty = if has_sub { y + 8.0 } else { y + 9.0 };
+                    if e.is_declined() { g.text_strike(&e.title, 12.5, 600, bx, ty, right - bx, 18.0, t.muted); } else { g.text(&e.title, 12.5, 600, bx, ty, right - bx, 18.0, t.ink, Align::Left); }
+                    if has_sub {
+                        let s = e.location.as_deref().filter(|s| !s.is_empty()).or(e.organizer_name.as_deref()).unwrap_or("");
+                        g.text(s, 11.5, 400, bx, y + 26.0, right - bx, 17.0, t.muted, Align::Left);
+                    }
+                }
+                y += rh + 4.0;
+            }
+            y += 14.0 - 4.0;
+        }
+        f.content_h = (y + scroll - top + 16.0).max(80.0);
+        f.clip = None;
+        g.unclip();
+        if bar { self.scrollbar(g, t, w, top, vh, f.content_h, scroll); }
+    }
+
+    fn footer(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, h: f32) {
+        let y = h - FOOTER;
+        g.fill_rect(0.0, y, w, 1.0, t.border);
+        let status = if self.syncing { self.tr.syncing.to_string() } else {
+            match self.cache.synced_local() { Some(s) => self.tr.synced_at(&layout::hm(s)), None => String::new() }
+        };
+        g.text(&status, 11.5, 400, 12.0, y, w * 0.6, FOOTER, t.muted, Align::Left);
+        // the hidden cross: 9 px, nearly invisible, toggles the backdrop
+        let (cx, cw) = (w - 16.0, 12.0);
+        let chov = f.hov(cx - 2.0, y + 8.0, cw + 4.0, 16.0);
+        let ca = if chov { 0.55 } else if self.st.backdrop { 0.30 } else { 0.16 };
+        // drawn, not a font glyph: Segoe UI has no U+271D and the fallback boxes it
+        let (mx, my) = (cx + cw / 2.0, y + FOOTER / 2.0);
+        let c = t.muted.with_alpha(ca);
+        g.fill_rect(mx - 0.5, my - 5.0, 1.0, 10.0, c);
+        g.fill_rect(mx - 2.75, my - 2.5, 5.5, 1.0, c);
+        f.hit(cx - 2.0, y + 8.0, cw + 4.0, 16.0, Act::ToggleBackdrop);
+        let lw = g.measure(self.tr.open_outlook, 11.5, 500) + 8.0;
+        let lx = cx - 4.0 - lw;
+        let hov = f.hov(lx, y + 6.0, lw, 20.0);
+        g.text(self.tr.open_outlook, 11.5, 500, lx, y, lw, FOOTER, t.accent, Align::Center);
+        if hov { g.fill_rect(lx + 4.0, y + 22.0, lw - 8.0, 1.0, t.accent); }
+        f.hit(lx, y + 6.0, lw, 20.0, Act::OpenOutlook);
+    }
+
+    fn slots_popover(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32) {
+        let a = self.anim(self.slots_t0, 160.0);
+        if a < 1.0 { f.animating = true; }
+        g.fill_rect(0.0, 0.0, w, self.h, t.scrim.with_alpha(a));
+        f.hit(0.0, 0.0, w, self.h, Act::CloseOverlay);
+        let (pw, px, py) = (296.0, w - 12.0 - 296.0, 42.0);
+        let (count, text) = layout::free_slots(&self.cache.events, &self.st, self.sel, self.slot_week, self.now(), &self.tr);
+        let tw = pw - 24.0 - 20.0;
+        // measured with the line height it is drawn with (17.4): the natural one (16) made the
+        // box too short and DirectWrite dropped the last line ("Availability (GMT):" alone)
+        let text_h = g.measure_wrap_lh(&text, 12.0, 400, tw, 17.4).max(17.4).min(140.0 - 16.0);
+        // doubtful data (failed, partial or old sync): said here and in the copied text
+        let note = self.data_note();
+        let note_h = if note.is_some() { 16.0 + 8.0 } else { 0.0 };
+        let ph = 12.0 + 28.0 + 10.0 + 26.0 + 10.0 + (text_h + 16.0) + 10.0 + note_h + 32.0 + 12.0;
+        g.set_opacity_layer(a, -4.0 * (1.0 - a), 0.96 + 0.04 * a, px + pw, py);
+        g.shadow(px, py, pw, ph, 12.0, t.shadow, 16.0, 12.0);
+        g.fill_rr(px, py, pw, ph, 12.0, t.popover);
+        g.stroke_rr(px, py, pw, ph, 12.0, t.border_strong, 1.0);
+        f.hit(px, py, pw, ph, Act::Swallow);
+        let (ix, mut y) = (px + 12.0, py + 12.0);
+        g.text(self.tr.free_slots, 12.5, 600, ix, y, 150.0, 28.0, t.ink, Align::Left);
+        let w1 = g.measure(self.tr.slot_day, 11.5, 600) + 18.0;
+        let w2 = g.measure(self.tr.slot_week, 11.5, 600) + 18.0;
+        let sx = px + pw - 12.0 - (w1 + w2 + 6.0);
+        g.fill_rr(sx, y, w1 + w2 + 6.0, 28.0, 7.0, t.surface);
+        g.stroke_rr(sx, y, w1 + w2 + 6.0, 28.0, 7.0, t.border, 1.0);
+        for (i, (lbl, bw, act, on)) in [(self.tr.slot_day, w1, Act::SlotDay, !self.slot_week), (self.tr.slot_week, w2, Act::SlotWeek, self.slot_week)].into_iter().enumerate() {
+            let bx = sx + 3.0 + if i == 0 { 0.0 } else { w1 };
+            let hv = f.hov(bx, y + 2.0, bw, 24.0);
+            if on { g.fill_rr(bx, y + 2.0, bw, 24.0, 5.0, t.seg_active); } else if hv { g.fill_rr(bx, y + 2.0, bw, 24.0, 5.0, t.surface_hover); }
+            g.text(lbl, 11.5, if on { 600 } else { 500 }, bx, y + 2.0, bw, 24.0, if on { t.ink } else { t.ink2 }, Align::Center);
+            f.hit(bx, y + 2.0, bw, 24.0, act);
+        }
+        y += 28.0 + 10.0;
+        // work hours: two compact pickers (click cycles, like the v1.3 selects)
+        g.text(self.tr.work_hours, 12.5, 400, ix, y, 140.0, 26.0, t.ink2, Align::Left);
+        let sw = 66.0;
+        let ex = px + pw - 12.0 - sw;
+        let sepw = 12.0;
+        let stx = ex - sepw - sw;
+        for (bx, val, act) in [(stx, self.st.workday_start_hour, Act::WorkStart), (ex, self.st.workday_end_hour, Act::WorkEnd)] {
+            let hv = f.hov(bx, y, sw, 26.0);
+            g.fill_rr(bx, y, sw, 26.0, 6.0, if hv { t.surface_hover } else { t.surface });
+            g.stroke_rr(bx, y, sw, 26.0, 6.0, t.border_strong, 1.0);
+            g.text(&format!("{:02}:00", val), 12.0, 400, bx + 8.0, y, sw - 24.0, 26.0, t.ink, Align::Left);
+            g.icon("down", bx + sw - 8.0 - 10.0, y + 8.0, 10.0, t.ink2, 2.4);
+            f.hit(bx, y, sw, 26.0, act);
+        }
+        g.text("-", 12.0, 400, stx + sw, y, sepw, 26.0, t.ink2, Align::Center);
+        y += 26.0 + 10.0;
+        g.fill_rr(ix, y, pw - 24.0, text_h + 16.0, 8.0, t.surface);
+        g.stroke_rr(ix, y, pw - 24.0, text_h + 16.0, 8.0, t.border, 1.0);
+        g.text_wrap(&text, 12.0, 400, ix + 10.0, y + 8.0, tw, text_h + 1.0, t.ink, Some(17.4));
+        y += text_h + 16.0 + 10.0;
+        if let Some(n) = &note {
+            g.circle(ix + 4.0, y + 8.0, 3.0, t.warn);
+            g.text(n, 11.5, 400, ix + 12.0, y, pw - 36.0, 16.0, t.warn, Align::Left);
+            y += note_h;
+        }
+        let hov = count > 0 && f.hov(ix, y, pw - 24.0, 32.0);
+        g.fill_rr(ix, y, pw - 24.0, 32.0, 7.0, if hov { t.accent_solid_hover } else { t.accent_solid });
+        g.text(self.tr.copy_slots, 12.5, 500, ix, y, pw - 24.0, 32.0, Color::hex(0xFFFFFF), Align::Center);
+        if count > 0 { f.hit(ix, y, pw - 24.0, 32.0, Act::CopySlots); }
+        g.pop_layer();
+    }
+
+    fn detail_sheet(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, h: f32, i: usize) {
+        let e = &self.cache.events[i];
+        let a = self.anim(self.detail_t0, 190.0);
+        if a < 1.0 { f.animating = true; }
+        g.fill_rect(0.0, 0.0, w, h, t.scrim.with_alpha(a));
+        f.hit(0.0, 0.0, w, h, Act::CloseOverlay);
+        let c = event_colors(e.color_preset.as_deref(), t.dark);
+        let (sx, sw) = (8.0, w - 16.0);
+        let iw = sw - 28.0;
+        // rows
+        let s = e.start_local();
+        let en = e.end_local();
+        let when = if e.is_all_day { format!("{} ({})", self.tr.date_detail(s.date_naive()), self.tr.all_day) } else { format!("{}, {} - {}", self.tr.date_detail(s.date_naive()), layout::hm(s), layout::hm(en)) };
+        let mut rows: Vec<(&str, String)> = vec![(self.tr.when, when)];
+        if self.cache.calendars.len() > 1 {
+            if let Some(cal) = self.cache.calendars.iter().find(|c| Some(&c.id) == e.calendar_id.as_ref()) { rows.push((self.tr.calendar, cal.name.clone())); }
+        }
+        if let Some(l) = e.location.as_deref().filter(|s| !s.is_empty()) { rows.push((self.tr.location, l.to_string())); }
+        if let Some(o) = e.organizer_name.as_deref().filter(|s| !s.is_empty()) { rows.push((self.tr.organizer, o.to_string())); }
+        if !e.categories.is_empty() { rows.push((self.tr.category, e.categories.join(", "))); }
+        if let Some(sa) = self.tr.show_as(&e.show()) { rows.push((self.tr.status, if e.is_recurring { format!("{} ({})", sa, self.tr.recurring) } else { sa.to_string() })); }
+        let resp = e.resp();
+        let can_rsvp = resp != "organizer" && resp != "none" && !resp.is_empty() && !e.id.is_empty();
+        let total_att = (e.total_attendee_count.unwrap_or(0) as usize).max(e.attendees.len());
+        // measure
+        let title_w = iw - 18.0 - 36.0;
+        let title_h = g.measure_wrap(&e.title, 15.0, 600, title_w).max(20.0);
+        let vw = iw - 90.0;
+        let row_hs: Vec<f32> = rows.iter().map(|(_, v)| g.measure_wrap(v, 12.5, 400, vw).max(17.5)).collect();
+        let has_actions = e.join_url.is_some() || e.web_link.is_some();
+        let att_rows = e.attendees.len().min(20);
+        let att_h = (att_rows as f32 * 20.8 - 4.0).min(132.0);
+        let mut ch = 14.0 + title_h.max(28.0) + 12.0 + row_hs.iter().sum::<f32>() + 6.0 * (rows.len() as f32 - 1.0) + 12.0;
+        if has_actions { ch += 32.0 + 12.0; }
+        if can_rsvp { ch += 10.0 + 16.0 + 6.0 + 28.0 + 10.0; }
+        if total_att > 0 { ch += 10.0 + 16.0 + 6.0 + att_h; }
+        ch += 14.0;
+        let sh = ch.min(h - 56.0);
+        let sy = h - 8.0 - sh;
+        g.set_opacity_layer(a, 12.0 * (1.0 - a), 0.98 + 0.02 * a, w / 2.0, sy + sh);
+        g.shadow(sx, sy, sw, sh, 12.0, t.shadow, 16.0, 12.0);
+        g.fill_rr(sx, sy, sw, sh, 12.0, t.popover);
+        g.stroke_rr(sx, sy, sw, sh, 12.0, t.border_strong, 1.0);
+        f.hit(sx, sy, sw, sh, Act::Swallow);
+        g.clip(sx, sy, sw, sh);
+        let ix = sx + 14.0;
+        let mut y = sy + 14.0;
+        g.fill_rr(ix, y + 5.0, 10.0, 10.0, 3.0, c.accent);
+        g.text_wrap(&e.title, 15.0, 600, ix + 18.0, y, title_w, title_h + 2.0, t.ink, Some(19.5));
+        let cbx = sx + sw - 14.0 - 28.0;
+        let hov = f.hov(cbx, y - 2.0, 28.0, 28.0);
+        if hov { g.fill_rr(cbx, y - 2.0, 28.0, 28.0, 6.0, t.surface_hover); }
+        g.icon("close", cbx + 6.0, y + 4.0, 16.0, if hov { t.ink } else { t.ink2 }, 2.0);
+        f.hit(cbx, y - 2.0, 28.0, 28.0, Act::CloseOverlay);
+        y += title_h.max(28.0) + 12.0;
+        for ((k, v), rh) in rows.iter().zip(row_hs.iter()) {
+            g.text(k, 11.5, 400, ix, y, 82.0, 17.0, t.muted, Align::Left);
+            g.text_wrap(v, 12.5, 400, ix + 90.0, y, vw, *rh + 1.0, t.ink, None);
+            y += rh + 6.0;
+        }
+        y += 12.0 - 6.0;
+        if has_actions {
+            let mut bx = ix;
+            if let Some(u) = e.join_url.as_deref() {
+                let lbl = if u.contains("teams.") { self.tr.join_teams } else { self.tr.join_short };
+                let bw = g.measure(lbl, 12.5, 500) + 24.0 + 15.0 + 6.0;
+                let hv = f.hov(bx, y, bw, 32.0);
+                g.fill_rr(bx, y, bw, 32.0, 7.0, if hv { t.accent_solid_hover } else { t.accent_solid });
+                g.icon("video", bx + 12.0, y + 8.5, 15.0, Color::hex(0xFFFFFF), 1.9);
+                g.text(lbl, 12.5, 500, bx + 12.0 + 15.0 + 6.0, y, bw - 33.0, 32.0, Color::hex(0xFFFFFF), Align::Left);
+                f.hit(bx, y, bw, 32.0, Act::Join(i));
+                bx += bw + 8.0;
+                let hv = f.hov(bx, y, 38.0, 32.0);
+                g.fill_rr(bx, y, 38.0, 32.0, 7.0, if hv { t.surface_hover } else { t.surface });
+                g.stroke_rr(bx, y, 38.0, 32.0, 7.0, t.border_strong, 1.0);
+                g.icon("copy", bx + 12.0, y + 9.0, 14.0, t.ink, 1.8);
+                f.hit(bx, y, 38.0, 32.0, Act::CopyLink(i));
+                bx += 38.0 + 8.0;
+            }
+            if e.web_link.is_some() {
+                let lbl = self.tr.open_in_outlook;
+                let bw = g.measure(lbl, 12.5, 500) + 24.0;
+                let hv = f.hov(bx, y, bw, 32.0);
+                g.fill_rr(bx, y, bw, 32.0, 7.0, if hv { t.surface_hover } else { t.surface });
+                g.stroke_rr(bx, y, bw, 32.0, 7.0, t.border_strong, 1.0);
+                g.text(lbl, 12.5, 500, bx, y, bw, 32.0, t.ink, Align::Center);
+                f.hit(bx, y, bw, 32.0, Act::OpenWeb(i));
+            }
+            y += 32.0 + 12.0;
+        }
+        if can_rsvp {
+            g.fill_rect(ix, y, iw, 1.0, t.border);
+            y += 10.0;
+            g.text(self.tr.response, 11.5, 400, ix, y, iw, 16.0, t.muted, Align::Left);
+            y += 16.0 + 6.0;
+            let bw = (iw - 12.0) / 3.0;
+            let opts = [(self.tr.accept, "accept", resp == "accepted", t.ok), (self.tr.tentative, "tentativelyAccept", resp == "tentativelyaccepted", t.warn), (self.tr.decline, "decline", resp == "declined", t.danger)];
+            for (k, (lbl, verb, on, col)) in opts.into_iter().enumerate() {
+                let bx = ix + k as f32 * (bw + 6.0);
+                let hv = f.hov(bx, y, bw, 28.0);
+                if on {
+                    g.fill_rr(bx, y, bw, 28.0, 6.0, col.with_alpha(0.16));
+                    g.stroke_rr(bx, y, bw, 28.0, 6.0, col, 1.0);
+                } else {
+                    g.fill_rr(bx, y, bw, 28.0, 6.0, if hv { t.surface_hover } else { t.surface });
+                    g.stroke_rr(bx, y, bw, 28.0, 6.0, t.border_strong, 1.0);
+                }
+                g.text(lbl, 12.0, 500, bx, y, bw, 28.0, if on { col } else if hv { t.ink } else { t.ink2 }, Align::Center);
+                f.hit(bx, y, bw, 28.0, Act::Rsvp(i, verb));
+            }
+            y += 28.0 + 10.0;
+        }
+        if total_att > 0 {
+            g.fill_rect(ix, y, iw, 1.0, t.border);
+            y += 10.0;
+            g.text(&format!("{} ({})", self.tr.attendees, total_att), 11.5, 400, ix, y, iw, 16.0, t.muted, Align::Left);
+            y += 16.0 + 6.0;
+            let list_bottom = (y + att_h).min(sy + sh - 14.0);
+            g.clip(ix, y, iw, (list_bottom - y).max(0.0));
+            for a in e.attendees.iter().take(att_rows) {
+                if y + 16.8 > list_bottom + 0.5 { break; }
+                let r = self.tr.resp_label(&a.response.as_deref().unwrap_or("").to_ascii_lowercase());
+                let rw = if r.is_empty() { 0.0 } else { g.measure(r, 11.0, 400) + 4.0 };
+                g.text(a.name.as_deref().or(a.email.as_deref()).unwrap_or(""), 12.0, 400, ix, y, iw - rw - 8.0, 16.8, t.ink, Align::Left);
+                if rw > 0.0 { g.text(r, 11.0, 400, ix + iw - rw, y, rw, 16.8, t.muted, Align::Right); }
+                y += 20.8;
+            }
+            g.unclip();
+        }
+        g.unclip();
+        g.pop_layer();
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Popovers and sheets of v1.3 (calendars, settings, mini month, create), same CSS metrics.
+use chrono::Datelike as _;
+impl App {
+    fn pop_frame(&self, g: &Gfx, f: &mut Frame, t: &Theme, px: f32, py: f32, pw: f32, ph: f32, origin_right: bool) {
+        let a = self.anim(self.pop_t0, 160.0);
+        if a < 1.0 { f.animating = true; }
+        f.hit(0.0, 0.0, self.w, self.h, Act::CloseOverlay);
+        g.set_opacity_layer(a, -4.0 * (1.0 - a), 0.96 + 0.04 * a, if origin_right { px + pw } else { px }, py);
+        g.shadow(px, py, pw, ph, 12.0, t.shadow, 16.0, 12.0);
+        g.fill_rr(px, py, pw, ph, 12.0, t.popover);
+        g.stroke_rr(px, py, pw, ph, 12.0, t.border_strong, 1.0);
+        f.hit(px, py, pw, ph, Act::Swallow);
+    }
+
+    fn checkbox(&self, g: &Gfx, t: &Theme, x: f32, y: f32, s: f32, on: bool) {
+        if on {
+            g.fill_rr(x, y, s, s, 3.0, t.accent_solid);
+            g.icon("check", x + 1.5, y + 1.5, s - 3.0, Color::hex(0xFFFFFF), 3.0);
+        } else {
+            g.fill_rr(x, y, s, s, 3.0, t.surface);
+            g.stroke_rr(x + 0.5, y + 0.5, s - 1.0, s - 1.0, 2.5, t.muted, 1.0);
+        }
+    }
+
+    /// .toggle-row: padding 5px 4px, gap 8, 12.5 px
+    fn toggle_row(&self, g: &Gfx, f: &mut Frame, t: &Theme, x: f32, y: f32, w: f32, on: bool, label: &str, act: Act) -> f32 {
+        let h = 27.5;
+        if f.hov(x, y, w, h) { g.fill_rr(x, y, w, h, 6.0, t.surface_hover); }
+        self.checkbox(g, t, x + 4.0, y + (h - 14.0) / 2.0, 14.0, on);
+        g.text(label, 12.5, 400, x + 4.0 + 14.0 + 8.0, y, w - 30.0, h, t.ink, Align::Left);
+        f.hit(x, y, w, h, act);
+        h
+    }
+
+    fn divider(&self, g: &Gfx, t: &Theme, x: f32, y: f32, w: f32) -> f32 { g.fill_rect(x, y + 10.0, w, 1.0, t.border); 21.0 }
+
+    fn calendars_popover(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32) {
+        let pw = 244.0;
+        let (px, py) = (w - 44.0 - pw, 42.0);
+        let cals = &self.cache.calendars;
+        let n = cals.len().max(1) as f32;
+        let ph = 12.0 + 17.5 + 10.0 + n * 27.5 + (n - 1.0) * 4.0 + 21.0 + 27.5 + 21.0 + 28.0 + 12.0;
+        self.pop_frame(g, f, t, px, py, pw, ph, true);
+        let (ix, iw) = (px + 12.0, pw - 24.0);
+        let mut y = py + 12.0;
+        g.text(self.tr.calendars(), 12.5, 600, ix, y, iw, 17.5, t.ink, Align::Left);
+        y += 17.5 + 10.0;
+        for (i, c) in cals.iter().enumerate() {
+            let on = layout::cal_enabled(&self.st, cals, &c.id);
+            let h = 27.5;
+            if f.hov(ix, y, iw, h) { g.fill_rr(ix, y, iw, h, 6.0, t.surface_hover); }
+            self.checkbox(g, t, ix + 4.0, y + (h - 14.0) / 2.0, 14.0, on);
+            let col = match c.color_token.as_deref() {
+                Some(h) if h.starts_with('#') && h.len() == 7 => u32::from_str_radix(&h[1..], 16).map(Color::hex).unwrap_or(t.accent),
+                tok => event_colors(tok, t.dark).accent,
+            };
+            g.circle(ix + 4.0 + 14.0 + 8.0 + 4.0, y + h / 2.0, 4.0, col);
+            let is_ics = c.provider_id.as_deref() == Some("ics") || c.id.starts_with(crate::ics::ID_PREFIX);
+            let badge = if c.is_default { self.tr.s.default_cal } else if is_ics { "ICS" } else if c.can_edit { "" } else { self.tr.s.read_only };
+            let bw = if badge.is_empty() { 0.0 } else { g.measure(badge, 11.0, 400) + 4.0 };
+            let nx = ix + 4.0 + 14.0 + 8.0 + 8.0 + 8.0;
+            g.text(&c.name, 12.5, 400, nx, y, iw - (nx - ix) - bw - 8.0, h, t.ink, Align::Left);
+            if bw > 0.0 { g.text(badge, 11.0, 400, ix + iw - 4.0 - bw, y, bw, h, t.muted, Align::Right); }
+            f.hit(ix, y, iw, h, Act::ToggleCal(i));
+            y += h + 4.0;
+        }
+        y -= 4.0;
+        y += self.divider(g, t, ix, y, iw);
+        y += self.toggle_row(g, f, t, ix, y, iw, self.st.show_declined, self.tr.s.show_declined, Act::ToggleDeclined);
+        y += self.divider(g, t, ix, y, iw);
+        let hov = f.hov(ix, y, iw, 28.0);
+        if hov { g.fill_rr(ix, y, iw, 28.0, 6.0, t.surface_hover); }
+        g.icon("plus", ix + 4.0, y + 7.0, 14.0, t.accent, 1.9);
+        g.text(self.tr.s.add_ics_link, 12.0, 500, ix + 4.0 + 14.0 + 8.0, y, iw - 30.0, 28.0, t.accent, Align::Left);
+        f.hit(ix, y, iw, 28.0, Act::AddIcs);
+        g.pop_layer();
+    }
+
+    fn select_box(&self, g: &Gfx, f: &mut Frame, t: &Theme, right: f32, y: f32, label: &str, options: &[String], act: Act, open: bool) -> (f32, f32) {
+        let widest = options.iter().map(|o| g.measure(o, 12.0, 400)).fold(0.0f32, f32::max);
+        let bw = widest + 8.0 + 22.0 + 4.0;
+        let bx = right - bw;
+        let hov = f.hov(bx, y, bw, 26.0);
+        g.fill_rr(bx, y, bw, 26.0, 6.0, if hov || open { t.surface_hover } else { t.surface });
+        g.stroke_rr(bx, y, bw, 26.0, 6.0, if open { t.accent } else { t.border_strong }, 1.0);
+        g.text(label, 12.0, 400, bx + 8.0, y, bw - 26.0, 26.0, t.ink, Align::Left);
+        g.icon("down", bx + bw - 8.0 - 11.0, y + 7.5, 11.0, t.ink, 2.8);
+        f.hit(bx, y, bw, 26.0, act);
+        (bx, bw)
+    }
+
+    fn settings_popover(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32) {
+        let pw = 276.0;
+        let (px, py) = (w - 12.0 - pw, 42.0);
+        let ph = 12.0 + 17.5 + 10.0 + (30.0 + 10.0) + 4.0 * (26.0 + 10.0) + 27.5 + 21.0 + 17.0 + 8.0 + 17.0 + 21.0 + 12.5 * 1.35 + 12.0 + 12.0;
+        self.pop_frame(g, f, t, px, py, pw, ph, true);
+        let s = self.tr.s;
+        let (ix, iw) = (px + 12.0, pw - 24.0);
+        let right = ix + iw;
+        let mut y = py + 12.0;
+        g.text(s.settings, 12.5, 600, ix, y, iw, 17.5, t.ink, Align::Left);
+        y += 17.5 + 10.0;
+        // theme: segmented small
+        g.text(s.theme, 12.5, 400, ix, y, 110.0, 30.0, t.ink2, Align::Left);
+        let opts = [(s.auto, 0u8), (s.dark, 1), (s.light, 2)];
+        let cur = match self.st.theme.as_str() { "dark" => 1, "light" => 2, _ => 0 };
+        let ws: Vec<f32> = opts.iter().map(|(l, _)| g.measure(l, 11.5, 600) + 18.0).collect();
+        let sw = ws.iter().sum::<f32>() + 6.0;
+        let sx = right - sw;
+        g.fill_rr(sx, y, sw, 30.0, 7.0, t.surface);
+        g.stroke_rr(sx, y, sw, 30.0, 7.0, t.border, 1.0);
+        let mut bx = sx + 3.0;
+        for (i, (lbl, k)) in opts.iter().enumerate() {
+            let on = *k == cur;
+            let hv = f.hov(bx, y + 3.0, ws[i], 24.0);
+            if on { g.fill_rr(bx, y + 3.0, ws[i], 24.0, 5.0, t.seg_active); } else if hv { g.fill_rr(bx, y + 3.0, ws[i], 24.0, 5.0, t.surface_hover); }
+            g.text(lbl, 11.5, if on { 600 } else { 500 }, bx, y + 3.0, ws[i], 24.0, if on { t.ink } else { t.ink2 }, Align::Center);
+            f.hit(bx, y + 3.0, ws[i], 24.0, Act::SetTheme(*k));
+            bx += ws[i];
+        }
+        y += 30.0 + 10.0;
+        // language
+        g.text(s.language, 12.5, 400, ix, y, 120.0, 26.0, t.ink2, Align::Left);
+        let li = crate::i18n::LANGS.iter().position(|l| *l == self.tr.lang).unwrap_or(1);
+        let lang_opts: Vec<String> = LANG_NAMES.iter().map(|x| x.to_string()).collect();
+        let lang_box = self.select_box(g, f, t, right, y, LANG_NAMES[li], &lang_opts, Act::OpenMenu(1), self.menu == 1);
+        let lang_y = y;
+        y += 26.0 + 10.0;
+        // reminders
+        g.text(s.reminders, 12.5, 400, ix, y, 120.0, 26.0, t.ink2, Align::Left);
+        let rem = reminder_label(self.st.reminder_lead_minutes);
+        let rem_opts: Vec<String> = [0u32, 5, 10, 15].iter().map(|m| reminder_label(*m)).collect();
+        let rem_box = self.select_box(g, f, t, right, y, &rem, &rem_opts, Act::OpenMenu(2), self.menu == 2);
+        let rem_y = y;
+        y += 26.0 + 10.0;
+        // ICS
+        g.text(s.ics_feeds, 12.5, 400, ix, y, 120.0, 26.0, t.ink2, Align::Left);
+        let n_feeds = self.st.ics_feeds.len();
+        let manage = if n_feeds == 0 { s.manage_ics_zero.to_string() } else { Tr::fill(s.manage_ics, n_feeds) };
+        let lbl = manage.as_str();
+        let bw = g.measure(lbl, 12.0, 500) + 20.0;
+        let hv = f.hov(right - bw, y, bw, 26.0);
+        g.fill_rr(right - bw, y, bw, 26.0, 6.0, if hv { t.surface_hover } else { t.surface });
+        g.stroke_rr(right - bw, y, bw, 26.0, 6.0, t.border_strong, 1.0);
+        g.text(lbl, 12.0, 500, right - bw, y, bw, 26.0, t.ink, Align::Center);
+        f.hit(right - bw, y, bw, 26.0, Act::AddIcs);
+        y += 26.0 + 10.0;
+        // shortcut keycap
+        g.text(s.shortcut, 12.5, 400, ix, y, 140.0, 26.0, t.ink2, Align::Left);
+        let key = if self.capturing_hotkey { s.shortcut_press.to_string() } else { self.st.rust_hotkey.clone() };
+        let kw = g.measure(&key, 11.5, 500) + 18.0;
+        let kx = right - kw;
+        let hv = f.hov(kx, y, kw, 26.0);
+        let cap = self.capturing_hotkey;
+        g.fill_rr(kx, y, kw, 26.0, 6.0, if cap { t.accent_soft } else if hv { t.surface_hover } else { t.surface });
+        g.stroke_rr(kx, y, kw, 26.0, 6.0, if cap { t.accent } else { t.border_strong }, 1.0);
+        g.text(&key, 11.5, 500, kx, y, kw, 26.0, if cap { t.accent } else { t.ink }, Align::Center);
+        f.hit(kx, y, kw, 26.0, Act::CaptureHotkey);
+        y += 26.0 + 10.0;
+        // start with Windows
+        y += self.toggle_row(g, f, t, ix, y, iw, self.st.auto_start, s.auto_start, Act::ToggleAutostart);
+        y += self.divider(g, t, ix, y, iw);
+        // meta (margin-top 8 collapses into the divider's 10)
+        g.text(s.provider, 12.0, 400, ix, y, iw / 2.0, 17.0, t.muted, Align::Left);
+        let feeds_on = self.st.ics_feeds.iter().any(|f| f.enabled);
+        let provider = match (self.has_workiq, feeds_on) { (true, true) => "Work IQ + ICS", (true, false) => "Work IQ MCP", (false, true) => "ICS", (false, false) => "-" };
+        g.text(provider, 12.0, 500, ix + iw / 2.0, y, iw / 2.0, 17.0, t.ink2, Align::Right);
+        y += 17.0 + 8.0;
+        // version + "Check" (v1.3 UpdateChecker); when newer, the button opens the release page
+        g.text(&format!("{} {}", s.version_label, self.version), 12.0, 400, ix, y, iw / 2.0, 17.0, t.muted, Align::Left);
+        let (ulbl, act, accent) = match (&self.update, self.update_busy) {
+            (_, true) => (s.checking_update.to_string(), Act::Swallow, false),
+            (Some(Ok(u)), _) if u.newer => (Tr::fill(s.update_available, &u.latest), Act::OpenRelease, true),
+            (Some(Ok(_)), _) => (s.up_to_date.to_string(), Act::CheckUpdate, false),
+            (Some(Err(_)), _) => (s.update_check_failed.to_string(), Act::CheckUpdate, false),
+            (None, _) => (s.check_update.to_string(), Act::CheckUpdate, false),
+        };
+        let uw = g.measure(&ulbl, 11.5, 500) + 16.0;
+        let ux = right - uw;
+        let hv = f.hov(ux, y - 3.0, uw, 23.0);
+        g.fill_rr(ux, y - 3.0, uw, 23.0, 6.0, if accent { t.accent_soft } else if hv { t.surface_hover } else { t.surface });
+        g.stroke_rr(ux, y - 3.0, uw, 23.0, 6.0, if accent { t.accent } else { t.border_strong }, 1.0);
+        g.text(&ulbl, 11.5, 500, ux, y - 3.0, uw, 23.0, if accent { t.accent } else { t.ink }, Align::Center);
+        f.hit(ux, y - 3.0, uw, 23.0, act);
+        y += 17.0;
+        y += self.divider(g, t, ix, y, iw);
+        let qh = 12.5 * 1.35 + 12.0;
+        let hv = f.hov(ix, y, iw, qh);
+        if hv { g.fill_rr(ix, y, iw, qh, 6.0, t.danger.with_alpha(0.12)); }
+        g.text(s.quit, 12.5, 500, ix + 4.0, y, iw - 8.0, qh, t.danger, Align::Left);
+        f.hit(ix, y, iw, qh, Act::Quit);
+        // dropdown menus last (on top)
+        if self.menu == 1 {
+            let items: Vec<(String, Act, bool)> = LANG_NAMES.iter().enumerate().map(|(i, n)| (n.to_string(), Act::SetLang(i), i == li)).collect();
+            self.menu_list(g, f, t, lang_box.0, lang_y + 30.0, lang_box.1.max(120.0), &items);
+        } else if self.menu == 2 {
+            let items: Vec<(String, Act, bool)> = [0u32, 5, 10, 15].iter().map(|m| (reminder_label(*m), Act::SetReminder(*m), *m == self.st.reminder_lead_minutes)).collect();
+            self.menu_list(g, f, t, rem_box.0, rem_y + 30.0, rem_box.1.max(90.0), &items);
+        }
+        g.pop_layer();
+    }
+
+    fn menu_list(&self, g: &Gfx, f: &mut Frame, t: &Theme, x: f32, y: f32, w: f32, items: &[(String, Act, bool)]) {
+        let x = x.min(self.w - 12.0 - w);
+        let h = items.len() as f32 * 26.0 + 8.0;
+        g.shadow(x, y, w, h, 8.0, t.shadow, 12.0, 8.0);
+        g.fill_rr(x, y, w, h, 8.0, t.popover);
+        g.stroke_rr(x, y, w, h, 8.0, t.border_strong, 1.0);
+        f.hit(x, y, w, h, Act::Swallow);
+        for (i, (lbl, act, on)) in items.iter().enumerate() {
+            let iy = y + 4.0 + i as f32 * 26.0;
+            let hv = f.hov(x + 4.0, iy, w - 8.0, 26.0);
+            if *on { g.fill_rr(x + 4.0, iy, w - 8.0, 26.0, 5.0, t.accent_soft); } else if hv { g.fill_rr(x + 4.0, iy, w - 8.0, 26.0, 5.0, t.surface_hover); }
+            g.text(lbl, 12.0, if *on { 600 } else { 400 }, x + 12.0, iy, w - 24.0, 26.0, if *on { t.accent } else { t.ink }, Align::Left);
+            f.hit(x + 4.0, iy, w - 8.0, 26.0, act.clone());
+        }
+    }
+
+    fn month_popover(&self, g: &Gfx, f: &mut Frame, t: &Theme) {
+        let (px, pw) = (12.0, 252.0);
+        let py = if self.month_for_create { (self.h - 8.0 - 308.0 + 14.0 + 28.0 + 12.0 + 32.0 + 10.0 + 32.0 + 4.0).min(self.h - 12.0 - 266.0) } else { 116.0 };
+        let cw = (pw - 24.0 - 6.0 * 2.0) / 7.0;
+        let ph = 12.0 + 36.0 + 8.0 + 15.0 + 4.0 + 6.0 * 28.0 + 5.0 * 2.0 + 12.0;
+        self.pop_frame(g, f, t, px, py, pw, ph, false);
+        let (ix, iw) = (px + 12.0, pw - 24.0);
+        let mut y = py + 12.0;
+        for (x, icon, act) in [(ix, "left", Act::MonthPrev), (ix + iw - 28.0, "right", Act::MonthNext)] {
+            let hv = f.hov(x, y + 4.0, 28.0, 28.0);
+            if hv { g.fill_rr(x, y + 4.0, 28.0, 28.0, 6.0, t.surface_hover); }
+            g.icon(icon, x + 8.0, y + 12.0, 12.0, if hv { t.ink } else { t.ink2 }, 1.8);
+            f.hit(x, y + 4.0, 28.0, 28.0, act);
+        }
+        let first = self.month_view.with_day(1).unwrap();
+        g.text(&self.tr.month_year(first), 13.0, 600, ix + 28.0, y, iw - 56.0, 36.0, t.ink, Align::Center);
+        y += 36.0 + 8.0;
+        for i in 0..7 {
+            g.text(self.tr.weekdays_short[i], 11.0, 400, ix + i as f32 * (cw + 2.0), y, cw, 15.0, t.muted, Align::Center);
+        }
+        y += 15.0 + 4.0;
+        let start = layout::week_start(first);
+        let today = self.now().date_naive();
+        let sel = if self.month_for_create { self.form.date } else { self.sel };
+        for r in 0..6 {
+            for c in 0..7 {
+                let d = start + Duration::days((r * 7 + c) as i64);
+                let x = ix + c as f32 * (cw + 2.0);
+                let cy = y + r as f32 * 30.0;
+                let outside = d.month() != first.month();
+                let is_sel = d == sel;
+                let hv = f.hov(x, cy, cw, 28.0);
+                if is_sel { g.fill_rr(x, cy, cw, 28.0, 6.0, t.accent_solid); } else if hv { g.fill_rr(x, cy, cw, 28.0, 6.0, t.surface_hover); }
+                let (col, wt) = if is_sel { (Color::hex(0xFFFFFF), 600) } else if d == today { (t.accent, 600) } else if outside { (t.muted.with_alpha(0.45), 400) } else { (t.ink, 400) };
+                g.text(&d.day().to_string(), 12.0, wt, x, cy, cw, 28.0, col, Align::Center);
+                f.hit(x, cy, cw, 28.0, Act::PickDate(d));
+            }
+        }
+        g.pop_layer();
+    }
+
+    fn input(&self, g: &Gfx, f: &mut Frame, t: &Theme, x: f32, y: f32, w: f32, value: &str, ph: &str, field: Field, icon: Option<&str>) {
+        let focused = self.focus == field;
+        g.fill_rr(x, y, w, 32.0, 7.0, t.surface);
+        g.stroke_rr(x, y, w, 32.0, 7.0, if focused { t.accent } else { t.border_strong }, 1.0);
+        let tw = w - 20.0 - if icon.is_some() { 20.0 } else { 0.0 };
+        if value.is_empty() {
+            g.text(ph, 12.5, 400, x + 10.0, y, tw, 32.0, t.muted, Align::Left);
+            if focused { self.caret(g, t, x + 10.0, y); }
+        } else {
+            // keep the end of long values visible while typing
+            let vw = g.measure(value, 12.5, 400);
+            let shown: String = if vw > tw && focused { let mut s: String = value.chars().rev().collect(); while g.measure(&s.chars().rev().collect::<String>(), 12.5, 400) > tw - 4.0 && !s.is_empty() { s.pop(); } s.chars().rev().collect() } else { value.to_string() };
+            let qw = g.text(&shown, 12.5, 400, x + 10.0, y, tw, 32.0, t.ink, Align::Left);
+            if focused { self.caret(g, t, x + 10.0 + qw + 1.0, y); }
+        }
+        if let Some(ic) = icon { g.icon(ic, x + w - 10.0 - 15.0, y + 8.5, 15.0, t.ink, 1.7); }
+        f.hit(x, y, w, 32.0, if field == Field::None { Act::CreateDate } else { Act::Focus(field) });
+    }
+
+    pub fn create_sheet_height(&self) -> f32 {
+        14.0 + 28.0 + 12.0 + 32.0 + 10.0 + 32.0 + 10.0 + 24.0 + 10.0 + 32.0 + 10.0 + 32.0 + if self.form.error.is_some() { 10.0 + 17.0 } else { 0.0 } + 10.0 + 6.0 + 32.0 + 14.0
+    }
+
+    fn create_sheet(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, h: f32) {
+        let a = self.anim(self.pop_t0, 190.0);
+        if a < 1.0 { f.animating = true; }
+        g.fill_rect(0.0, 0.0, w, h, t.scrim.with_alpha(a));
+        f.hit(0.0, 0.0, w, h, Act::CloseOverlay);
+        let s = self.tr.s;
+        let (sx, sw) = (8.0, w - 16.0);
+        let sh = self.create_sheet_height();
+        let sy = h - 8.0 - sh;
+        g.set_opacity_layer(a, 12.0 * (1.0 - a), 0.98 + 0.02 * a, w / 2.0, sy + sh);
+        g.shadow(sx, sy, sw, sh, 12.0, t.shadow, 16.0, 12.0);
+        g.fill_rr(sx, sy, sw, sh, 12.0, t.popover);
+        g.stroke_rr(sx, sy, sw, sh, 12.0, t.border_strong, 1.0);
+        f.hit(sx, sy, sw, sh, Act::Swallow);
+        let (ix, iw) = (sx + 14.0, sw - 28.0);
+        let mut y = sy + 14.0;
+        g.text(s.create_heading, 15.0, 600, ix, y, iw - 36.0, 28.0, t.ink, Align::Left);
+        let cbx = ix + iw - 28.0;
+        let hov = f.hov(cbx, y, 28.0, 28.0);
+        if hov { g.fill_rr(cbx, y, 28.0, 28.0, 6.0, t.surface_hover); }
+        g.icon("close", cbx + 6.0, y + 6.0, 16.0, if hov { t.ink } else { t.ink2 }, 2.0);
+        f.hit(cbx, y, 28.0, 28.0, Act::CloseOverlay);
+        y += 28.0 + 12.0;
+        let fm = &self.form;
+        self.input(g, f, t, ix, y, iw, &fm.title, s.title_placeholder, Field::Title, None);
+        y += 32.0 + 10.0;
+        // 1.3fr 0.85fr 0.85fr, gap 6
+        let unit = (iw - 12.0) / 3.0;
+        let (w1, w2) = (unit * 1.3, unit * 0.85);
+        let date_txt = if self.tr.lang == "en" { fm.date.format("%d/%m/%Y").to_string() } else { fm.date.format("%d/%m/%Y").to_string() };
+        self.input(g, f, t, ix, y, w1, &date_txt, "", Field::None, Some("cal"));
+        if fm.all_day {
+            for (x, v) in [(ix + w1 + 6.0, &fm.start), (ix + w1 + 6.0 + w2 + 6.0, &fm.end)] {
+                g.fill_rr(x, y, w2, 32.0, 7.0, t.surface.with_alpha(0.5));
+                g.stroke_rr(x, y, w2, 32.0, 7.0, t.border, 1.0);
+                g.text(v, 12.5, 400, x + 10.0, y, w2 - 20.0, 32.0, t.muted, Align::Left);
+            }
+        } else {
+            self.input(g, f, t, ix + w1 + 6.0, y, w2, &fm.start, "--:--", Field::Start, Some("clock"));
+            self.input(g, f, t, ix + w1 + 6.0 + w2 + 6.0, y, w2, &fm.end, "--:--", Field::End, Some("clock"));
+        }
+        y += 32.0 + 10.0;
+        // quick durations, all day, Teams
+        let mut x = ix;
+        for (lbl, m) in [("30 min", 30i64), ("1 h", 60)] {
+            let cw = g.measure(lbl, 11.5, 400) + 16.0;
+            let hv = f.hov(x, y, cw, 24.0);
+            g.fill_rr(x, y, cw, 24.0, 6.0, if hv { t.surface_hover } else { t.surface });
+            g.stroke_rr(x, y, cw, 24.0, 6.0, t.border_strong, 1.0);
+            g.text(lbl, 11.5, 400, x, y, cw, 24.0, if hv { t.ink } else { t.ink2 }, Align::Center);
+            f.hit(x, y, cw, 24.0, Act::Dur(m));
+            x += cw + 8.0;
+        }
+        for (on, lbl, act) in [(fm.all_day, s.all_day, Act::ToggleAllDay), (fm.teams, s.teams_meeting, Act::ToggleTeams)] {
+            let lw = g.measure(lbl, 12.0, 400);
+            self.checkbox(g, t, x, y + 5.5, 13.0, on);
+            g.text(lbl, 12.0, 400, x + 13.0 + 5.0, y, lw + 4.0, 24.0, t.ink2, Align::Left);
+            f.hit(x, y, 13.0 + 5.0 + lw, 24.0, act);
+            x += 13.0 + 5.0 + lw + 8.0;
+        }
+        y += 24.0 + 10.0;
+        self.input(g, f, t, ix, y, iw, &fm.attendees, s.attendees_placeholder, Field::Attendees, None);
+        y += 32.0 + 10.0;
+        self.input(g, f, t, ix, y, iw, &fm.location, s.location_placeholder, Field::Location, None);
+        y += 32.0;
+        if let Some(e) = &fm.error {
+            y += 10.0;
+            g.text(e, 12.0, 400, ix, y, iw, 17.0, t.danger, Align::Left);
+            y += 17.0;
+        }
+        y += 10.0 + 6.0;
+        // footer: Outlook link left, Cancel + Create right
+        let lw = g.measure(s.more_in_outlook, 11.5, 500) + 8.0;
+        let hv = f.hov(ix, y + 6.0, lw, 20.0);
+        g.text(s.more_in_outlook, 11.5, 500, ix + 4.0, y, lw, 32.0, t.accent, Align::Left);
+        if hv { g.fill_rect(ix + 4.0, y + 23.0, lw - 8.0, 1.0, t.accent); }
+        f.hit(ix, y + 6.0, lw, 20.0, Act::MoreInOutlook);
+        let create_lbl = if fm.busy { s.creating } else { s.create };
+        let bw2 = g.measure(create_lbl, 12.5, 500) + 24.0;
+        let bw1 = g.measure(s.cancel, 12.5, 500) + 24.0;
+        let bx2 = ix + iw - bw2;
+        let bx1 = bx2 - 6.0 - bw1;
+        let hv1 = f.hov(bx1, y, bw1, 32.0);
+        g.fill_rr(bx1, y, bw1, 32.0, 7.0, if hv1 { t.surface_hover } else { t.surface });
+        g.stroke_rr(bx1, y, bw1, 32.0, 7.0, t.border_strong, 1.0);
+        g.text(s.cancel, 12.5, 500, bx1, y, bw1, 32.0, t.ink, Align::Center);
+        f.hit(bx1, y, bw1, 32.0, Act::CloseOverlay);
+        let hv2 = f.hov(bx2, y, bw2, 32.0);
+        g.fill_rr(bx2, y, bw2, 32.0, 7.0, if fm.busy { t.accent_solid.with_alpha(0.6) } else if hv2 { t.accent_solid_hover } else { t.accent_solid });
+        g.text(create_lbl, 12.5, 500, bx2, y, bw2, 32.0, Color::hex(0xFFFFFF), Align::Center);
+        f.hit(bx2, y, bw2, 32.0, Act::Create);
+        g.pop_layer();
+    }
+}
+
+impl App {
+    pub fn ics_sheet_height(&self) -> f32 {
+        let n = self.st.ics_feeds.len();
+        let list = if n == 0 { 40.0 } else { (n as f32 * 46.0 - 6.0).min(176.0) };
+        14.0 + 28.0 + 12.0 + list + 21.0 + 32.0 + 10.0 + 32.0 + 10.0 + 24.0 + if self.ics.error.is_some() { 10.0 + 17.0 } else { 0.0 } + 10.0 + 4.0 + 32.0 + 14.0
+    }
+
+    /// v1.3 ICS sheet: feeds (color dot cycles, host or error, delete), add form with swatches
+    fn ics_sheet(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32, h: f32) {
+        let a = self.anim(self.pop_t0, 190.0);
+        if a < 1.0 { f.animating = true; }
+        g.fill_rect(0.0, 0.0, w, h, t.scrim.with_alpha(a));
+        f.hit(0.0, 0.0, w, h, Act::CloseOverlay);
+        let s = self.tr.s;
+        let (sx, sw) = (8.0, w - 16.0);
+        let sh = self.ics_sheet_height();
+        let sy = h - 8.0 - sh;
+        g.set_opacity_layer(a, 12.0 * (1.0 - a), 0.98 + 0.02 * a, w / 2.0, sy + sh);
+        g.shadow(sx, sy, sw, sh, 12.0, t.shadow, 16.0, 12.0);
+        g.fill_rr(sx, sy, sw, sh, 12.0, t.popover);
+        g.stroke_rr(sx, sy, sw, sh, 12.0, t.border_strong, 1.0);
+        f.hit(sx, sy, sw, sh, Act::Swallow);
+        let (ix, iw) = (sx + 14.0, sw - 28.0);
+        let mut y = sy + 14.0;
+        g.text(s.ics_feeds, 15.0, 600, ix, y, iw - 36.0, 28.0, t.ink, Align::Left);
+        let cbx = ix + iw - 28.0;
+        let hov = f.hov(cbx, y, 28.0, 28.0);
+        if hov { g.fill_rr(cbx, y, 28.0, 28.0, 6.0, t.surface_hover); }
+        g.icon("close", cbx + 6.0, y + 6.0, 16.0, if hov { t.ink } else { t.ink2 }, 2.0);
+        f.hit(cbx, y, 28.0, 28.0, Act::CloseOverlay);
+        y += 28.0 + 12.0;
+        let feeds = &self.st.ics_feeds;
+        if feeds.is_empty() {
+            g.text_wrap(s.ics_empty, 12.0, 400, ix + 4.0, y + 4.0, iw - 8.0, 36.0, t.muted, Some(17.4));
+            y += 40.0;
+        } else {
+            let list_h = (feeds.len() as f32 * 46.0 - 6.0).min(176.0);
+            g.clip(ix, y, iw, list_h);
+            let mut ry = y;
+            for (i, fd) in feeds.iter().enumerate() {
+                g.fill_rr(ix, ry, iw, 40.0, 8.0, t.surface);
+                g.stroke_rr(ix, ry, iw, 40.0, 8.0, t.border, 1.0);
+                let col = event_colors(Some(&fd.color_preset), t.dark).accent;
+                let dh = f.hov(ix + 8.0, ry + 10.0, 20.0, 20.0);
+                g.circle(ix + 8.0 + 10.0, ry + 20.0, if dh { 9.0 } else { 8.0 }, col);
+                f.hit(ix + 8.0, ry + 10.0, 20.0, 20.0, Act::IcsCycle(i));
+                let tx = ix + 8.0 + 20.0 + 8.0;
+                let tw = iw - (tx - ix) - 8.0 - 28.0 - 8.0;
+                g.text(&fd.name, 12.5, 500, tx, ry + 4.0, tw, 17.0, t.ink, Align::Left);
+                let err = self.cache.feed_errors.get(&fd.id).map(|e| self.ics_error_text(e));
+                let host = self.ics.hosts.iter().find(|(id, _)| *id == fd.id).map(|x| x.1.clone()).unwrap_or_else(|| "ICS".into());
+                g.text(err.as_deref().unwrap_or(&host), 11.0, 400, tx, ry + 21.0, tw, 15.0, if err.is_some() { t.danger } else { t.muted }, Align::Left);
+                let bx = ix + iw - 8.0 - 28.0;
+                let bh = f.hov(bx, ry + 6.0, 28.0, 28.0);
+                if bh { g.fill_rr(bx, ry + 6.0, 28.0, 28.0, 6.0, t.danger.with_alpha(0.14)); }
+                g.icon("close", bx + 7.0, ry + 13.0, 14.0, if bh { t.danger } else { t.ink2 }, 2.0);
+                f.hit(bx, ry + 6.0, 28.0, 28.0, Act::IcsDelete(i));
+                ry += 46.0;
+            }
+            g.unclip();
+            y += list_h;
+        }
+        y += self.divider(g, t, ix, y, iw);
+        self.input(g, f, t, ix, y, iw, &self.ics.url, s.ics_url_placeholder, Field::IcsUrl, None);
+        y += 32.0 + 10.0;
+        self.input(g, f, t, ix, y, iw, &self.ics.name, s.ics_name_placeholder, Field::IcsName, None);
+        y += 32.0 + 10.0;
+        g.text(s.ics_color, 12.5, 400, ix, y, 120.0, 24.0, t.ink2, Align::Left);
+        let mut cx = ix + iw - (crate::ics::COLORS.len() as f32 * 28.0 - 8.0);
+        for (k, p) in crate::ics::COLORS.iter().enumerate() {
+            let col = event_colors(Some(p), t.dark).accent;
+            let on = self.ics.color == *p;
+            if on { g.circle(cx + 10.0, y + 12.0, 13.5, t.ink); g.circle(cx + 10.0, y + 12.0, 12.0, t.popover); }
+            g.circle(cx + 10.0, y + 12.0, if f.hov(cx, y + 2.0, 20.0, 20.0) { 10.5 } else { 10.0 }, col);
+            f.hit(cx, y + 2.0, 20.0, 20.0, Act::IcsColor(k));
+            cx += 28.0;
+        }
+        y += 24.0;
+        if let Some(e) = &self.ics.error {
+            y += 10.0;
+            g.text(e, 12.0, 400, ix, y, iw, 17.0, t.danger, Align::Left);
+            y += 17.0;
+        }
+        y += 10.0 + 4.0;
+        g.icon("lock", ix, y + 10.0, 12.0, t.ink2, 1.9);
+        g.text(s.ics_privacy, 11.5, 400, ix + 17.0, y, iw - 120.0, 32.0, t.ink2, Align::Left);
+        let lbl = if self.ics.busy { s.ics_validating } else { s.ics_add };
+        let bw = g.measure(lbl, 12.5, 500) + 24.0;
+        let bx = ix + iw - bw;
+        let hv = f.hov(bx, y, bw, 32.0);
+        g.fill_rr(bx, y, bw, 32.0, 7.0, if self.ics.busy { t.accent_solid.with_alpha(0.6) } else if hv { t.accent_solid_hover } else { t.accent_solid });
+        g.text(lbl, 12.5, 500, bx, y, bw, 32.0, Color::hex(0xFFFFFF), Align::Center);
+        f.hit(bx, y, bw, 32.0, Act::IcsSubmit);
+        g.pop_layer();
+    }
+
+    /// error code of feeds.rs -> sentence in the UI language (host shown, never the URL)
+    pub fn ics_error_text(&self, code: &str) -> String {
+        let x = self.tr.x;
+        let (k, arg) = code.split_once(':').unwrap_or((code, ""));
+        match k {
+            "bad-url" | "unsafe-redirect" => x.ics_bad_url.into(),
+            "dup" => x.ics_duplicate.into(),
+            "not-cal" => x.ics_not_calendar.into(),
+            "too-big" => x.ics_too_big.into(),
+            "net" | "timeout" | "redirects" => Tr::fill(x.ics_unreachable, if arg.is_empty() { "?" } else { arg }),
+            "http" => Tr::fill(x.ics_http, arg),
+            _ => code.chars().take(60).collect(),
+        }
+    }
+}
+
+pub const LANG_NAMES: [&str; 5] = ["Français", "English", "Español", "Nederlands", "Português"];
+pub fn reminder_label(m: u32) -> String { if m == 0 { "Off".into() } else { format!("{m} min") } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn app_at(now: &str, synced_min_ago: i64, last_error: Option<&str>) -> App {
+        let n = chrono::NaiveDateTime::parse_from_str(now, "%Y-%m-%d %H:%M").unwrap();
+        let now = Local.from_local_datetime(&n).earliest().unwrap();
+        let mut c = Cache::default();
+        c.synced_at_utc = Some((now - Duration::minutes(synced_min_ago)).with_timezone(&chrono::Utc).to_rfc3339());
+        c.last_error = last_error.map(String::from);
+        let mut st = Settings::default();
+        st.language = "fr".into();
+        let mut a = App::new(c, "test", st, true);
+        a.now_override = Some(now);
+        a.sel = now.date_naive();
+        a
+    }
+
+    #[test]
+    fn bug8_copied_slots_say_when_data_is_doubtful() {
+        // fresh and complete: no note
+        let a = app_at("2026-12-16 10:00", 2, None);
+        assert!(!a.slots_copy_text().contains("Données du"), "{}", a.slots_copy_text());
+        // a failed or partial sync must never pass for free time
+        let a = app_at("2026-12-16 10:00", 2, Some("2 page(s) en erreur"));
+        let t = a.slots_copy_text();
+        assert!(t.contains("Données du 09:58") && t.contains("incomplètes"), "{t}");
+        // old cache
+        let a = app_at("2026-12-16 10:00", 95, None);
+        assert!(a.slots_copy_text().contains("Données du 08:25"), "{}", a.slots_copy_text());
+        assert!(a.data_note().is_some(), "panel shows the same note");
+        let mut a = app_at("2026-12-16 10:00", 2, None);
+        a.sync_failed = true;
+        assert!(a.slots_copy_text().contains("Données du 09:58"), "{}", a.slots_copy_text());
+    }
+}
+
+/// Backdrop strength: 26 % on dark, 12 % on light (the poster is dark, so it shows less on a
+/// light panel). FCR_BD_OPACITY=dark,light overrides both (tuning only).
+fn backdrop_opacity(dark: bool) -> f32 {
+    if let Ok(v) = std::env::var("FCR_BD_OPACITY") {
+        let p: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if p.len() == 2 { return if dark { p[0] } else { p[1] }; }
+    }
+    if dark { 0.26 } else { LIGHT_BACKDROP }
+}
+const LIGHT_BACKDROP: f32 = 0.12;

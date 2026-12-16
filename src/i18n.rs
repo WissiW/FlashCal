@@ -1,0 +1,211 @@
+//! UI strings and dates in the five languages of v1.3 (generated tables in i18n_gen.rs).
+
+use crate::i18n_gen::{self, DateFmt, P, S};
+use chrono::{Datelike, NaiveDate};
+
+pub struct Tr {
+    pub lang: &'static str,
+    pub fr: bool,
+    pub s: &'static S,
+    dates: &'static [DateFmt; 4],
+    pub search: &'static str,
+    pub today: &'static str,
+    pub day: &'static str,
+    pub agenda: &'static str,
+    pub free_slots: &'static str,
+    pub work_hours: &'static str,
+    pub slot_day: &'static str,
+    pub slot_week: &'static str,
+    pub copy_slots: &'static str,
+    pub slots_copied: &'static str,
+    pub no_free_slots: &'static str,
+    pub open_outlook: &'static str,
+    pub open_in_outlook: &'static str,
+    pub join_teams: &'static str,
+    pub join_short: &'static str,
+    pub link_copied: &'static str,
+    pub response: &'static str,
+    pub accept: &'static str,
+    pub tentative: &'static str,
+    pub decline: &'static str,
+    pub organizer: &'static str,
+    pub when: &'static str,
+    pub location: &'static str,
+    pub category: &'static str,
+    pub calendar: &'static str,
+    pub status: &'static str,
+    pub attendees: &'static str,
+    pub all_day: &'static str,
+    pub recurring: &'static str,
+    pub live_now: &'static str,
+    pub no_events_day: &'static str,
+    pub no_events_agenda: &'static str,
+    pub no_results: &'static str,
+    pub syncing: &'static str,
+    pub rsvp_sent: &'static str,
+    pub weekdays_short: [&'static str; 7],
+    /// strings added in 2.0.0 (not in v1.3's i18n.js)
+    pub x: &'static X,
+}
+
+pub const LANGS: [&str; 5] = ["fr", "en", "es", "nl", "pt"];
+
+/// "fr-FR", "fr", "auto"... -> one of LANGS ("auto" = Windows UI language)
+pub fn norm(lang: &str) -> &'static str {
+    let l = lang.to_ascii_lowercase();
+    let l = if l.is_empty() || l == "auto" { sys_lang() } else { l };
+    LANGS.iter().copied().find(|k| l.starts_with(k)).unwrap_or("en")
+}
+
+fn sys_lang() -> String {
+    use windows::Win32::Globalization::GetUserDefaultLocaleName;
+    let mut buf = [0u16; 85];
+    let n = unsafe { GetUserDefaultLocaleName(&mut buf) };
+    String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]).to_ascii_lowercase()
+}
+
+pub fn tr(lang: &str) -> Tr {
+    let lang = norm(lang);
+    let (s, dates) = i18n_gen::get(lang);
+    Tr {
+        lang,
+        fr: lang == "fr",
+        s,
+        dates,
+        search: s.search_placeholder,
+        today: s.today,
+        day: s.day,
+        agenda: s.agenda,
+        free_slots: s.free_slots,
+        work_hours: s.work_hours,
+        slot_day: s.slot_mode_day,
+        slot_week: s.slot_mode_week,
+        copy_slots: s.copy_slots,
+        slots_copied: s.slots_copied,
+        no_free_slots: s.no_free_slots,
+        open_outlook: s.open_outlook,
+        open_in_outlook: s.open_in_outlook,
+        join_teams: s.join_teams,
+        join_short: s.join_short,
+        link_copied: s.link_copied,
+        response: s.response,
+        accept: s.accept,
+        tentative: s.tentative,
+        decline: s.decline,
+        organizer: s.organizer,
+        when: s.when,
+        location: s.location,
+        category: s.category,
+        calendar: s.calendar,
+        status: s.status,
+        attendees: s.attendees,
+        all_day: s.all_day,
+        recurring: s.recurring,
+        live_now: s.live_now,
+        no_events_day: s.no_events_day,
+        no_events_agenda: s.no_events_agenda,
+        no_results: s.no_search_results,
+        syncing: s.syncing,
+        rsvp_sent: s.rsvp_updated,
+        weekdays_short: s.weekdays_short,
+        x: extra(lang),
+    }
+}
+
+fn cap(s: String) -> String {
+    let mut c = s.chars();
+    match c.next() { Some(f) => f.to_uppercase().collect::<String>() + c.as_str(), None => s }
+}
+
+fn lookup(map: &'static [(&'static str, &'static str)], k: &str) -> Option<&'static str> {
+    map.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, b)| *b)
+}
+
+impl Tr {
+    pub fn fill(t: &str, v: impl std::fmt::Display) -> String { t.replacen("{}", &v.to_string(), 1) }
+    pub fn calendars(&self) -> &'static str { self.s.calendars }
+    pub fn in_minutes(&self, m: i64) -> String { Self::fill(self.s.in_minutes, m) }
+    pub fn synced_at(&self, t: &str) -> String { Self::fill(self.s.synced_at, t) }
+    pub fn show_as(&self, k: &str) -> Option<&'static str> { lookup(self.s.show_as_labels, k) }
+    pub fn resp_label(&self, k: &str) -> &'static str { lookup(self.s.resp_labels, k).unwrap_or("") }
+
+    /// Intl.DateTimeFormat(locale, format) as v1.3 uses it
+    pub fn fmt(&self, which: usize, d: NaiveDate) -> String {
+        let f = &self.dates[which];
+        let mut out = String::new();
+        for p in f.parts {
+            match p {
+                P::Lit(s) => out.push_str(s),
+                P::Weekday => out.push_str(f.weekdays[d.weekday().num_days_from_monday() as usize]),
+                P::Day => out.push_str(&d.day().to_string()),
+                P::Month => out.push_str(f.months[d.month0() as usize]),
+                P::Year => out.push_str(&d.year().to_string()),
+            }
+        }
+        out
+    }
+    /// date header: weekday long, day, month long, capitalised
+    pub fn date_long(&self, d: NaiveDate) -> String { cap(self.fmt(0, d)) }
+    /// agenda day heads: weekday long, day, month short, capitalised
+    pub fn date_agenda(&self, d: NaiveDate) -> String { cap(self.fmt(1, d)) }
+    /// search group heads: weekday short, day, month short, capitalised
+    pub fn date_search(&self, d: NaiveDate) -> String { cap(self.fmt(2, d)) }
+    /// free-slot lines: same without dots, capitalised
+    pub fn date_short(&self, d: NaiveDate) -> String { cap(self.fmt(2, d).replace('.', "")) }
+    /// detail sheet: as Intl gives it
+    pub fn date_detail(&self, d: NaiveDate) -> String { self.fmt(2, d) }
+    /// mini month header: month long + year, capitalised
+    pub fn month_year(&self, d: NaiveDate) -> String { cap(self.fmt(3, d)) }
+    /// free-slots header and line, per language (layout.js headMap)
+    pub fn availability_head(&self, tz: &str) -> String {
+        match self.lang {
+            "fr" => format!("Disponibilités ({tz}) :"),
+            "es" => format!("Disponibilidad ({tz}):"),
+            "nl" => format!("Beschikbaarheid ({tz}):"),
+            "pt" => format!("Disponibilidade ({tz}):"),
+            _ => format!("Availability ({tz}):"),
+        }
+    }
+    pub fn availability_line(&self, day: &str, slots: &str) -> String {
+        if self.fr { format!("- {day} : {slots}") } else { format!("- {day}: {slots}") }
+    }
+}
+
+/// Strings of 2.0.0 features, written per language (not translated word for word)
+pub struct X {
+    /// "{}" = time, or day + time when not today
+    pub data_from: &'static str,
+    pub incomplete: &'static str,
+    pub sync_failed: &'static str,
+    pub quit_tray: &'static str,
+    pub ics_bad_url: &'static str,
+    pub ics_duplicate: &'static str,
+    pub ics_not_calendar: &'static str,
+    pub ics_too_big: &'static str,
+    /// "{}" = host
+    pub ics_unreachable: &'static str,
+    /// "{}" = HTTP status
+    pub ics_http: &'static str,
+    pub ics_only: &'static str,
+    pub paste_hint: &'static str,
+}
+
+pub fn extra(lang: &str) -> &'static X {
+    match lang {
+        "fr" => &X { data_from: "Données du {}", incomplete: "incomplètes", sync_failed: "dernière synchro en échec", quit_tray: "Quitter FlashCal",
+            ics_bad_url: "Lien invalide : https:// ou webcal:// public uniquement", ics_duplicate: "Ce flux ICS est déjà ajouté", ics_not_calendar: "Ce lien ne renvoie pas de calendrier .ics",
+            ics_too_big: "Flux trop volumineux (10 Mo max)", ics_unreachable: "Impossible de joindre {}", ics_http: "Erreur HTTP {}", ics_only: "Flux ICS (sans Work IQ)", paste_hint: "Ctrl+V pour coller" },
+        "es" => &X { data_from: "Datos de las {}", incomplete: "incompletos", sync_failed: "falló la última sincronización", quit_tray: "Salir de FlashCal",
+            ics_bad_url: "Enlace no válido: solo https:// o webcal:// públicos", ics_duplicate: "Este calendario ICS ya está añadido", ics_not_calendar: "Este enlace no devuelve un calendario .ics",
+            ics_too_big: "Calendario demasiado grande (máx. 10 MB)", ics_unreachable: "No se puede conectar con {}", ics_http: "Error HTTP {}", ics_only: "Calendarios ICS (sin Work IQ)", paste_hint: "Ctrl+V para pegar" },
+        "nl" => &X { data_from: "Gegevens van {}", incomplete: "onvolledig", sync_failed: "laatste synchronisatie mislukt", quit_tray: "FlashCal afsluiten",
+            ics_bad_url: "Ongeldige link: alleen openbare https:// of webcal://", ics_duplicate: "Deze ICS-agenda is al toegevoegd", ics_not_calendar: "Deze link geeft geen .ics-agenda terug",
+            ics_too_big: "Agenda te groot (max. 10 MB)", ics_unreachable: "Kan {} niet bereiken", ics_http: "HTTP-fout {}", ics_only: "ICS-agenda's (zonder Work IQ)", paste_hint: "Ctrl+V om te plakken" },
+        "pt" => &X { data_from: "Dados das {}", incomplete: "incompletos", sync_failed: "a última sincronização falhou", quit_tray: "Sair do FlashCal",
+            ics_bad_url: "Link inválido: apenas https:// ou webcal:// públicos", ics_duplicate: "Este calendário ICS já foi adicionado", ics_not_calendar: "Este link não devolve um calendário .ics",
+            ics_too_big: "Calendário demasiado grande (máx. 10 MB)", ics_unreachable: "Não foi possível contactar {}", ics_http: "Erro HTTP {}", ics_only: "Calendários ICS (sem Work IQ)", paste_hint: "Ctrl+V para colar" },
+        _ => &X { data_from: "Data from {}", incomplete: "incomplete", sync_failed: "last sync failed", quit_tray: "Quit FlashCal",
+            ics_bad_url: "Invalid link: public https:// or webcal:// only", ics_duplicate: "This ICS calendar is already added", ics_not_calendar: "This link does not return an .ics calendar",
+            ics_too_big: "Calendar too large (10 MB max)", ics_unreachable: "Cannot reach {}", ics_http: "HTTP error {}", ics_only: "ICS calendars (no Work IQ)", paste_hint: "Ctrl+V to paste" },
+    }
+}

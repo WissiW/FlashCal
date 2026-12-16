@@ -2,6 +2,38 @@
 
 All notable changes to FlashCal are documented in this file.
 
+## [v2.0.0] - 2026-12-16
+
+FlashCal is rewritten as a native Windows app in Rust (Win32, Direct2D, DirectWrite, DirectComposition). Same look and features as 1.3, without WebView2 or .NET.
+
+### Changed
+- One `FlashCal.exe` of about 1 MB (ARM64 1.0 MB, x64 1.17 MB) instead of a 28.8 MB folder of 27 files plus the .NET runtime. One process instead of 8.
+- 77 ms from start to first frame on ARM64 (1.3: about 540 ms), 9 ms to open from the tray.
+- 25 MB private memory at first frame, 7.5 MB after 60 s hidden (1.3: 235 MB and 347 MB). Hidden for 60 s, FlashCal releases its graphics device and caches. Scrolling moves a pre-drawn DirectComposition surface: about 1 ms of CPU per frame instead of 9.5 ms.
+- Rendering uses WARP (software Direct3D) by default, which costs less memory than the GPU on PCs with shared memory. `"gpu": true` in settings forces the GPU.
+
+### Added
+- Automatic import of the 1.3 settings, ICS feeds and cache on first start (read-only). The 1.3 notification identity and start-with-Windows entry are reused, so the update is the same zip-over gesture as before.
+- ICS port: RRULE (every BY part, INTERVAL, WKST, COUNT, UNTIL), EXDATE, RECURRENCE-ID, Windows and IANA time zones, `ETag` / `Last-Modified`, DPAPI-encrypted URLs, add and remove feeds with a colour each, ICS-only mode without Work IQ. Checked against the 1.3 parser on the same files: 0 differences.
+- Feeds that 1.3 rejected entirely (one event ending before it starts, an unusual `TZID`) now keep their other events.
+
+### Fixed
+Found by an audit of the 2.0 preview against the 1.3 fix history and RFC 5545 edge cases, each with a test that failed before the fix:
+- Cached attendees capped at 25 per event with the real total kept, as in 1.3 (cache 3.9 MB to 0.8 MB on a large work calendar; older caches are capped on load).
+- Refresh is a fast 8-day sync again, not a full 42-day one.
+- The full 42-day sync now runs again every 20 minutes (10 to 120) during long sessions, timed from the cache, and a warm restart with a recent cache no longer forces one.
+- A week whose next page failed kept only its first page and deleted the rest of its cached events. A week now counts as synced only when all its pages arrive.
+- `429` throttling honours `Retry-After` (capped at 30 s) instead of fixed waits.
+- The diagnostic log is a 128 KB ring, URLs cut to the host, no error bodies, never an ICS URL.
+- The tray tooltip shows the current or next meeting, as in 1.3.
+- Free slots warn when the data is doubtful: last sync failed, partial (a calendar or a feed failed) or old. The copied text carries "data from HH:MM".
+- ICS: a never-ending rule starting in 1970 jumps straight to the visible window, a failed or corrupt feed keeps its previous events and is reported, redirects are checked at every hop (https only, no private, loopback or link-local host, 10 MB max), and feed URLs never appear in logs or file names.
+- Opening from the pinned taskbar icon or the tray icon puts the flyout above the click, on whichever edge the taskbar sits, as in 1.3 (the 2.0 preview always opened bottom right). A second click on the pinned icon closes it. The shortcut opens it above the pinned icon too (found on the taskbar through UI Automation), or where an icon last opened it when FlashCal is not pinned.
+- The backdrop is stronger on the light theme (12 % instead of 6 %, it was hard to see).
+- The x64 build picks the x64 Work IQ CLI first.
+- `--takeover` waits for the running copy to quit and stops, changing nothing, if the exe cannot be replaced.
+- Display edge cases: the hour label under the now marker, narrow overlapping cards, the empty-day message next to all-day events, the "All day" label in Agenda, the last attendee cut off in the detail sheet, the free slots box height.
+
 ## [v1.3.0] - 2026-12-14
 
 ### Added
