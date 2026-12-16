@@ -83,7 +83,7 @@ scripts/package.sh                                           # both zips + Scoop
 The exe only links Windows system DLLs (d2d1, dwrite, dcomp, d3d11, user32, winhttp, the universal CRT).
 
 ## Tests
-- `scripts/prove_arch.sh arm64|x64`: unit tests, a real Work IQ sync, `--selftest` (every screen and action for 20 rounds, memory per round), `--test-recovery` (the Work IQ process is killed mid-session, the next sync must recover), layout parity with 1.3's `layout.js` on the same data (0 differences), layered rendering equal to a one-pass render (0 differing pixels), ICS parity with 1.3's Ical.Net parser on the files in `tests/ics` (0 differences), snapshots and benches. All of it runs in a sandboxed data folder.
+- `scripts/prove_arch.sh arm64|x64`: unit tests, a real Work IQ sync, `--selftest` (every screen and action for 40 rounds, memory per round), `--test-recovery` (the Work IQ process is killed mid-session, the next sync must recover), layout parity with 1.3's `layout.js` on the same data (0 differences), layered rendering equal to a one-pass render (0 differing pixels), ICS parity with 1.3's Ical.Net parser on the files in `tests/ics` (0 differences), snapshots and benches. All of it runs in a sandboxed data folder.
 - `scripts/sandbox_upgrade.py`: a copy of a 1.3 folder, the zip extracted over it, then the import, autostart, notification id and shortcut are checked, with Work IQ + ICS and with ICS alone.
 
 Other modes: `--snapshot out.png` (offscreen render), `--bench out.json`, `--sync-once out.json`, `--dump-layout`, `--run-offscreen 30`, `--background`.

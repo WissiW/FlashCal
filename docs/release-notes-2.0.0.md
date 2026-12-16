@@ -18,6 +18,6 @@ Download `FlashCal-win-x64.zip` for Intel or AMD PCs, `FlashCal-win-arm64.zip` f
 - The tray tooltip shows your next meeting.
 - ICS feeds are more forgiving: a feed with one broken event keeps the others.
 
-Measured on the same Windows 11 ARM64 PC, December 2026. Work IQ CLI not counted: both versions use it (method and exact runs in the README). Full list in [CHANGELOG.md](CHANGELOG.md).
+Measured on the same Windows 11 ARM64 PC, December 2026. Work IQ CLI not counted: both versions use it (method and exact runs in the README). Full list in [CHANGELOG.md](https://github.com/WissiW/FlashCal/blob/main/CHANGELOG.md).
 
 Going back: extract the 1.3 zip over the folder again. 2.0 keeps its own data in `%LocalAppData%\FlashCal-Rust` and never changes the 1.3 files.
