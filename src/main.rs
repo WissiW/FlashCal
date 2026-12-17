@@ -319,6 +319,8 @@ struct Win {
     layered: bool,
     visible: bool,
     hidden_at: Instant,
+    /// wall clock of the last hide (sleep counts); None until the first hide
+    hidden_wall: Option<chrono::DateTime<Local>>,
     last_frame: Instant,
     mouse: (f32, f32),
     hits: Vec<(ui::R, Act)>,
@@ -338,7 +340,7 @@ struct Win {
 
 impl Win {
     fn new(hwnd: HWND, dpi: u32, want_gpu: bool) -> Win {
-        Win { hwnd, dpi, gpu: None, want_gpu, anchor: None, layered: std::env::var("FCR_IMMEDIATE").is_err(), visible: false, hidden_at: Instant::now(), last_frame: Instant::now(),
+        Win { hwnd, dpi, gpu: None, want_gpu, anchor: None, layered: std::env::var("FCR_IMMEDIATE").is_err(), visible: false, hidden_at: Instant::now(), hidden_wall: None, last_frame: Instant::now(),
             mouse: (-1.0, -1.0), hits: vec![], base_hits: vec![], content_hits: vec![], base_key: 0, content_key: 0, s0: 0.0, win_h: 0.0, top: 0.0, content_h: 0.0, view_h: 0.0,
             dirty: true, animating: false, immediate_last: false }
     }
@@ -533,7 +535,11 @@ fn show(w: &mut Win, app: &mut App, activate: bool, offscreen: bool) {
         if let Some(gp) = w.gpu.as_mut() { gp.g.unbind(); let _ = gp.g.resize(&mut gp.t, (app.w * dpi as f32 / 96.0).round() as u32, (app.h * dpi as f32 / 96.0).round() as u32); }
         w.base_key = 0; w.content_key = 0;
     }
-    app.initial_scroll();
+    // first show, offscreen runs: as before. A real reopen: back on today at the current hour
+    // after REOPEN_GRACE_S hidden or a date change; a quick click-away and back keeps everything.
+    let hidden = w.hidden_wall.take();
+    if offscreen || hidden.is_none() { app.initial_scroll(); }
+    else if ui::reopen_is_fresh(hidden, Local::now()) { app.reopen_fresh(); }
     w.last_frame = Instant::now();
     render(w, app);
     unsafe {
@@ -546,6 +552,7 @@ fn hide(w: &mut Win) {
     unsafe { let _ = ShowWindow(w.hwnd, SW_HIDE); }
     w.visible = false;
     w.hidden_at = Instant::now();
+    w.hidden_wall = Some(Local::now());
 }
 /// Hidden: drop surfaces and caches now (fast reopen), the whole device after 60 s (see timer 5)
 fn hide_and_trim(w: &mut Win) {
@@ -1587,7 +1594,10 @@ fn run_selftest(win: &mut Win, app: &mut App, out: &str) {
     while t.elapsed().as_millis() < 3000 { unsafe { while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); } } std::thread::sleep(std::time::Duration::from_millis(20)); }
     let after_release = (mem_mb().0 * 10.0).round() / 10.0;
     checks.push((format!("memory returns after release (< 20 MB, nothing leaked){tag}"), after_release < 20.0 || emu));
-    checks.push((format!("memory after hide (< 45 MB){tag}"), after_hide < 45.0 || emu));
+    // Hidden but not yet released (WARP device and its caches still alive): the same build reads
+    // 42 to 54 MB from run to run (17 Dec, four 40-round runs of the previous commit and this
+    // one), against 70 to 80 MB visible. 45 sat on that noise; the leak verdict is the release.
+    checks.push((format!("memory after hide (< 60 MB){tag}"), after_hide < 60.0 || emu));
     let before_toast = mem_mb().0;
     let toast_check = notify::check();
     model::log(&format!("[selftest] toast check: {toast_check:?}"));

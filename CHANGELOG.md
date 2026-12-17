@@ -2,6 +2,11 @@
 
 All notable changes to FlashCal are documented in this file.
 
+## [v2.0.1] - 2026-12-17
+
+- Reopening after 2 minutes or more (or on a new day) comes back to today at the current hour, with the search cleared; a quick click-away and back keeps the day, search and scroll. The panel no longer reopens on yesterday after midnight. The Agenda opens at the top instead of an hour offset.
+- The README inside the zips matches the repository again.
+
 ## [v2.0.0] - 2026-12-16
 
 FlashCal is rewritten as a native Windows app in Rust (Win32, Direct2D, DirectWrite, DirectComposition). Same look and features as 1.3, without WebView2 or .NET.

@@ -160,9 +160,19 @@ impl App {
     }
     pub fn initial_scroll(&mut self) {
         let now = self.now();
-        let y = if self.sel == now.date_naive() { ((now.hour() as f32) - 1.0).max(0.0) * 60.0 } else { 8.0 * 60.0 };
+        // the Agenda is a list: an hour offset has no meaning there, start at the top
+        let y = if self.view == View::Agenda { 0.0 } else if self.sel == now.date_naive() { ((now.hour() as f32) - 1.0).max(0.0) * 60.0 } else { 8.0 * 60.0 };
         self.scroll = y; self.scroll_target = y;
         self.need_initial_scroll = false;
+    }
+    /// Reopen after a real absence: today, the current hour, no leftover search. The view (Day or
+    /// Agenda) is a preference and stays.
+    pub fn reopen_fresh(&mut self) {
+        self.sel = self.now().date_naive();
+        self.month_view = self.sel;
+        self.query.clear();
+        self.search_focus = false;
+        self.initial_scroll();
     }
     pub fn select(&mut self, d: NaiveDate) {
         self.sel = d;
@@ -1532,3 +1542,36 @@ fn backdrop_opacity(dark: bool) -> f32 {
     if dark { 0.26 } else { LIGHT_BACKDROP }
 }
 const LIGHT_BACKDROP: f32 = 0.12;
+
+/// Hidden this long, the next open comes back to today at the current hour (council, 16 Dec:
+/// 60 s to 2 min; 2 min chosen). Its own constant: memory release is another concern.
+pub const REOPEN_GRACE_S: i64 = 120;
+
+/// Fresh reopen when the panel was hidden at least REOPEN_GRACE_S, when the date changed while
+/// it was hidden (it never reopens on yesterday), or when the clock went backwards.
+pub fn reopen_is_fresh(hidden_at: Option<chrono::DateTime<chrono::Local>>, now: chrono::DateTime<chrono::Local>) -> bool {
+    match hidden_at {
+        None => false,
+        Some(h) => { let s = (now - h).num_seconds(); s < 0 || s >= REOPEN_GRACE_S || now.date_naive() != h.date_naive() }
+    }
+}
+
+#[cfg(test)]
+mod reopen_tests {
+    use super::*;
+    use chrono::{Local, TimeZone};
+    fn t(d: u32, h: u32, m: u32, s: u32) -> chrono::DateTime<Local> { Local.with_ymd_and_hms(2026, 12, d, h, m, s).unwrap() }
+    #[test]
+    fn quick_click_away_keeps_the_day_a_real_absence_goes_back_to_today() {
+        assert!(!reopen_is_fresh(None, t(16, 10, 0, 0)));                  // never hidden
+        assert!(!reopen_is_fresh(Some(t(16, 10, 0, 0)), t(16, 10, 0, 30))); // 30 s
+        assert!(!reopen_is_fresh(Some(t(16, 10, 0, 0)), t(16, 10, 1, 59))); // 119 s
+        assert!(reopen_is_fresh(Some(t(16, 10, 0, 0)), t(16, 10, 2, 0)));   // 2 min
+        assert!(reopen_is_fresh(Some(t(16, 10, 0, 0)), t(16, 15, 0, 0)));   // hours
+    }
+    #[test]
+    fn midnight_and_clock_jumps_are_fresh() {
+        assert!(reopen_is_fresh(Some(t(16, 23, 59, 30)), t(17, 0, 0, 10))); // 40 s but a new day
+        assert!(reopen_is_fresh(Some(t(16, 10, 0, 0)), t(16, 9, 59, 0)));   // clock went back
+    }
+}
