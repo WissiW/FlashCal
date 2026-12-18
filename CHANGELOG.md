@@ -2,6 +2,10 @@
 
 All notable changes to FlashCal are documented in this file.
 
+## [v2.0.3] - 2026-12-18
+
+- Join on meetings whose link is only in the invitation: large internal events, forwarded invites, "Join via Teams details below", a Zoom or Meet link in the location. FlashCal reads the location first, then the invitation text of meetings in the next 48 hours that look online, and of any event whose sheet you open ("Looking for the link..." while it reads). Only meeting links are accepted (Teams, Zoom, Google Meet, Webex; an aka.ms link only right after "Join"), Outlook Safe Links are unwrapped, and only the link is kept, never the text. Chat appears only when the link carries the Teams meeting chat.
+
 ## [v2.0.2] - 2026-12-18
 
 - Chat button next to Join on Teams meetings, in the event sheet and on the "Live now" / "In N min" banner: it opens the meeting's group chat straight in Teams, as in Outlook. Idea by [@hroutoulp](https://github.com/hroutoulp).

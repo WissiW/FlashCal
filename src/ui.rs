@@ -122,6 +122,8 @@ pub struct App {
     pub update_busy: bool,
     /// Work IQ found on this PC (else ICS-only mode)
     pub has_workiq: bool,
+    /// event whose invitation the worker is reading for its join link (detail sheet)
+    pub link_pending: Option<String>,
 }
 
 /// ICS sheet state; `hosts` caches each feed's host (the URL is decrypted once, never shown)
@@ -143,7 +145,7 @@ impl App {
             need_initial_scroll: true, no_anim: false, data_ver: 0,
             pop: Pop::None, pop_t0: Instant::now(), menu: 0, month_view: Local::now().date_naive(), month_for_create: false,
             form: CreateForm { title: String::new(), date: Local::now().date_naive(), start: "09:00".into(), end: "09:30".into(), all_day: false, teams: true, attendees: String::new(), location: String::new(), error: None, busy: false },
-            focus: Field::None, capturing_hotkey: false, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, has_workiq: true,
+            focus: Field::None, capturing_hotkey: false, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, has_workiq: true, link_pending: None,
         };
         a.refresh_visible();
         a
@@ -904,7 +906,9 @@ impl App {
         let title_h = g.measure_wrap(&e.title, 15.0, 600, title_w).max(20.0);
         let vw = iw - 90.0;
         let row_hs: Vec<f32> = rows.iter().map(|(_, v)| g.measure_wrap(v, 12.5, 400, vw).max(17.5)).collect();
-        let has_actions = e.join_url.is_some() || e.web_link.is_some();
+        // the invitation is being read for its join link: quiet text where Join will appear
+        let finding = e.join_url.is_none() && self.link_pending.as_deref() == Some(e.id.as_str());
+        let has_actions = e.join_url.is_some() || e.web_link.is_some() || finding;
         let att_rows = e.attendees.len().min(20);
         let att_h = (att_rows as f32 * 20.8 - 4.0).min(132.0);
         let mut ch = 14.0 + title_h.max(28.0) + 12.0 + row_hs.iter().sum::<f32>() + 6.0 * (rows.len() as f32 - 1.0) + 12.0;
@@ -938,6 +942,11 @@ impl App {
         y += 12.0 - 6.0;
         if has_actions {
             let mut bx = ix;
+            if finding {
+                let tw = g.measure(self.tr.x.finding_link, 12.0, 400);
+                g.text(self.tr.x.finding_link, 12.0, 400, bx + 2.0, y, tw + 4.0, 32.0, t.muted, Align::Left);
+                bx += tw + 18.0;
+            }
             if let Some(u) = e.join_url.as_deref() {
                 let lbl = if u.contains("teams.") { self.tr.join_teams } else { self.tr.join_short };
                 let bw = g.measure(lbl, 12.5, 500) + 24.0 + 15.0 + 6.0;

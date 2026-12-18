@@ -15,7 +15,7 @@ use std::time::{Duration as StdDuration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const EULA_URL: &str = "https://github.com/microsoft/work-iq";
-const SELECT: &str = "id,subject,start,end,isAllDay,isCancelled,showAs,responseStatus,categories,location,organizer,attendees,onlineMeeting,onlineMeetingUrl,isOnlineMeeting,webLink,type,seriesMasterId";
+const SELECT: &str = "id,subject,start,end,isAllDay,isCancelled,showAs,responseStatus,categories,location,organizer,attendees,onlineMeeting,onlineMeetingUrl,isOnlineMeeting,webLink,type,seriesMasterId,lastModifiedDateTime";
 
 pub fn resolve_exe(st: &Settings) -> Option<String> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
@@ -298,6 +298,7 @@ fn map_event(v: &Value, cal_id: &str, cats: &HashMap<String, String>) -> Option<
         is_online_meeting: v.get("isOnlineMeeting").and_then(|b| b.as_bool()).unwrap_or(false) || join.is_some(),
         join_url: join,
         web_link: s(v, "/webLink").map(String::from),
+        last_modified: s(v, "/lastModifiedDateTime").map(String::from),
         ..Default::default()
     };
     e.finalize();
@@ -466,9 +467,11 @@ pub fn rsvp(m: &mut Mcp, event_id: &str, verb: &str) -> Result<(), String> {
     m.call("do_action", json!({"actionUrl": url, "jsonBody": {"sendResponse": true}})).map(|_| ())
 }
 
-pub enum Cmd { Sync(bool), Rsvp(String, String), Create(String, Value, String), Settings(Box<Settings>), AddIcs(String, String, String), CheckUpdate, Quit }
+pub enum Cmd { Sync(bool), FindLink(String), Rsvp(String, String), Create(String, Value, String), Settings(Box<Settings>), AddIcs(String, String, String), CheckUpdate, Quit }
 pub type IcsAdded = (crate::model::IcsFeed, Vec<Event>, Calendar);
-pub enum Msg { Synced(Box<Cache>, u128, bool), Failed(String), RsvpDone(String, String, Result<(), String>), Created(Result<Box<Event>, String>), IcsAdded(Result<Box<IcsAdded>, String>), Update(Result<crate::update::Update, String>) }
+pub enum Msg { Synced(Box<Cache>, u128, bool), Failed(String), RsvpDone(String, String, Result<(), String>), Created(Result<Box<Event>, String>), IcsAdded(Result<Box<IcsAdded>, String>), Update(Result<crate::update::Update, String>),
+    /// invitations read: (event id, link found), and the event id the detail sheet asked for
+    Links(Vec<(String, Option<String>)>, Option<String>) }
 
 /// Same extraction rules as v1.3 ExtractSingleResultData
 fn single_data(r: &Value) -> Result<Value, String> {
@@ -498,6 +501,16 @@ pub fn create(m: &mut Mcp, path: &str, body: Value, cal_id: &str) -> Result<Even
     map_event(&d, cal_id, &HashMap::new()).ok_or_else(|| "Work IQ: event not readable".to_string())
 }
 
+/// After invitations were read: the worker's cache and links.json updated, the UI told
+fn links_done(cache: &mut Cache, links: &mut crate::links::LinkMap, res: Vec<(String, Option<String>)>, asked: Option<String>, now: i64, out: &std::sync::Arc<std::sync::Mutex<Vec<Msg>>>) {
+    if !res.is_empty() {
+        for (id, l) in &res { for e in cache.events.iter_mut().filter(|e| &e.id == id) { crate::links::apply_one(e, l.as_deref()); } }
+        let _ = crate::model::save_cache(cache);
+        crate::links::save(links, cache, now);
+    }
+    if !res.is_empty() || asked.is_some() { out.lock().unwrap().push(Msg::Links(res, asked)); }
+}
+
 /// Background worker owning the MCP child. Results go to `out` and the UI is woken by `wake`.
 pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>>, wake: impl Fn() + Send + 'static) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
@@ -505,8 +518,12 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
         let mut client: Option<Mcp> = None;
         let mut http: Option<crate::net::WinHttp> = None;
         let idle = StdDuration::from_secs(600);
+        let mut links = crate::links::load();
+        // commands that arrived while invitations were being read: they run first
+        let mut stash: std::collections::VecDeque<Cmd> = Default::default();
         loop {
-            let cmd = match rx.recv_timeout(StdDuration::from_secs(60)) {
+            let next = match stash.pop_front() { Some(c) => Ok(c), None => rx.recv_timeout(StdDuration::from_secs(60)) };
+            let cmd = match next {
                 Ok(c) => c,
                 Err(RecvTimeoutError::Timeout) => {
                     if client.as_ref().map(|c| c.last_use.elapsed() > idle).unwrap_or(false) {
@@ -560,6 +577,8 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                             all.extend(warn);
                             c.last_error = Some(all.join(" | "));
                         }
+                        // links found in locations and invitations survive Outlook's fresh copy
+                        crate::links::apply(c, &links);
                         c.finalize();
                     }
                     let ms = t0.elapsed().as_millis();
@@ -569,12 +588,36 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                             let _ = crate::model::save_cache(&c);
                             cache = c.clone();
                             out.lock().unwrap().push(Msg::Synced(Box::new(c), ms, full));
+                            wake();
+                            // then, never during a sync: the invitations of the next 48 h that hint at
+                            // an online meeting without a link (banner Join, reminder toasts)
+                            let now = Utc::now().timestamp();
+                            let ids = crate::links::due(&cache, &links, now);
+                            if let (false, Some(m)) = (ids.is_empty(), client.as_mut()) {
+                                let mut pending = || match rx.try_recv() { Ok(c) => { stash.push_back(c); true } Err(_) => false };
+                                let res = crate::links::lookup(m, &ids, &cache, &mut links, now, &mut pending);
+                                links_done(&mut cache, &mut links, res, None, now, &out);
+                            }
                         }
                         Err(e) => {
                             log(&format!("[sync] error: {e} ({ms}ms)"));
                             out.lock().unwrap().push(Msg::Failed(e));
                         }
                     }
+                    wake();
+                }
+                Cmd::FindLink(id) => {
+                    // the detail sheet of an event without a link: read its invitation once
+                    let now = Utc::now().timestamp();
+                    let due = cache.events.iter().find(|e| e.id == id).map(|e| crate::links::sheet_due(e, &links, now)).unwrap_or(false);
+                    let mut res = vec![];
+                    if due {
+                        match ensure(&mut client) {
+                            Ok(()) => res = crate::links::lookup(client.as_mut().unwrap(), std::slice::from_ref(&id), &cache, &mut links, now, &mut || false),
+                            Err(e) => log(&format!("[links] {e}")),
+                        }
+                    }
+                    links_done(&mut cache, &mut links, res, Some(id), now, &out);
                     wake();
                 }
                 Cmd::Settings(s) => { st = *s; }

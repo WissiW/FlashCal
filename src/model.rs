@@ -40,6 +40,12 @@ pub struct Event {
     pub is_online_meeting: bool,
     pub web_link: Option<String>,
     pub total_attendee_count: Option<u32>,
+    /// Outlook's lastModifiedDateTime (a changed invitation is read again for its link)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    /// join_url was found in the location or the invitation text, not given by Outlook
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub join_found: bool,
     /// unix seconds, computed after load
     #[serde(skip)]
     pub s: i64,

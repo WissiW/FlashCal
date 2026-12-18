@@ -12,7 +12,7 @@ Version 2 is a native rewrite in Rust: Win32, Direct2D, DirectWrite and DirectCo
 - Flyout above the taskbar of the active monitor, hidden on click outside or Escape, pin to keep it on top and drag it anywhere. Global shortcut, `Ctrl+Alt+C` by default, editable in Settings.
 - Microsoft 365 through the [Work IQ CLI](https://github.com/microsoft/work-iq) (no app registration), live `.ics`, `webcal://` and `webcals://` feeds (Google Calendar, iCloud, Outlook.com, Proton, Nextcloud), or ICS feeds alone without Work IQ.
 - Day and Agenda views, 7-day strip, month picker, search, calendar toggles, the 25 Outlook category colours, a colour per ICS feed, tentative stripes, declined events muted, side-by-side overlaps.
-- One-click Join (Teams, Google Meet, Zoom, Webex) and, for Teams meetings, a Chat button that opens the meeting chat, RSVP, quick event creation on Microsoft 365 calendars, toast reminders with a Join button.
+- One-click Join (Teams, Google Meet, Zoom, Webex), also when the link is only in the invitation text, and, for Teams meetings, a Chat button that opens the meeting chat, RSVP, quick event creation on Microsoft 365 calendars, toast reminders with a Join button.
 - Copy free slots: your free time across every enabled calendar, with work hours and weekends skipped, copied as text in English, French, Spanish, Dutch or Portuguese. When the last sync failed, was partial or is old, the panel and the copied text say so ("data from 14:05"), so a failed calendar never reads as free time.
 - Live tray tooltip with the next or current meeting, Auto / Dark / Light theme that follows Windows live, 5 languages.
 - Fast sync: a refresh covers the next 8 days in a few seconds, a full 42-day sync runs every 20 minutes (10 to 120). Throttling (`429 Retry-After`) is honoured, and a page that fails never deletes the events already cached for that week.
@@ -54,7 +54,7 @@ Same Windows 11 ARM64 laptop, 16 December 2026, median of 5 runs, warm disk cach
 
 | | 1.3 (C# + WebView2) | 2.0 ARM64 | 2.0 x64 |
 |---|---|---|---|
-| App folder | 28.8 MB, 27 files, plus the .NET runtime | 1.0 MB, 1 file | 1.17 MB, 1 file |
+| App folder (2.0.3) | 28.8 MB, 27 files, plus the .NET runtime | 1.04 MB, 1 file | 1.23 MB, 1 file |
 | Start to first frame | about 540 ms | 77 ms | 104 ms (emulated) |
 | Open from the tray | not measured | 9 ms, 28 ms after 60 s hidden | 9 ms, 32 ms (emulated) |
 | Private memory, first frame | 235 MB, 8 processes | 25 MB, 1 process | 38 MB (emulated) |
@@ -77,7 +77,7 @@ Thanks to everyone who helped shape FlashCal.
 </table>
 
 ## Privacy
-Everything stays on your PC. ICS URLs are encrypted with Windows DPAPI (current user) and never written to logs or file names (feeds are stored under a hash). The diagnostic log, `%LocalAppData%\FlashCal-Rust\flashcal-rs.log`, is a 128 KB ring with URLs cut to the host, and never holds titles, attendees or secrets. ICS feeds are fetched over `https` only, with private, loopback and link-local addresses refused, every redirect checked, and 10 MB at most. The update check is one request to the GitHub Releases API, only when you click Check. No telemetry.
+Everything stays on your PC. ICS URLs are encrypted with Windows DPAPI (current user) and never written to logs or file names (feeds are stored under a hash). The diagnostic log, `%LocalAppData%\FlashCal-Rust\flashcal-rs.log`, is a 128 KB ring with URLs cut to the host, and never holds titles, attendees or secrets. ICS feeds are fetched over `https` only, with private, loopback and link-local addresses refused, every redirect checked, and 10 MB at most. Join links found in an invitation are stored in `links.json` (event id and link only, never the invitation text). The update check is one request to the GitHub Releases API, only when you click Check. No telemetry.
 
 ## Build from source
 Rust stable with the `aarch64-pc-windows-gnullvm` and `x86_64-pc-windows-gnullvm` targets and [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH` (user install, no Visual Studio needed).

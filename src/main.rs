@@ -17,6 +17,7 @@ mod i18n_gen;
 mod ics;
 mod notify;
 mod layout;
+mod links;
 mod mcp;
 mod model;
 mod net;
@@ -199,6 +200,7 @@ fn apply_overrides(app: &mut App, o: &Opts) {
             .or_else(|| app.vis.iter().copied().find(|&i| app.cache.events[i].title.to_lowercase().contains(&dl)));
     }
     app.slots_open = o.slots;
+    if std::env::var("FCR_SNAP_PENDING").is_ok() { app.link_pending = app.detail.map(|i| app.cache.events[i].id.clone()); }
     match o.pop.as_deref() {
         Some("calendars") => app.pop = ui::Pop::Calendars,
         Some("settings") => app.pop = ui::Pop::Settings,
@@ -257,11 +259,31 @@ fn sync_once(path: &str) {
         let fast = mcp::sync(&mut m, &cache, &st, false)?;
         let fast_ms = t2.elapsed().as_millis();
         let t3 = Instant::now();
-        let full = mcp::sync(&mut m, &fast, &st, true)?;
+        let mut full = mcp::sync(&mut m, &fast, &st, true)?;
         let full_ms = t3.elapsed().as_millis();
+        let from_outlook = full.events.iter().filter(|e| e.join_url.is_some() && !e.join_found).count();
+        // links in locations and invitations, as the app does after a sync (FCR_LINKS_ALL=1:
+        // every hinted event of the 42 days, uncapped, to measure the feature)
+        let now = chrono::Utc::now().timestamp();
+        let mut map = links::load();
+        links::apply(&mut full, &map);
+        let all = std::env::var("FCR_LINKS_ALL").is_ok();
+        let hinted: Vec<String> = full.events.iter().filter(|e| (e.join_url.is_none() || e.join_found) && !e.is_cancelled && !e.calendar_id.as_deref().unwrap_or("").starts_with(ics::ID_PREFIX) && links::hinted(e)).map(|e| e.id.clone()).collect();
+        let ids: Vec<String> = if all { full.events.iter().filter(|e| links::needs_body(e)).map(|e| e.id.clone()).collect() } else { links::due(&full, &map, now) };
+        let t4 = Instant::now();
+        let res = links::lookup(&mut m, &ids, &full, &mut map, now, &mut || false);
+        let links_ms = t4.elapsed().as_millis();
+        links::apply(&mut full, &map);
+        full.finalize();
+        links::save(&mut map, &full, now);
         model::save_cache(&full).map_err(|e| e.to_string())?;
+        let hev: Vec<&model::Event> = full.events.iter().filter(|e| hinted.contains(&e.id)).collect();
         Ok(serde_json::json!({"ok": true, "mcpStartMs": start_ms, "fastSyncMs": fast_ms, "fullSyncMs": full_ms, "events": full.events.len(), "calendars": full.calendars.len(), "categories": full.categories.len(),
-            "withJoin": full.events.iter().filter(|e| e.join_url.is_some()).count(), "withCategory": full.events.iter().filter(|e| !e.categories.is_empty()).count()}))
+            "withJoin": full.events.iter().filter(|e| e.join_url.is_some()).count(), "withJoinFromOutlook": from_outlook, "withCategory": full.events.iter().filter(|e| !e.categories.is_empty()).count(),
+            "linksAll": all, "invitationsRead": res.len(), "invitationLinksFound": res.iter().filter(|x| x.1.is_some()).count(), "linksMs": links_ms,
+            "hintedWithoutOutlookLink": hev.len(), "hintedWithJoinNow": hev.iter().filter(|e| e.join_url.is_some()).count(),
+            "hintedWithChatNow": hev.iter().filter(|e| e.join_url.as_deref().and_then(ics::teams_chat_link).is_some()).count(),
+            "hintedJoinByHost": hev.iter().filter_map(|e| e.join_url.as_deref().and_then(ics::parse_url).map(|u| u.host)).fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, h| { *m.entry(h).or_default() += 1; m })}))
     });
     let out = match r { Ok(v) => v, Err(e) => serde_json::json!({"ok": false, "error": e, "ms": t0.elapsed().as_millis()}) };
     let _ = std::fs::write(path, serde_json::to_vec_pretty(&out).unwrap());
@@ -891,6 +913,13 @@ fn main() {
                                         Err(e) => { app.form.error = Some(e.chars().take(90).collect()); }
                                     }
                                 }
+                                mcp::Msg::Links(found, asked) => {
+                                    if !found.is_empty() {
+                                        for (id, l) in &found { for e in app.cache.events.iter_mut().filter(|e| &e.id == id) { links::apply_one(e, l.as_deref()); } }
+                                        app.refresh_visible();
+                                    }
+                                    if asked.is_some() && app.link_pending == asked { app.link_pending = None; }
+                                }
                                 mcp::Msg::RsvpDone(id, verb, r) => {
                                     if r.is_ok() {
                                         if let Some(e) = app.cache.events.iter_mut().find(|e| e.id == id) {
@@ -1058,7 +1087,15 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
         Act::WeekPrev => { let d = app.sel - chrono::Duration::days(7); app.select(d); }
         Act::WeekNext => { let d = app.sel + chrono::Duration::days(7); app.select(d); }
         Act::SelectDay(d) => { app.view = View::Day; app.select(d); }
-        Act::Open(i) => { app.slots_open = false; app.detail = Some(i); app.detail_t0 = Instant::now(); }
+        Act::Open(i) => {
+            app.slots_open = false; app.detail = Some(i); app.detail_t0 = Instant::now();
+            // no link from Outlook: the worker reads the invitation (once, then from links.json)
+            let e = &app.cache.events[i];
+            if app.has_workiq && e.join_url.is_none() && !e.id.is_empty() && !e.is_cancelled && !e.calendar_id.as_deref().unwrap_or("").starts_with(ics::ID_PREFIX) {
+                app.link_pending = Some(e.id.clone());
+                let _ = worker.send(mcp::Cmd::FindLink(e.id.clone()));
+            }
+        }
         Act::Join(i) => {
             let e = &app.cache.events[i];
             if let Some(u) = e.teams_deep_link.as_deref().or(e.join_url.as_deref()) { open_url(u); }
@@ -1471,7 +1508,7 @@ fn paste_text(hwnd: HWND) -> Option<String> {
 fn run_selftest(win: &mut Win, app: &mut App, out: &str) {
     use chrono::Duration as D;
     model::NO_SAVE.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (tx, _rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+    let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
     let mut renders = 0u64;
     let mut acts = 0u64;
     let mut empty_hit_frames = 0u64;
@@ -1550,12 +1587,38 @@ fn run_selftest(win: &mut Win, app: &mut App, out: &str) {
         if round == 2 { hide(win); win.release_gpu(); show(win, app, false, true); frame(win, app, 2, &mut renders, &mut empty_hit_frames); }
         // FCR_ST_LEAK_KB: leaks that much per round, to prove the drift check goes red on a leak
         if let Some(kb) = std::env::var("FCR_ST_LEAK_KB").ok().and_then(|v| v.parse::<usize>().ok()) { std::mem::forget(vec![1u8; kb * 1024]); }
+        // the sheets sent link requests to this (absent) worker: drop them like a worker would
+        let _ = rx.try_iter().count();
         mem_rounds.push((mem_mb().0 * 10.0).round() / 10.0);
     }
     // invariants
     checks.push(("every frame produced clickable areas".into(), empty_hit_frames == 0));
     let first = app.cache.events.iter().position(|e| !e.is_all_day);
     if let Some(i) = first { handle(Act::Open(i), app, win, &tx); frame(win, app, 2, &mut renders, &mut empty_hit_frames); checks.push(("detail sheet exposes its close button".into(), win.hits.iter().any(|(_, a)| matches!(a, Act::CloseOverlay)))); handle(Act::CloseOverlay, app, win, &tx); }
+    // 2.0.3: the sheet of an event without a link asks the worker for its invitation link and
+    // shows "looking for the link" until the answer; the answer puts the Join button there
+    if let Some(i) = app.cache.events.iter().position(|e| e.join_url.is_none() && !e.id.is_empty() && !e.is_cancelled && !e.calendar_id.as_deref().unwrap_or("").starts_with(ics::ID_PREFIX)) {
+        let _ = rx.try_iter().count();
+        let had = app.has_workiq;
+        app.has_workiq = true;
+        handle(Act::Open(i), app, win, &tx);
+        let id = app.cache.events[i].id.clone();
+        let asked = rx.try_iter().any(|c| matches!(c, mcp::Cmd::FindLink(ref x) if *x == id));
+        frame(win, app, 2, &mut renders, &mut empty_hit_frames);
+        // the sheet's own buttons only (the banner may show Join for a live meeting)
+        let no_join = !win.hits.iter().any(|(_, a)| matches!(a, Act::Join(k) if *k == i));
+        checks.push(("sheet without a link asks the worker for the invitation link".into(), asked && app.link_pending.as_deref() == Some(id.as_str()) && no_join));
+        let saved = app.cache.events[i].clone();
+        links::apply_one(&mut app.cache.events[i], Some("https://teams.microsoft.com/meet/2941234567890?p=AbCdEf123XyZ"));
+        app.link_pending = None;
+        frame(win, app, 2, &mut renders, &mut empty_hit_frames);
+        let join = win.hits.iter().any(|(_, a)| matches!(a, Act::Join(k) if *k == i));
+        let chat = win.hits.iter().any(|(_, a)| matches!(a, Act::Chat(k) if *k == i));
+        checks.push(("a link found in the invitation shows Join, and no Chat without a thread id".into(), join && !chat));
+        app.cache.events[i] = saved;
+        app.has_workiq = had;
+        handle(Act::CloseOverlay, app, win, &tx);
+    }
     checks.push(("hotkey parser: Ctrl+Alt+C".into(), parse_hotkey("Ctrl+Alt+C") == Some((MOD_NOREPEAT | MOD_CONTROL | MOD_ALT, 'C' as u32))));
     checks.push(("time parser: 9, 930, 09:30, 2359, 2400".into(), parse_hm("9") == Some(540) && parse_hm("930") == Some(570) && parse_hm("09:30") == Some(570) && parse_hm("2359") == Some(1439) && parse_hm("2400").is_none()));
     checks.push(("month arithmetic across years".into(), add_months(chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(), 1) == chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() && add_months(chrono::NaiveDate::from_ymd_opt(2027, 1, 5).unwrap(), -1) == chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()));

@@ -188,24 +188,26 @@ pub struct X {
     pub ics_http: &'static str,
     pub ics_only: &'static str,
     pub paste_hint: &'static str,
+    /// detail sheet, while the invitation is read for its join link (2.0.3)
+    pub finding_link: &'static str,
 }
 
 pub fn extra(lang: &str) -> &'static X {
     match lang {
         "fr" => &X { data_from: "Données du {}", incomplete: "incomplètes", sync_failed: "dernière synchro en échec", quit_tray: "Quitter FlashCal",
             ics_bad_url: "Lien invalide : https:// ou webcal:// public uniquement", ics_duplicate: "Ce flux ICS est déjà ajouté", ics_not_calendar: "Ce lien ne renvoie pas de calendrier .ics",
-            ics_too_big: "Flux trop volumineux (10 Mo max)", ics_unreachable: "Impossible de joindre {}", ics_http: "Erreur HTTP {}", ics_only: "Flux ICS (sans Work IQ)", paste_hint: "Ctrl+V pour coller" },
+            ics_too_big: "Flux trop volumineux (10 Mo max)", ics_unreachable: "Impossible de joindre {}", ics_http: "Erreur HTTP {}", ics_only: "Flux ICS (sans Work IQ)", paste_hint: "Ctrl+V pour coller", finding_link: "Recherche du lien…" },
         "es" => &X { data_from: "Datos de las {}", incomplete: "incompletos", sync_failed: "falló la última sincronización", quit_tray: "Salir de FlashCal",
             ics_bad_url: "Enlace no válido: solo https:// o webcal:// públicos", ics_duplicate: "Este calendario ICS ya está añadido", ics_not_calendar: "Este enlace no devuelve un calendario .ics",
-            ics_too_big: "Calendario demasiado grande (máx. 10 MB)", ics_unreachable: "No se puede conectar con {}", ics_http: "Error HTTP {}", ics_only: "Calendarios ICS (sin Work IQ)", paste_hint: "Ctrl+V para pegar" },
+            ics_too_big: "Calendario demasiado grande (máx. 10 MB)", ics_unreachable: "No se puede conectar con {}", ics_http: "Error HTTP {}", ics_only: "Calendarios ICS (sin Work IQ)", paste_hint: "Ctrl+V para pegar", finding_link: "Buscando el enlace…" },
         "nl" => &X { data_from: "Gegevens van {}", incomplete: "onvolledig", sync_failed: "laatste synchronisatie mislukt", quit_tray: "FlashCal afsluiten",
             ics_bad_url: "Ongeldige link: alleen openbare https:// of webcal://", ics_duplicate: "Deze ICS-agenda is al toegevoegd", ics_not_calendar: "Deze link geeft geen .ics-agenda terug",
-            ics_too_big: "Agenda te groot (max. 10 MB)", ics_unreachable: "Kan {} niet bereiken", ics_http: "HTTP-fout {}", ics_only: "ICS-agenda's (zonder Work IQ)", paste_hint: "Ctrl+V om te plakken" },
+            ics_too_big: "Agenda te groot (max. 10 MB)", ics_unreachable: "Kan {} niet bereiken", ics_http: "HTTP-fout {}", ics_only: "ICS-agenda's (zonder Work IQ)", paste_hint: "Ctrl+V om te plakken", finding_link: "Link zoeken…" },
         "pt" => &X { data_from: "Dados das {}", incomplete: "incompletos", sync_failed: "a última sincronização falhou", quit_tray: "Sair do FlashCal",
             ics_bad_url: "Link inválido: apenas https:// ou webcal:// públicos", ics_duplicate: "Este calendário ICS já foi adicionado", ics_not_calendar: "Este link não devolve um calendário .ics",
-            ics_too_big: "Calendário demasiado grande (máx. 10 MB)", ics_unreachable: "Não foi possível contactar {}", ics_http: "Erro HTTP {}", ics_only: "Calendários ICS (sem Work IQ)", paste_hint: "Ctrl+V para colar" },
+            ics_too_big: "Calendário demasiado grande (máx. 10 MB)", ics_unreachable: "Não foi possível contactar {}", ics_http: "Erro HTTP {}", ics_only: "Calendários ICS (sem Work IQ)", paste_hint: "Ctrl+V para colar", finding_link: "A procurar o link…" },
         _ => &X { data_from: "Data from {}", incomplete: "incomplete", sync_failed: "last sync failed", quit_tray: "Quit FlashCal",
             ics_bad_url: "Invalid link: public https:// or webcal:// only", ics_duplicate: "This ICS calendar is already added", ics_not_calendar: "This link does not return an .ics calendar",
-            ics_too_big: "Calendar too large (10 MB max)", ics_unreachable: "Cannot reach {}", ics_http: "HTTP error {}", ics_only: "ICS calendars (no Work IQ)", paste_hint: "Ctrl+V to paste" },
+            ics_too_big: "Calendar too large (10 MB max)", ics_unreachable: "Cannot reach {}", ics_http: "HTTP error {}", ics_only: "ICS calendars (no Work IQ)", paste_hint: "Ctrl+V to paste", finding_link: "Looking for the link…" },
     }
 }
