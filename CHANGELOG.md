@@ -2,6 +2,10 @@
 
 All notable changes to FlashCal are documented in this file.
 
+## [v2.0.2] - 2026-12-18
+
+- Chat button next to Join on Teams meetings, in the event sheet and on the "Live now" / "In N min" banner: it opens the meeting's group chat straight in Teams, as in Outlook. Idea by [@hroutoulp](https://github.com/hroutoulp).
+
 ## [v2.0.1] - 2026-12-17
 
 - Reopening after 2 minutes or more (or on a new day) comes back to today at the current hour, with the search cleared; a quick click-away and back keeps the day, search and scroll. The panel no longer reopens on yesterday after midnight. The Agenda opens at the top instead of an hour offset.

@@ -675,6 +675,7 @@ impl Gfx {
             ("right", vec![("M9 18l6-6-6-6".into(), false)]),
             ("down", vec![("M6 9l6 6 6-6".into(), false)]),
             ("video", vec![(rect(2.0, 6.0, 14.0, 12.0, 2.0), false), ("M16 10l6-3v10l-6-3z".into(), false)]),
+            ("chat", vec![("M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z".into(), false)]),
             ("copy", vec![(rect(9.0, 9.0, 13.0, 13.0, 2.0), false), ("M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1".into(), false)]),
             ("recur", vec![("M17 2l4 4-4 4".into(), false), ("M3 11v-1a4 4 0 0 1 4-4h14".into(), false), ("M7 22l-4-4 4-4".into(), false), ("M21 13v1a4 4 0 0 1-4 4H3".into(), false)]),
             ("brand", vec![(rect(2.25, 3.5, 15.5, 14.25, 3.0), false), ("M2.5 7.5H17.5".into(), false), ("M6.5 2V4.75M13.5 2V4.75".into(), false)]),

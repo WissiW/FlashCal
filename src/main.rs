@@ -1069,6 +1069,10 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
             else if app.month_for_create { app.month_for_create = false; app.pop = ui::Pop::Create; }
             else { app.detail = None; app.slots_open = false; app.pop = ui::Pop::None; app.focus = ui::Field::None; app.capturing_hotkey = false; }
         }
+        Act::Chat(i) => {
+            if let Some(u) = app.cache.events[i].join_url.as_deref().and_then(ics::teams_chat_link) { open_url(&u); }
+            if !app.pinned { app.detail = None; hide(win); }
+        }
         Act::CopyLink(i) => { if let Some(u) = app.cache.events[i].join_url.clone() { copy_text(win.hwnd, &u); let m = app.tr.link_copied; app.toast(m); } }
         Act::OpenWeb(i) => { if let Some(u) = app.cache.events[i].web_link.clone() { open_url(&u); } }
         Act::Rsvp(i, verb) => { let id = app.cache.events[i].id.clone(); let _ = worker.send(mcp::Cmd::Rsvp(id, verb.to_string())); }

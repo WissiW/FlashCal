@@ -20,7 +20,7 @@ pub enum Act {
     SearchFocus, SearchClear,
     Today, ViewDay, ViewAgenda, Add,
     WeekPrev, WeekNext, SelectDay(NaiveDate),
-    Open(usize), Join(usize),
+    Open(usize), Join(usize), Chat(usize),
     CloseOverlay, CopyLink(usize), OpenWeb(usize), Rsvp(usize, &'static str),
     SlotDay, SlotWeek, CopySlots, WorkStart, WorkEnd,
     OpenOutlook, Swallow, ToggleBackdrop,
@@ -542,6 +542,15 @@ impl App {
             g.text(lbl, 11.5, 600, jx, y + 7.0, jw, 24.0, Color::hex(0xFFFFFF), Align::Center);
             f.hit(jx, y + 7.0, jw, 24.0, Act::Join(n.idx));
             right = jx - 8.0;
+            if e.join_url.as_deref().and_then(crate::ics::teams_chat_link).is_some() {
+                let cx = jx - 6.0 - 24.0;
+                let hov = f.hov(cx, y + 7.0, 24.0, 24.0);
+                g.fill_rr(cx, y + 7.0, 24.0, 24.0, 6.0, if hov { t.surface_hover } else { t.surface });
+                g.stroke_rr(cx, y + 7.0, 24.0, 24.0, 6.0, t.border_strong, 1.0);
+                g.icon("chat", cx + 5.0, y + 12.0, 14.0, t.ink, 1.8);
+                f.hit(cx, y + 7.0, 24.0, 24.0, Act::Chat(n.idx));
+                right = cx - 8.0;
+            }
         }
         let tx = x + 10.0 + bw + 8.0;
         g.text(&e.title, 12.5, 500, tx, y, right - tx, ph, t.ink, Align::Left);
@@ -938,6 +947,17 @@ impl App {
                 g.text(lbl, 12.5, 500, bx + 12.0 + 15.0 + 6.0, y, bw - 33.0, 32.0, Color::hex(0xFFFFFF), Align::Left);
                 f.hit(bx, y, bw, 32.0, Act::Join(i));
                 bx += bw + 8.0;
+                if crate::ics::teams_chat_link(u).is_some() {
+                    // compact, like Outlook's Chat next to Join: icon + label, nothing more
+                    let bw = 10.0 + 15.0 + 6.0 + g.measure("Chat", 12.5, 500) + 11.0;
+                    let hv = f.hov(bx, y, bw, 32.0);
+                    g.fill_rr(bx, y, bw, 32.0, 7.0, if hv { t.surface_hover } else { t.surface });
+                    g.stroke_rr(bx, y, bw, 32.0, 7.0, t.border_strong, 1.0);
+                    g.icon("chat", bx + 10.0, y + 8.5, 15.0, t.ink, 1.8);
+                    g.text("Chat", 12.5, 500, bx + 10.0 + 15.0 + 6.0, y, bw - 31.0, 32.0, t.ink, Align::Left);
+                    f.hit(bx, y, bw, 32.0, Act::Chat(i));
+                    bx += bw + 8.0;
+                }
                 let hv = f.hov(bx, y, 38.0, 32.0);
                 g.fill_rr(bx, y, 38.0, 32.0, 7.0, if hv { t.surface_hover } else { t.surface });
                 g.stroke_rr(bx, y, 38.0, 32.0, 7.0, t.border_strong, 1.0);

@@ -74,3 +74,13 @@ fn cap_at_1000_occurrences() {
     let (a, b) = window();
     assert_eq!(expand(&f, "ics:t", "preset4", a, b).len(), 1000);
 }
+
+#[test]
+fn chat_link_from_the_join_link() {
+    let j = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ABCdef123%40thread.v2/0?context=%7b%22Tid%22%3a%22x%22%7d";
+    assert_eq!(super::teams_chat_link(j).as_deref(), Some("msteams:/l/chat/19:meeting_ABCdef123@thread.v2/conversations"));
+    assert_eq!(super::teams_chat_link("https://zoom.us/j/123"), None);
+    assert_eq!(super::teams_chat_link("https://teams.microsoft.com/meet/123456?p=abc"), None);
+    assert_eq!(super::teams_chat_link("https://teams.microsoft.com.evil.com/l/meetup-join/19%3ameeting_A%40thread.v2/0"), None);
+    assert_eq!(super::teams_chat_link("https://teams.microsoft.com/l/meetup-join/19%3ameeting_A%40thread.v2%22%3E/0"), None);
+}

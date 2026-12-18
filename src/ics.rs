@@ -680,6 +680,24 @@ pub fn teams_deep_link(url: &str) -> Option<String> {
     if (u.host == "teams.microsoft.com" || u.host == "teams.live.com") && u.path_query.to_ascii_lowercase().starts_with("/l/meetup-join/") { Some(format!("msteams:{}", u.path_query)) } else { None }
 }
 
+/// The meeting's group chat in Teams, from its join link: /l/meetup-join/<thread id>/... ->
+/// msteams:/l/chat/<thread id>/conversations (the Chat button next to Join, as in Outlook).
+pub fn teams_chat_link(join: &str) -> Option<String> {
+    let u = parse_url(&sanitize_https_url(join)?)?;
+    if u.host != "teams.microsoft.com" && u.host != "teams.live.com" { return None; }
+    let rest = u.path_query.strip_prefix("/l/meetup-join/").or_else(|| u.path_query.strip_prefix("/L/meetup-join/"))?;
+    let id = rest.split(['/', '?']).next()?;
+    // strict shape: 19:<id>@thread.<kind>, ':' and '@' raw or percent-encoded, nothing after
+    let low = id.to_ascii_lowercase();
+    let body = low.strip_prefix("19%3a").or_else(|| low.strip_prefix("19:"))?;
+    let (name, kind) = body.split_once("%40thread.").or_else(|| body.split_once("@thread."))?;
+    let ok_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+    if !ok_name || !matches!(kind, "v2" | "tacv2" | "skype") { return None; }
+    // Learn "Deep link to Teams chat": /l/chat/<chatId>/conversations, chatId as 19:xxx@thread.v2
+    let raw_name = &id[id.len() - body.len()..][..name.len()];
+    Some(format!("msteams:/l/chat/19:{raw_name}@thread.{kind}/conversations"))
+}
+
 /// v1.3 NormalizeFeedUrl: webcal(s) -> https, https only, no credentials, no loopback /
 /// private / link-local / unique-local host, 4096 chars max. None = refused.
 pub fn normalize_feed_url(raw: &str) -> Option<String> {
