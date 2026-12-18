@@ -6,11 +6,11 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/WissiW/FlashCal/releases/download/v2.0.2/FlashCal-win-x64.zip",
-            "hash": "8ef3e645a028867cd3053629b413c180f1e7c4c4bd2a3ffc06ee926f5e597f75"
+            "hash": "b59ba45abdddab2acef15360a6d01811ca9a28be915a13d74cf575b75b3cf4e1"
         },
         "arm64": {
             "url": "https://github.com/WissiW/FlashCal/releases/download/v2.0.2/FlashCal-win-arm64.zip",
-            "hash": "3cc69a31e5a99753500739223718cbb1816980b02880a1b82a9076055b2b94e5"
+            "hash": "dc25193745554c9fe3796e2f44dba6c99e75b5a3d694060b247e5e495eb5cfee"
         }
     },
     "shortcuts": [

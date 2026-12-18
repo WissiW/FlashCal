@@ -72,7 +72,7 @@ Thanks to everyone who helped shape FlashCal.
 
 <table>
   <tr>
-    <td align="center"><a href="https://github.com/hroutoulp"><img src="https://github.com/hroutoulp.png?size=100" width="64" alt="hroutoulp"><br><sub><b>Hervé</b></sub></a><br>🤔 Idea: meeting Chat button</td>
+    <td align="center"><a href="https://github.com/hroutoulp"><img src="https://github.com/hroutoulp.png?size=100" width="64" alt="hroutoulp"><br><sub><b>hroutoulp</b></sub></a><br>🤔 Idea: meeting Chat button</td>
   </tr>
 </table>
 
