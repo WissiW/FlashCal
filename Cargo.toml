@@ -1,8 +1,10 @@
 [package]
 name = "flashcal-rs"
-version = "2.0.3"
+version = "2.0.4"
 edition = "2024"
-description = "FlashCal native prototype: Win32 + Direct2D + DirectWrite + DirectComposition, no WebView"
+rust-version = "1.85"
+repository = "https://github.com/WissiW/FlashCal"
+description = "Fast Windows 11 taskbar calendar flyout for Microsoft 365 and ICS feeds: Win32, Direct2D, DirectWrite, DirectComposition, no WebView"
 license = "MIT"
 
 [[bin]]
@@ -36,6 +38,7 @@ features = [
   "Win32_Security",
   "Win32_Security_Cryptography",
   "Win32_Networking_WinHttp",
+  "Win32_Networking_WinSock",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
@@ -58,7 +61,7 @@ features = [
 ]
 
 [profile.release]
-# "z": 0.69 MB instead of 0.89 MB, no measurable cost (the heavy lifting is in Direct2D/WARP)
+# Optimise for binary size. Direct2D and WARP handle the rendering.
 opt-level = "z"
 lto = "fat"
 codegen-units = 1

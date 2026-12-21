@@ -8,7 +8,7 @@ usage: python scripts/sandbox_upgrade.py <zip> <name> <out.json> [--ics-only]
   --ics-only : synthetic v1.3 settings without Work IQ, one ICS feed -> ICS alone
 env: V13_DIST (v1.3 build folder, default ../FlashCal/dist/FlashCal), SANDBOX_ROOT, ICS_TEST_URL
 """
-import hashlib, json, os, shutil, subprocess, sys, time, zipfile, winreg
+import hashlib, json, os, re, shutil, subprocess, sys, time, zipfile, winreg
 
 NOWIN = 0x08000000
 ZIP, NAME, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -23,8 +23,33 @@ REG = rf"Software\FlashCal-Sandbox\{NAME}"
 
 
 def ps(script):
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, creationflags=NOWIN)
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+                        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + script],
+                       capture_output=True, encoding="utf-8-sig", creationflags=NOWIN)
     return r.stdout.strip()
+
+
+def shortcut_matches(lnk, exe):
+    if not os.path.isfile(lnk) or not os.path.isfile(exe):
+        return False
+    path = lnk.replace("'", "''")
+    target = ps(f"(New-Object -ComObject WScript.Shell).CreateShortcut('{path}').TargetPath")
+    return os.path.normcase(target) == os.path.normcase(os.path.abspath(exe))
+
+
+def expected_hotkey(settings):
+    # WinForms key names and Win32 modifier bits, in FlashCal's display order.
+    mods = settings.get("hotkeyModifiers")
+    if type(mods) is not int or not 0 <= mods < 2**64:
+        mods = 3
+    key = settings.get("hotkeyKey")
+    key = key.strip() if isinstance(key, str) else "C"
+    if re.fullmatch(r"[Dd][0-9]", key):
+        key = key[1:]
+    parts = [name for bit, name in ((2, "Ctrl"), (1, "Alt"), (4, "Shift"), (8, "Win")) if mods & bit]
+    if not parts or not re.fullmatch(r"[a-zA-Z0-9]|[Ff]\+?0*(?:[1-9]|1[0-9]|2[0-4])", key):
+        return "Ctrl+Alt+C"
+    return "+".join([*parts, key.upper()])
 
 
 def dpapi(op, value, entropy):
@@ -90,7 +115,9 @@ json.dump(s13, open(os.path.join(v13data, "settings.json"), "w", encoding="utf-8
 lnk_dir = os.path.join(roaming, "Microsoft", "Windows", "Start Menu", "Programs")
 os.makedirs(lnk_dir)
 lnk = os.path.join(lnk_dir, "FlashCal.lnk")
-ps(f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}'); $s.TargetPath='{os.path.join(app, 'FlashCal.exe')}'; $s.Save()")
+exe = os.path.join(app, "FlashCal.exe")
+lnk_ps, exe_ps = (path.replace("'", "''") for path in (lnk, exe))
+ps(f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk_ps}'); $s.TargetPath='{exe_ps}'; $s.Save()")
 v13_before = tree_hash(v13data)
 
 # 2. the gesture: extract the 2.0 zip over the 1.3 folder
@@ -101,9 +128,12 @@ with zipfile.ZipFile(ZIP) as z:
 # 3. start it like the Run entry / Start menu would, with everything redirected
 env = dict(os.environ, LOCALAPPDATA=local, APPDATA=roaming, FLASHCAL_SANDBOX=NAME)
 if ICS_ONLY:
-    env["PATH"] = ";".join(p for p in env["PATH"].split(";") if "workiq" not in p.lower())
+    env["PATH"] = ";".join(
+        p for p in env.get("PATH", "").split(";")
+        if p.strip() and not any(os.path.isfile(os.path.join(p.strip().strip('"'), name))
+                                 for name in ("workiq.exe", "workiq.cmd"))
+    )
     env.pop("FLASHCAL_WORKIQ_PATH", None)
-exe = os.path.join(app, "FlashCal.exe")
 t0 = time.time()
 subprocess.run([exe, "--run-offscreen", "45", "--background"], env=env, creationflags=NOWIN, timeout=120)
 ran_s = round(time.time() - t0, 1)
@@ -124,7 +154,7 @@ url_path = URL.split("/", 3)[3]
 checks = [
     ("zip holds FlashCal.exe, README.md, LICENSE at its root", sorted(names) == ["FlashCal.exe", "LICENSE", "README.md"]),
     ("settings imported from v1.3: theme, language", st.get("theme") == s13.get("theme") and st.get("language") == s13.get("language")),
-    ("shortcut from hotkeyModifiers + hotkeyKey", st.get("rustHotkey") == "Ctrl+Alt+C"),
+    ("shortcut from hotkeyModifiers + hotkeyKey", st.get("rustHotkey") == expected_hotkey(s13)),
     ("reminders, sync interval, window size", st.get("reminderLeadMinutes") == s13.get("reminderLeadMinutes") and st.get("syncIntervalMinutes") == s13.get("syncIntervalMinutes") and st.get("windowWidth") == s13.get("windowWidth")),
     ("calendars enabled as in v1.3", st.get("enabledCalendarIds") == s13.get("enabledCalendarIds")),
     ("Work IQ path kept", st.get("workIqPath") == s13.get("workIqPath")),
@@ -140,7 +170,7 @@ checks = [
     ("v1.3 data folder unchanged (read-only)", tree_hash(v13data) == v13_before),
     ("real v1.3 data unchanged", (tree_hash(REAL_V13_DATA) if os.path.isdir(REAL_V13_DATA) else {}) == real_before),
     ("old .NET files left in place (rollback = extract 1.3 again)", all(os.path.exists(os.path.join(app, f)) for f in dotnet_files)),
-    ("Start menu shortcut still points at FlashCal.exe", os.path.exists(exe) and os.path.exists(lnk)),
+    ("Start menu shortcut still points at FlashCal.exe", shortcut_matches(lnk, exe)),
 ]
 res = {"name": NAME, "icsOnly": ICS_ONLY, "zip": os.path.basename(ZIP), "ranSeconds": ran_s, "events": len(evs), "icsEvents": len(ics_evs), "workIqEvents": len(wiq_evs),
        "lastError": cache.get("lastError"), "feedErrors": cache.get("feedErrors"), "leftoverFiles": len(dotnet_files),

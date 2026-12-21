@@ -13,7 +13,7 @@ cases = {
     "day-light": ["--theme", "light", "--at", "2026-12-16 14:22"],
     "day-late": ["--theme", "dark", "--at", "2026-12-17 21:40"],
     "agenda": ["--theme", "dark", "--at", "2026-12-16 14:22", "--view", "agenda"],
-    "search": ["--theme", "dark", "--at", "2026-12-16 14:22", "--search", "copilot"],
+    "search": ["--theme", "dark", "--at", "2026-12-16 14:22", "--search", os.environ.get("FCR_SEARCH", "copilot")],
 }
 bad = 0
 for name, args in cases.items():

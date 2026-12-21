@@ -13,9 +13,9 @@ Version 2 is a native rewrite in Rust: Win32, Direct2D, DirectWrite and DirectCo
 - Microsoft 365 through the [Work IQ CLI](https://github.com/microsoft/work-iq) (no app registration), live `.ics`, `webcal://` and `webcals://` feeds (Google Calendar, iCloud, Outlook.com, Proton, Nextcloud), or ICS feeds alone without Work IQ.
 - Day and Agenda views, 7-day strip, month picker, search, calendar toggles, the 25 Outlook category colours, a colour per ICS feed, tentative stripes, declined events muted, side-by-side overlaps.
 - One-click Join (Teams, Google Meet, Zoom, Webex), also when the link is only in the invitation text, and, for Teams meetings, a Chat button that opens the meeting chat, RSVP, quick event creation on Microsoft 365 calendars, toast reminders with a Join button.
-- Copy free slots: your free time across every enabled calendar, with work hours and weekends skipped, copied as text in English, French, Spanish, Dutch or Portuguese. When the last sync failed, was partial or is old, the panel and the copied text say so ("data from 14:05"), so a failed calendar never reads as free time.
+- Copy free slots: your free time across every enabled calendar, with work hours and weekends skipped, copied as text in English, French, Spanish, Dutch or Portuguese. When the last sync failed, was partial or is old, the panel and the copied text say so ("data from 14:05"), and dates that were never synced show "Not synced yet", so a failed calendar never reads as free time.
 - Live tray tooltip with the next or current meeting, Auto / Dark / Light theme that follows Windows live, 5 languages.
-- Fast sync: a refresh covers the next 8 days in a few seconds, a full 42-day sync runs every 20 minutes (10 to 120). Throttling (`429 Retry-After`) is honoured, and a page that fails never deletes the events already cached for that week.
+- Fast sync: a refresh covers the next 8 days in a few seconds, a full 42-day sync runs every 20 minutes (10 to 120). Throttling (`429 Retry-After`) is honoured, and a page that fails or comes back malformed never deletes the events already cached for that week.
 
 <p>
 <img src="docs/shots/readme-agenda-light.png" alt="Agenda" width="260">
@@ -33,8 +33,9 @@ Version 2 is a native rewrite in Rust: Win32, Direct2D, DirectWrite and DirectCo
      npm install -g @microsoft/workiq
      workiq accept-eula
      ```
-     If `workiq.exe` is not on `PATH` or in `%APPDATA%\npm`, set `FLASHCAL_WORKIQ_PATH` or `"workIqPath"` in Settings.
+     If `workiq.exe` is not on `PATH` or in `%APPDATA%\npm`, set `FLASHCAL_WORKIQ_PATH` or the `workIqPath` key in `%LocalAppData%\FlashCal-Rust\settings.json`.
 
+To install with Scoop, run `scoop install https://raw.githubusercontent.com/WissiW/FlashCal/main/packaging/scoop/flashcal.json`. Use `scoop update flashcal` for updates.
 
 ## Update from 1.x
 Same gesture as before:
@@ -50,22 +51,22 @@ If you installed 1.x with Scoop, `scoop update flashcal` does the same (manifest
 Later updates: Settings > Check opens the latest release.
 
 ## Numbers
-Same Windows 11 ARM64 laptop, 16 December 2026, median of 5 runs, warm disk cache.
+Same Windows 11 ARM64 laptop, median of 5 runs, warm disk cache. FlashCal 2.0.4 measured on 21 December 2026, 1.3 on 16 December 2026.
 
-| | 1.3 (C# + WebView2) | 2.0 ARM64 | 2.0 x64 |
+| | 1.3 (C# + WebView2) | 2.0.4 ARM64 | 2.0.4 x64 |
 |---|---|---|---|
-| App folder (2.0.3) | 28.8 MB, 27 files, plus the .NET runtime | 1.04 MB, 1 file | 1.23 MB, 1 file |
-| Start to first frame | about 540 ms | 77 ms | 104 ms (emulated) |
-| Open from the tray | not measured | 9 ms, 28 ms after 60 s hidden | 9 ms, 32 ms (emulated) |
-| Private memory, first frame | 235 MB, 8 processes | 25 MB, 1 process | 38 MB (emulated) |
-| Private memory, hidden | 347 MB, 8 processes | 22 MB, 7.5 MB after 60 s | 28 MB after 60 s (emulated) |
-| Event cache on disk | 1.08 MB | 0.80 MB | 0.80 MB |
+| App folder | 28.8 MB, 27 files, plus the .NET runtime | 1.06 MB, 1 file | 1.24 MB, 1 file |
+| Start to first frame | about 540 ms | 62 ms | 87 ms (emulated) |
+| Open from the tray | not measured | 9 ms, 25 ms after 60 s hidden | 17 ms, 26 ms (emulated) |
+| Private memory, first frame | 235 MB, 8 processes | 19 MB, 1 process | 33 MB (emulated) |
+| Private memory, idle | 347 MB, 8 processes (hidden) | 17 MB, 7.0 MB after 60 s hidden | 33 MB, 27 MB after 60 s hidden (emulated) |
+| Event cache on disk (16 Dec data) | 1.08 MB | 0.80 MB | 0.80 MB |
 
 Method:
 - Memory is the private bytes of the whole process tree. The Work IQ CLI is left out on both sides, since both versions use the same one.
-- 1.3 start time and first-frame memory: a WinForms + WebView2 host with the same HTML and data, runs 2 to 5 (run 1 was disk-cold). 1.3 hidden memory: the real 1.3 running in the tray. 2.0: `FlashCal.exe --bench`, a real window placed off screen. Start times vary from run to run: 74 to 92 ms on ARM64 over three bench runs that day (the infographic uses 90 ms).
+- 1.3 start time and first-frame memory: a WinForms + WebView2 host with the same HTML and data, runs 2 to 5 (run 1 was disk-cold). 1.3 hidden memory: the real 1.3 running in the tray. 2.0: `FlashCal.exe --bench`, a real window placed off screen. Idle is 2 s after the first frame. The infographic uses the ARM64 values above, rounded: 62 ms cold, 9 ms warm open, 17 MB idle, 7 MB asleep (after 60 s hidden).
 - The x64 build was measured on the same ARM64 PC under the x64 emulator, which is slower and uses more memory than a real x64 PC. Its sizes are exact, its times and memory are upper bounds.
-- The floor, the same exe drawing a plain colour only, is 72 ms to first frame and 7.0 MB after 60 s hidden on ARM64: what is left above it is the cost of Windows itself.
+- The floor, the same exe drawing a plain colour only, is 52 ms to first frame and 5.3 MB after 60 s hidden on ARM64: what is left above it is the cost of Windows itself.
 
 ## Contributors
 Thanks to everyone who helped shape FlashCal.
@@ -77,25 +78,37 @@ Thanks to everyone who helped shape FlashCal.
 </table>
 
 ## Privacy
-Everything stays on your PC. ICS URLs are encrypted with Windows DPAPI (current user) and never written to logs or file names (feeds are stored under a hash). The diagnostic log, `%LocalAppData%\FlashCal-Rust\flashcal-rs.log`, is a 128 KB ring with URLs cut to the host, and never holds titles, attendees or secrets. ICS feeds are fetched over `https` only, with private, loopback and link-local addresses refused, every redirect checked, and 10 MB at most. Join links found in an invitation are stored in `links.json` (event id and link only, never the invitation text). The update check is one request to the GitHub Releases API, only when you click Check. No telemetry.
+Everything stays on your PC. ICS URLs are encrypted with Windows DPAPI (current user) and never written to logs or file names (feeds are stored under a hash). The diagnostic log, `%LocalAppData%\FlashCal-Rust\flashcal-rs.log`, is a 128 KB ring with URLs cut to the host, and never holds titles, attendees or secrets. ICS feeds are fetched over `https` only, with private, loopback and link-local addresses refused (in every IP form, for names that resolve to them, and for the address actually connected), every redirect checked, 10 MB and 60 s at most, and limits on recurrence rules. Meeting links go through one check before they open: https with a real host, or the Teams links FlashCal builds. Join links found in an invitation are stored in `links.json` (event id and link only, never the invitation text). The update check is one request to the GitHub Releases API, only when you click Check. No telemetry.
 
 ## Build from source
 Rust stable with the `aarch64-pc-windows-gnullvm` and `x86_64-pc-windows-gnullvm` targets and [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH` (user install, no Visual Studio needed).
 
 ```bash
-cargo build --release                                        # ARM64
+cargo build --release --target aarch64-pc-windows-gnullvm    # ARM64
 cargo build --release --target x86_64-pc-windows-gnullvm     # x64
-cargo test --release
-scripts/package.sh                                           # both zips + Scoop manifest in dist/
 ```
+
+The ARM64 build writes `target/aarch64-pc-windows-gnullvm/release/FlashCalRs.exe`. The x64 build uses `target/x86_64-pc-windows-gnullvm/release/FlashCalRs.exe`.
+
+With Git Bash and Python, `scripts/package.sh` writes both zips to `dist/` and updates `packaging/scoop/flashcal.json`. Each zip contains the executable as `FlashCal.exe`.
 
 The exe only links Windows system DLLs (d2d1, dwrite, dcomp, d3d11, user32, winhttp, the universal CRT).
 
 ## Tests
-- `scripts/prove_arch.sh arm64|x64`: unit tests, a real Work IQ sync, `--selftest` (every screen and action for 40 rounds, memory per round), `--test-recovery` (the Work IQ process is killed mid-session, the next sync must recover), layout parity with 1.3's `layout.js` on the same data (0 differences), layered rendering equal to a one-pass render (0 differing pixels), ICS parity with 1.3's Ical.Net parser on the files in `tests/ics` (0 differences), snapshots and benches. All of it runs in a sandboxed data folder.
-- `scripts/sandbox_upgrade.py`: a copy of a 1.3 folder, the zip extracted over it, then the import, autostart, notification id and shortcut are checked, with Work IQ + ICS and with ICS alone.
+Contributors can run the unit tests without private data:
 
-Other modes: `--snapshot out.png` (offscreen render), `--bench out.json`, `--sync-once out.json`, `--dump-layout`, `--run-offscreen 30`, `--background`.
+```bash
+cargo test --release --target aarch64-pc-windows-gnullvm    # ARM64
+cargo test --release --target x86_64-pc-windows-gnullvm     # x64
+```
+
+The maintainer proofs need a FlashCal 1.3 install with settings and a cache, the 1.3 source tree and build, Git Bash, Node.js, Python with Pillow, the .NET 10 SDK and a signed-in Work IQ CLI. Set `V13_REPO` for the source tree (default `../FlashCal`) and `V13_DIST` for the build (default `../FlashCal/dist/FlashCal`).
+
+- `scripts/prove_arch.sh arm64` (or `x64`) runs unit tests, a live sync, 40 self-test rounds, crash recovery, layout and pixel comparisons, ICS checks, snapshots and benchmarks in a sandbox.
+- `scripts/ics_parity.sh` compares the Rust parser with the 1.3 parser on the test feeds.
+- `scripts/sandbox_upgrade.py` extracts the zip over a copy of 1.3 and checks settings, autostart, notifications and shortcuts with Work IQ and ICS or with ICS alone.
+
+Other modes: `--snapshot out.png` (offscreen render), `--bench out.json`, `--sync-once out.json`, `--dump-layout out.json`, `--run-offscreen 30`, `--background`.
 
 ## License
 MIT

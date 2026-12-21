@@ -17,7 +17,7 @@ run "x64 proofs (emulated on an ARM64 PC)" scripts/prove_arch.sh x64
 run "package" scripts/package.sh
 for a in arm64 x64; do run "upgrade sandbox $a" python scripts/sandbox_upgrade.py dist/FlashCal-win-$a.zip $a docs/metrics/sandbox-$a.json; done
 run "upgrade sandbox x64, ICS only" python scripts/sandbox_upgrade.py dist/FlashCal-win-x64.zip x64-ics docs/metrics/sandbox-x64-ics-only.json --ics-only
-run "takeover / handback sandbox" python scripts/takeover_sandbox.py target/release/FlashCalRs.exe docs/metrics/takeover-sandbox.json
+run "takeover / handback sandbox" python scripts/takeover_sandbox.py target/aarch64-pc-windows-gnullvm/release/FlashCalRs.exe docs/metrics/takeover-sandbox.json
 run "public tree" scripts/export_public.sh
 echo; echo "######## prove_all: $([ $fail = 0 ] && echo ALL PASS || echo FAILURES)"
 exit $fail

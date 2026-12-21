@@ -19,14 +19,19 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// Last known centre of the pinned icon (screen px), if it is pinned
 pub fn cached() -> Option<(i32, i32)> { *CACHE.lock().unwrap() }
 
+/// The taskbar was re-created (Explorer restart): the cached point may be stale
+pub fn invalidate() { *CACHE.lock().unwrap() = None; }
+
 /// Re-read the icon position in the background (startup, after each open, display change)
 pub fn refresh_async() {
     if BUSY.swap(true, Ordering::SeqCst) { return; }
-    let _ = std::thread::Builder::new().name("taskbar-icon".into()).spawn(|| {
+    let spawned = std::thread::Builder::new().name("taskbar-icon".into()).spawn(|| {
         let p = find(crate::notify::AUMID);
         *CACHE.lock().unwrap() = p;
         BUSY.store(false, Ordering::SeqCst);
     });
+    // a thread that could not start must not leave the lookup marked busy forever
+    if spawned.is_err() { BUSY.store(false, Ordering::SeqCst); }
 }
 
 fn bstr_variant(s: &str) -> VARIANT {
@@ -39,8 +44,9 @@ fn bstr_variant(s: &str) -> VARIANT {
 /// Centre of the taskbar button for this AUMID on the taskbar of the monitor under the mouse,
 /// else on any taskbar. None when the app is not pinned (or the taskbar has no UIA tree).
 pub fn find(aumid: &str) -> Option<(i32, i32)> {
+    // balanced on this thread (UI Automation lookups run on short-lived threads)
+    let _com = crate::util::Com::mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
         let mut v = bstr_variant(&format!("Appid: {aumid}"));
         let cond = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &v);

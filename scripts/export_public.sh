@@ -5,6 +5,7 @@
 # usage: scripts/export_public.sh            (out: dist/public/)
 set -eu
 cd "$(dirname "$0")/.."
+mkdir -p dist
 git ls-files > dist/.tracked.txt
 python - <<'EOF'
 import os, re, shutil, sys

@@ -243,8 +243,7 @@ pub fn save(m: &mut LinkMap, c: &Cache, now: i64) {
     m.retain(|id, f| ids.contains(id.as_str()) || now - f.checked_at < 2 * 86400);
     let dir = own_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let tmp = dir.join("links.json.tmp");
-    if std::fs::write(&tmp, serde_json::to_vec(m).unwrap_or_default()).is_ok() { let _ = std::fs::rename(tmp, path()); }
+    let _ = crate::model::write_atomic(&path(), &serde_json::to_vec(m).unwrap_or_default());
 }
 
 /// Puts the found link (or the location's) on an event that has none from Outlook: a meeting
@@ -266,6 +265,13 @@ pub fn apply_one(e: &mut Event, found: Option<&str>) {
         e.join_url = Some(l);
         e.join_found = true;
     }
+}
+
+/// What Join opens (button, banner, reminder): the event's link checked again with the meeting
+/// rules, as the Teams app link when it is a Teams meeting. None when the link does not pass.
+pub fn join_target(e: &Event) -> Option<String> {
+    let (link, _) = classify(e.join_url.as_deref()?)?;
+    Some(crate::ics::teams_deep_link(&link).unwrap_or(link))
 }
 
 /// Applied after every sync, before the cache is saved: links survive a sync that replaces

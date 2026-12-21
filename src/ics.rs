@@ -380,8 +380,13 @@ fn period_set(r: &Rule, start: &NaiveDateTime, p: i64) -> Vec<NaiveDateTime> {
     let hours = if r.byhour.is_empty() { vec![start.hour()] } else { let mut v = r.byhour.clone(); v.sort(); v };
     let mins = if r.byminute.is_empty() { vec![start.minute()] } else { let mut v = r.byminute.clone(); v.sort(); v };
     let secs = if r.bysecond.is_empty() { vec![start.second()] } else { let mut v = r.bysecond.clone(); v.sort(); v };
+    // a period never holds more than MAX_PERIOD_SET candidates (BYHOUR x BYMINUTE x BYSECOND over
+    // a year is 31 million): a small hostile rule cannot stall the sync worker
     let mut set = vec![];
-    for d in out_days { for &h in &hours { for &m in &mins { for &s in &secs { if let Some(t) = NaiveTime::from_hms_opt(h, m, s.min(59)) { set.push(d.and_time(t)); } } } } }
+    'fill: for d in out_days { for &h in &hours { for &m in &mins { for &s in &secs {
+        if set.len() >= MAX_PERIOD_SET { break 'fill; }
+        if let Some(t) = NaiveTime::from_hms_opt(h, m, s.min(59)) { set.push(d.and_time(t)); }
+    } } } }
     set.sort();
     if !r.bysetpos.is_empty() && !set.is_empty() {
         let n = set.len() as i32;
@@ -415,7 +420,14 @@ fn skip_periods(r: &Rule, start: &NaiveDateTime, lo: &NaiveDateTime) -> i64 {
 
 /// Occurrence starts of a recurring VEVENT (wall times in its zone, DTSTART included like
 /// Ical.Net), from `lo_wall` (approximate, a day of margin is enough) until `hi_ts`.
-fn expand_rule(r: &Rule, start: &Dt, lo_wall: NaiveDateTime, hi_ts: i64) -> Vec<NaiveDateTime> {
+/// Work limits of a feed's expansion (2.0.4): candidates per period, periods per event, periods
+/// per feed. Real calendars stay far below them (an hourly rule over the 42 days is about 1,000
+/// periods); a hostile feed of a few KB stops there instead of running for hours.
+const MAX_PERIOD_SET: usize = 4096;
+const MAX_PERIODS_PER_EVENT: i64 = 50_000;
+pub const MAX_PERIODS_PER_FEED: usize = 500_000;
+
+fn expand_rule(r: &Rule, start: &Dt, lo_wall: NaiveDateTime, hi_ts: i64, budget: &mut usize) -> Vec<NaiveDateTime> {
     let zone = start.zone();
     let s0 = start.wall();
     let until_ts = r.until.as_ref().map(|u| match u { Dt::Date(d) => zone.ts(d.and_time(NaiveTime::MIN)), x => x.ts() }); // a date UNTIL ends at its midnight (Ical.Net)
@@ -427,7 +439,8 @@ fn expand_rule(r: &Rule, start: &Dt, lo_wall: NaiveDateTime, hi_ts: i64) -> Vec<
     let mut p = p0;
     let mut empty_run = 0;
     'outer: loop {
-        if p - p0 > 200_000 { break; }
+        if p - p0 > MAX_PERIODS_PER_EVENT || *budget == 0 || out.len() >= MAX_OCCURRENCES { break; }
+        *budget -= 1;
         let set = period_set(r, &s0, p);
         if set.is_empty() { empty_run += 1; if empty_run > 5000 { break; } } else { empty_run = 0; }
         for t in set {
@@ -439,7 +452,9 @@ fn expand_rule(r: &Rule, start: &Dt, lo_wall: NaiveDateTime, hi_ts: i64) -> Vec<
             }
             count += 1;
             if let Some(c) = r.count { if count > c { break 'outer; } }
-            out.push(t);
+            // only the window (and its 2-day margin) is kept: a COUNT rule from long ago still
+            // counts its early occurrences without storing them
+            if t >= lo_wall { out.push(t); }
         }
         // period beyond the horizon: stop
         let past = match r.freq {
@@ -504,6 +519,7 @@ pub fn expand(feed: &Feed, cal_id: &str, preset: &str, start: i64, end: i64) -> 
         }
     }
     let mut occs: Vec<Occ> = vec![];
+    let mut budget = MAX_PERIODS_PER_FEED;
     for e in &feed.events {
         let Some(st) = e.get("DTSTART").and_then(prop_dt) else { continue };
         let dur = event_duration(e, &st);
@@ -511,7 +527,7 @@ pub fn expand(feed: &Feed, cal_id: &str, preset: &str, start: i64, end: i64) -> 
         let is_override = e.get("RECURRENCE-ID").is_some();
         let rrule = if is_override { None } else { e.get("RRULE").and_then(|p| parse_rule(&p.value, &st)) };
         let mut starts: Vec<Dt> = match &rrule {
-            Some(r) => expand_rule(r, &st, lo_wall, eval_end).into_iter().map(|w| shift(&st, w)).collect(),
+            Some(r) => expand_rule(r, &st, lo_wall, eval_end, &mut budget).into_iter().map(|w| shift(&st, w)).collect(),
             None => vec![st.clone()],
         };
         if !is_override {
@@ -590,10 +606,11 @@ fn map_event(src: &VEvent, id: String, cal_id: &str, uid: &str, preset: &str, s:
             if !c.is_empty() && !cats.iter().any(|x| x.eq_ignore_ascii_case(&c)) { cats.push(c); }
         }
     }
-    let location = src.text("LOCATION").map(|l| l.trim().to_string()).unwrap_or_default();
+    cats.truncate(crate::model::MAX_CATEGORIES);
+    let location = crate::model::cap_text(src.text("LOCATION").map(|l| l.trim().to_string()).unwrap_or_default());
     let raw_url = src.get("URL").map(|p| p.value.trim().to_string());
     let join = extract_meeting_url(&[src.text("X-GOOGLE-CONFERENCE").as_deref(), src.text("X-MICROSOFT-SKYPETEAMSMEETINGURL").as_deref(), raw_url.as_deref(), Some(location.as_str()), src.text("DESCRIPTION").as_deref()]);
-    let title = src.text("SUMMARY").map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "(No title)".into());
+    let title = crate::model::cap_text(src.text("SUMMARY").map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "(No title)".into()));
     let mut ev = Event {
         id, calendar_id: Some(cal_id.into()), series_master_id: if recurring { Some(uid.into()) } else { None }, title,
         start_utc: iso(s), end_utc: iso(e), is_all_day: all_day, is_cancelled: status.trim().eq_ignore_ascii_case("CANCELLED"), is_recurring: recurring,
@@ -608,7 +625,6 @@ fn map_event(src: &VEvent, id: String, cal_id: &str, uid: &str, preset: &str, s:
 // ---------------------------------------------------------------------------------------------
 // URLs: meeting links (v1.3 MeetingLinkResolver) and feed URLs (v1.3 NormalizeFeedUrl)
 
-const VIDEO_HOSTS: [&str; 5] = ["teams.microsoft.com", "teams.live.com", "meet.google.com", "zoom.us", "webex.com"];
 const ALLOWED_HOSTS: [&str; 10] = ["teams.microsoft.com", "teams.live.com", "outlook.office.com", "outlook.office365.com", "outlook.live.com", "outlook.cloud.microsoft", "m365.cloud.microsoft", "meet.google.com", "zoom.us", "webex.com"];
 const HOST_SUFFIXES: [&str; 6] = [".zoom.us", ".webex.com", ".teams.microsoft.com", ".teams.microsoft.us", ".dod.teams.microsoft.us", ".gov.teams.microsoft.us"];
 
@@ -647,7 +663,6 @@ impl Url {
 }
 
 fn host_allowed(h: &str) -> bool { ALLOWED_HOSTS.iter().any(|x| h.eq_ignore_ascii_case(x)) || HOST_SUFFIXES.iter().any(|s| h.to_ascii_lowercase().ends_with(s)) }
-fn host_video(h: &str) -> bool { VIDEO_HOSTS.iter().any(|x| h.eq_ignore_ascii_case(x)) || HOST_SUFFIXES.iter().any(|s| h.to_ascii_lowercase().ends_with(s)) }
 
 pub fn sanitize_https_url(raw: &str) -> Option<String> {
     let u = parse_url(raw)?;
@@ -655,24 +670,11 @@ pub fn sanitize_https_url(raw: &str) -> Option<String> {
     Some(u.absolute())
 }
 
+/// The meeting link of an ICS event: the same rules as invitations (links.rs): meeting hosts
+/// and paths only, SafeLinks unwrapped, the link after a "Join" label first; fields in order
+/// (conference properties, URL, location, description). No non-meeting fallback (2.0.4).
 pub fn extract_meeting_url(cands: &[Option<&str>]) -> Option<String> {
-    let mut fallback = None;
-    for text in cands.iter().flatten() {
-        let lower = text.to_ascii_lowercase();
-        let mut i = 0;
-        while let Some(k) = lower[i..].find("https://") {
-            let s = i + k;
-            let e = text[s..].find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '\\')).map(|x| s + x).unwrap_or(text.len());
-            let cleaned = text[s..e].trim_end_matches(['>', ')', ']', '"', '\'', '.', ',', ';', '!']);
-            if let Some(safe) = sanitize_https_url(cleaned) {
-                if parse_url(&safe).map(|u| host_video(&u.host)).unwrap_or(false) { return Some(safe); }
-                if fallback.is_none() { fallback = Some(safe); }
-            }
-            i = e.max(s + 8);
-            if i >= text.len() { break; }
-        }
-    }
-    fallback
+    cands.iter().flatten().find_map(|text| crate::links::find_join_link(text))
 }
 
 pub fn teams_deep_link(url: &str) -> Option<String> {
@@ -685,7 +687,9 @@ pub fn teams_deep_link(url: &str) -> Option<String> {
 pub fn teams_chat_link(join: &str) -> Option<String> {
     let u = parse_url(&sanitize_https_url(join)?)?;
     if u.host != "teams.microsoft.com" && u.host != "teams.live.com" { return None; }
-    let rest = u.path_query.strip_prefix("/l/meetup-join/").or_else(|| u.path_query.strip_prefix("/L/meetup-join/"))?;
+    let pre = "/l/meetup-join/".len();
+    if !u.path_query.to_ascii_lowercase().starts_with("/l/meetup-join/") { return None; }
+    let rest = &u.path_query[pre..];
     let id = rest.split(['/', '?']).next()?;
     // strict shape: 19:<id>@thread.<kind>, ':' and '@' raw or percent-encoded, nothing after
     let low = id.to_ascii_lowercase();
@@ -711,22 +715,53 @@ pub fn normalize_feed_url(raw: &str) -> Option<String> {
 }
 
 pub fn is_private_host(h: &str) -> bool {
+    // "localhost." and "127.0.0.1." are the same hosts as without the trailing dot
     let h = h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let h = h.strip_suffix('.').unwrap_or(&h).to_string();
     if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") { return true; }
-    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() { return v4_private(ip); }
-    if let Ok(ip6) = h.parse::<std::net::Ipv6Addr>() {
-        if ip6.is_loopback() || ip6.is_unspecified() { return true; }
-        if let Some(v4) = ip6.to_ipv4_mapped() { return v4_private(v4); }
-        let s = ip6.segments();
-        return (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 || (s[0] & 0xff00) == 0xff00 || (s[0] & 0xfe00) == 0xfc00;
-    }
-    // a bare number is an IPv4 address too ("http://2130706433/")
-    if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit()) { return true; }
+    if let Ok(ip6) = h.parse::<std::net::Ipv6Addr>() { return ip_is_private(std::net::IpAddr::V6(ip6)); }
+    // every IPv4 form Windows accepts ("127.1", "0x7f000001", "0177.0.0.1", "2130706433")
+    if let Some(v4) = lenient_ipv4(&h) { return v4_private(v4); }
     false
+}
+
+/// IPv4 address in the lenient inet_aton forms that WinHTTP and ping resolve: 1 to 4 parts,
+/// each decimal, octal (leading 0) or hex (0x), the last part filling the remaining bytes
+fn lenient_ipv4(h: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 { return None; }
+    let mut nums = vec![];
+    for p in &parts {
+        let v = if let Some(x) = p.strip_prefix("0x") { if x.is_empty() { Some(0) } else { u64::from_str_radix(x, 16).ok() } }
+            else if p.len() > 1 && p.starts_with('0') { u64::from_str_radix(&p[1..], 8).ok() }
+            else if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) { p.parse::<u64>().ok() } else { None };
+        nums.push(v?);
+    }
+    let n = nums.len();
+    let (head, last) = nums.split_at(n - 1);
+    if head.iter().any(|&x| x > 255) || last[0] >= 1u64 << (8 * (5 - n as u64)) { return None; }
+    let mut v: u64 = 0;
+    for (i, &x) in head.iter().enumerate() { v |= x << (8 * (3 - i)); }
+    Some(std::net::Ipv4Addr::from((v | last[0]) as u32))
+}
+
+/// Loopback, private, link-local, unique-local, CGNAT, unspecified or multicast; IPv4 inside
+/// IPv6 (mapped ::ffff:a.b.c.d, compatible ::a.b.c.d, NAT64 64:ff9b::/96) judged as IPv4
+pub fn ip_is_private(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4_private(v4),
+        std::net::IpAddr::V6(ip6) => {
+            if ip6.is_loopback() || ip6.is_unspecified() { return true; }
+            let s = ip6.segments();
+            let embedded = std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+            if ip6.to_ipv4_mapped().is_some() || s[..6] == [0; 6] || (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4]) { return v4_private(embedded); }
+            (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 || (s[0] & 0xff00) == 0xff00 || (s[0] & 0xfe00) == 0xfc00
+        }
+    }
 }
 fn v4_private(ip: std::net::Ipv4Addr) -> bool {
     let b = ip.octets();
-    b[0] == 10 || b[0] == 127 || b[0] == 0 || (b[0] == 169 && b[1] == 254) || (b[0] == 172 && (16..=31).contains(&b[1])) || (b[0] == 192 && b[1] == 168) || (b[0] == 100 && (64..=127).contains(&b[1]))
+    b[0] == 10 || b[0] == 127 || b[0] == 0 || (b[0] == 169 && b[1] == 254) || (b[0] == 172 && (16..=31).contains(&b[1])) || (b[0] == 192 && b[1] == 168) || (b[0] == 100 && (64..=127).contains(&b[1])) || b[0] >= 224
 }
 
 /// v1.3 LocalCacheStore.GetHostHint: host only, for the feed list and errors

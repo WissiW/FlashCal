@@ -2,7 +2,7 @@
 # start -> first rendered timeline, plus private MB of the whole process tree 3 s after render.
 param([string]$Exe, [string]$Html, [string]$State, [string]$Out = "webview2-baseline.json", [int]$Runs = 5)
 $ErrorActionPreference = "Stop"
-$udf = Join-Path $env:LOCALAPPDATA "FlashCal-Rust\wv2-baseline-profile"
+$udf = Join-Path $env:TEMP "fc-wv2-baseline-profile"
 if (Test-Path $udf) { Remove-Item -Recurse -Force $udf }
 $results = @()
 for ($i = 1; $i -le $Runs; $i++) {

@@ -56,9 +56,9 @@ pub fn toast(title: &str, sub: &str, action: Option<(&str, &str)>) -> windows::c
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&t)
 }
 
-/// Builds the notifier and a reminder toast without showing it (self-test)
+/// Builds the notifier and a reminder toast without showing it (self-test). Registers nothing:
+/// the self-test must not write the shared FlashCal.App key.
 pub fn check() -> windows::core::Result<()> {
-    register_aumid();
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(r#"<toast scenario="reminder"><visual><binding template="ToastGeneric"><text>a</text><text>b</text></binding></visual><actions><action content="Join" activationType="protocol" arguments="https://teams.microsoft.com/" /></actions></toast>"#))?;
     let _t = ToastNotification::CreateToastNotification(&doc)?;

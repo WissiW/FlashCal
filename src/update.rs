@@ -29,6 +29,9 @@ pub fn sanitize_release_url(raw: &str) -> Option<String> {
     let u = crate::ics::parse_url(raw)?;
     if u.scheme != "https" { return None; }
     let abs = u.absolute();
+    // a prefix match is not enough: "releases/../../x" resolves outside the project
+    let pq = u.path_query.to_ascii_lowercase();
+    if pq.contains("/../") || pq.contains("/./") || pq.ends_with("/..") || pq.contains("%2e") || pq.contains('\\') { return None; }
     if abs.to_ascii_lowercase().starts_with(&ALLOWED_PREFIX.to_ascii_lowercase()) { Some(abs) } else { None }
 }
 
@@ -55,6 +58,8 @@ mod tests {
         assert_eq!(sanitize_release_url("https://github.com/evil/FlashCal/releases/tag/v9"), None);
         assert_eq!(sanitize_release_url("http://github.com/WissiW/FlashCal/releases/tag/v2"), None);
         assert_eq!(sanitize_release_url("https://github.com.evil.example/WissiW/FlashCal/releases/"), None);
+        assert_eq!(sanitize_release_url("https://github.com/WissiW/FlashCal/releases/../../../x/y"), None, "dot segments leave the project");
+        assert_eq!(sanitize_release_url("https://github.com/WissiW/FlashCal/releases/%2e%2e/%2e%2e/x"), None);
     }
     struct F(Resp);
     impl Http for F { fn get(&mut self, u: &str, _: &[(&str, String)], _: usize) -> Result<Resp, String> { assert_eq!(u, API); Ok(self.0.clone()) } }

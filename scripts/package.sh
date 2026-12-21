@@ -4,14 +4,15 @@
 # Also writes packaging/scoop/flashcal.json with the zip hashes. Nothing is published.
 # usage: scripts/package.sh            (out: dist/)
 set -eu
+set -o pipefail
 cd "$(dirname "$0")/.."
 # toolchain: set RUST_ENV to your env script (rustup + llvm-mingw), or have cargo on PATH
 if [ -n "${RUST_ENV:-}" ]; then source "$RUST_ENV"; fi
 VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-cargo build --release
+cargo build --release --target aarch64-pc-windows-gnullvm
 cargo build --release --target x86_64-pc-windows-gnullvm
 mkdir -p dist packaging/scoop
-for pair in "arm64:target/release/FlashCalRs.exe" "x64:target/x86_64-pc-windows-gnullvm/release/FlashCalRs.exe"; do
+for pair in "arm64:target/aarch64-pc-windows-gnullvm/release/FlashCalRs.exe" "x64:target/x86_64-pc-windows-gnullvm/release/FlashCalRs.exe"; do
   arch=${pair%%:*}; exe=${pair#*:}
   d="dist/FlashCal-win-$arch"
   rm -rf "$d"; mkdir -p "$d"

@@ -305,7 +305,7 @@ impl Gfx {
     /// side only holds one panel-sized bitmap (about 3 MB at 150 %).
     fn load_backdrop(&self, path: &std::path::Path, wpx: u32, hpx: u32) -> Result<(Vec<u8>, u32, u32)> {
         use windows::Win32::Graphics::Imaging::*;
-        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
         fn pixels(src: &IWICBitmapSource) -> Result<(Vec<u8>, u32, u32)> {
             let (mut w, mut h) = (0u32, 0u32);
             unsafe { src.GetSize(&mut w, &mut h)?; }
@@ -313,8 +313,8 @@ impl Gfx {
             unsafe { src.CopyPixels(std::ptr::null(), w * 4, &mut buf)?; }
             Ok((buf, w, h))
         }
+        let _com = crate::util::Com::sta();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             // small pre-cropped copy next to the source: the 3.6 MB poster is decoded only once
             let (sw, sh) = ((wpx / 3).max(1), (hpx / 3).max(1));

@@ -27,9 +27,7 @@ pub fn download(h: &mut dyn Http, url: &str, etag: Option<&str>, last_mod: Optio
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS { return Err("redirects".into()); }
             let loc = r.location.ok_or("redirects")?;
-            let next = if loc.contains("://") { loc } else if loc.starts_with('/') {
-                let u = ics::parse_url(&cur).ok_or("bad-url")?; format!("https://{}{}", u.host, loc)
-            } else { let base = cur.rsplit_once('/').map(|x| x.0).unwrap_or(&cur); format!("{base}/{loc}") };
+            let next = resolve_location(&cur, loc.trim()).ok_or("bad-url")?;
             cur = ics::normalize_feed_url(&next).ok_or("unsafe-redirect")?;
             continue;
         }
@@ -44,6 +42,21 @@ pub fn download(h: &mut dyn Http, url: &str, etag: Option<&str>, last_mod: Optio
         return Ok(Got::Fresh(text, r.etag, r.last_modified));
     }
     Err("redirects".into())
+}
+
+/// Location header against the current URL (RFC 3986 references): absolute only when it starts
+/// with a scheme, "//host/..." keeps https, "/path" and "?query" keep the host and its port
+pub fn resolve_location(cur: &str, loc: &str) -> Option<String> {
+    let has_scheme = loc.split_once("://").map(|(s, _)| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))).unwrap_or(false);
+    if has_scheme { return Some(loc.to_string()); }
+    let u = ics::parse_url(cur)?;
+    let origin = { let abs = u.absolute(); abs[..abs.len() - u.path_query.len()].to_string() };
+    if let Some(rest) = loc.strip_prefix("//") { return Some(format!("https://{rest}")); }
+    if loc.starts_with('/') { return Some(format!("{origin}{loc}")); }
+    let path = u.path_query.split('?').next().unwrap_or("/");
+    if loc.starts_with('?') { return Some(format!("{origin}{path}{loc}")); }
+    let dir = path.rsplit_once('/').map(|x| x.0).unwrap_or("");
+    Some(format!("{origin}{dir}/{loc}"))
 }
 
 /// readable URL of a feed (ours DPAPI, v1.3 legacy plain `url`)
@@ -186,6 +199,19 @@ mod tests {
         assert_eq!(download(&mut f, "https://a.example/login", None, None), Err("not-cal".into()));
         f.routes.insert("https://a.example/gone".into(), Resp { status: 404, ..Default::default() });
         assert_eq!(download(&mut f, "https://a.example/gone", None, None), Err("http:404".into()));
+    }
+
+    #[test]
+    fn relative_redirects_keep_the_port_and_read_queries_as_queries() {
+        let mut f = Fake { routes: HashMap::new(), seen: vec![] };
+        f.routes.insert("https://a.example:8443/c.ics".into(), redirect("/d.ics"));
+        f.routes.insert("https://a.example:8443/d.ics".into(), ok(CAL, None));
+        assert!(matches!(download(&mut f, "https://a.example:8443/c.ics", None, None), Ok(Got::Fresh(..))), "{:?}", f.seen.iter().map(|s| &s.0).collect::<Vec<_>>());
+        f.routes.insert("https://a.example/q.ics".into(), redirect("/x?next=https://b.example/y"));
+        f.routes.insert("https://a.example/x?next=https://b.example/y".into(), ok(CAL, None));
+        assert!(matches!(download(&mut f, "https://a.example/q.ics", None, None), Ok(Got::Fresh(..))), "a URL inside the query is not a new host");
+        assert_eq!(resolve_location("https://a.example/dir/c.ics", "d.ics").as_deref(), Some("https://a.example/dir/d.ics"));
+        assert_eq!(resolve_location("https://a.example/c.ics", "//b.example/e.ics").as_deref(), Some("https://b.example/e.ics"));
     }
 
     #[test]

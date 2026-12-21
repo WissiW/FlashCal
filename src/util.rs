@@ -83,7 +83,7 @@ pub fn protect_with(plain: &str, entropy: &str) -> Option<String> {
     let mut ent = CRYPT_INTEGER_BLOB { cbData: entropy.len() as u32, pbData: entropy.as_ptr() as *mut u8 };
     let mut out = CRYPT_INTEGER_BLOB::default();
     unsafe {
-        CryptProtectData(&mut inb, None, Some(&mut ent), None, None, 0, &mut out).ok()?;
+        CryptProtectData(&mut inb, None, Some(&mut ent), None, None, 0x1 /* CRYPTPROTECT_UI_FORBIDDEN */, &mut out).ok()?;
         let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
         let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(out.pbData as *mut _)));
         Some(format!("{PREFIX}{}", b64_encode(&v)))
@@ -101,7 +101,7 @@ pub fn unprotect(v: &str, entropy: &str) -> Option<String> {
     let mut ent = CRYPT_INTEGER_BLOB { cbData: entropy.len() as u32, pbData: entropy.as_ptr() as *mut u8 };
     let mut out = CRYPT_INTEGER_BLOB::default();
     unsafe {
-        CryptUnprotectData(&mut inb, None, Some(&mut ent), None, None, 0, &mut out).ok()?;
+        CryptUnprotectData(&mut inb, None, Some(&mut ent), None, None, 0x1 /* CRYPTPROTECT_UI_FORBIDDEN */, &mut out).ok()?;
         let s = String::from_utf8(std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec()).ok();
         let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(out.pbData as *mut _)));
         s
@@ -127,4 +127,17 @@ mod tests {
         assert_eq!(unprotect(&p, V13_ENTROPY), None, "another app's entropy cannot read it");
         assert_eq!(unprotect("https://plain.example/x.ics", V13_ENTROPY).as_deref(), Some("https://plain.example/x.ics"));
     }
+}
+
+/// A COM apartment held for a scope: initialised on creation, uninitialised on drop when the
+/// call succeeded (S_OK and S_FALSE both count, as CoInitializeEx asks). Declare it before the
+/// COM objects it serves so it drops after them.
+pub struct Com(bool);
+impl Com {
+    pub fn sta() -> Com { Com::init(windows::Win32::System::Com::COINIT_APARTMENTTHREADED) }
+    pub fn mta() -> Com { Com::init(windows::Win32::System::Com::COINIT_MULTITHREADED) }
+    fn init(mode: windows::Win32::System::Com::COINIT) -> Com { Com(unsafe { windows::Win32::System::Com::CoInitializeEx(None, mode) }.is_ok()) }
+}
+impl Drop for Com {
+    fn drop(&mut self) { if self.0 { unsafe { windows::Win32::System::Com::CoUninitialize() } } }
 }

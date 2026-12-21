@@ -8,6 +8,21 @@ from datetime import datetime
 # - an event without UID: Ical.Net invents a random GUID at each parse (so v1.3's id changes on
 #   every sync); the port uses v1.3's own fallback, a hash of title + start, which is stable.
 GUID = re.compile(r"::[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}::")
+# - 2.0.4: a join link must be a meeting link (same rules as invitations, src/links.rs). v1.3
+#   kept any allowed https link as a fallback (an Outlook item, an OWA page): the port drops it.
+from urllib.parse import urlsplit
+def is_meeting(u):
+    try: p = urlsplit(u)
+    except Exception: return False
+    h, path = (p.hostname or "").lower(), (p.path or "").lower()
+    teams = h in ("teams.microsoft.com", "teams.live.com") or h.endswith(".teams.microsoft.us")
+    zoom = h == "zoom.us" or h.endswith(".zoom.us")
+    webex = h == "webex.com" or h.endswith(".webex.com")
+    return p.scheme == "https" and ((teams and (path.startswith("/l/meetup-join/") or path.startswith("/meet/")))
+        or (zoom and any(path.startswith(x) for x in ("/j/", "/w/", "/my/", "/s/")))
+        or (h == "meet.google.com" and len(path) > 1 and not path.startswith("/_"))
+        or (webex and ("j.php" in path or path.startswith("/meet/") or path.startswith("/join/") or "/joinservice/" in path)))
+LINK_KEYS = ("joinUrl", "teamsDeepLink", "isOnlineMeeting", "meeting", "teams")
 
 def ts(s):
     if not s: return None
@@ -51,12 +66,20 @@ for name in sorted(set(a["feeds"]) | set(b["feeds"])):
         if i not in ea: diffs.append((name, i, "only in Rust", eb[i]["title"])); continue
         if i not in eb: diffs.append((name, i, "only in v1.3", ea[i]["title"])); continue
         for k in ea[i]:
-            if ea[i][k] != eb[i][k]: diffs.append((name, i, k, ea[i][k], eb[i][k]))
+            if ea[i][k] != eb[i][k]:
+                v13_link = ea[i].get("joinUrl")
+                if k in LINK_KEYS and not eb[i].get("joinUrl") and v13_link and not is_meeting(v13_link):
+                    known.append((name, "2.0.4 non-meeting join link dropped", i, k)); continue
+                diffs.append((name, i, k, ea[i][k], eb[i][k]))
 ua = {u["input"]: u for u in a["urls"]}
 for u in b["urls"]:
     for k in ("feed", "meeting", "web", "teams"):
         checked += 1
-        if (ua[u["input"]].get(k) or None) != (u.get(k) or None): diffs.append(("url", u["input"], k, ua[u["input"]].get(k), u.get(k)))
+        if (ua[u["input"]].get(k) or None) != (u.get(k) or None):
+            v13m = ua[u["input"]].get("meeting")
+            if k in LINK_KEYS and not u.get("meeting") and v13m and not is_meeting(v13m):
+                known.append(("url", "2.0.4 non-meeting join link dropped", u["input"], k)); continue
+            diffs.append(("url", u["input"], k, ua[u["input"]].get(k), u.get(k)))
 for d in diffs: print("DIFF", *d)
 for k in known: print("KNOWN", *k)
 print(f"{checked} checks, {len(diffs)} differences, {len(known)} intentional")

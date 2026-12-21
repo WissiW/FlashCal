@@ -16,6 +16,16 @@ fn main() {
         .status();
     match st {
         Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", out.display()),
-        _ => println!("cargo:warning={windres} not found: building without icon/manifest"),
+        failure => {
+            let reason = match failure {
+                Ok(status) => status.to_string(),
+                Err(error) => error.to_string(),
+            };
+            let msg = format!("{windres} failed ({reason}): the icon, PerMonitorV2 manifest and version info would be missing. Check llvm-mingw on PATH and assets/app.rc.");
+            if std::env::var("PROFILE").as_deref() == Ok("release") {
+                panic!("{msg}");
+            }
+            println!("cargo:warning={msg}");
+        }
     }
 }

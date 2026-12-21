@@ -84,3 +84,55 @@ fn chat_link_from_the_join_link() {
     assert_eq!(super::teams_chat_link("https://teams.microsoft.com.evil.com/l/meetup-join/19%3ameeting_A%40thread.v2/0"), None);
     assert_eq!(super::teams_chat_link("https://teams.microsoft.com/l/meetup-join/19%3ameeting_A%40thread.v2%22%3E/0"), None);
 }
+
+// ---- 2.0.4 (strict maintainer review) ----
+
+#[test]
+fn bug17_hostile_rules_are_bounded() {
+    let list = |n: u32| (0..n).map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+    let one = format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:h\r\nDTSTART:20261201T000000Z\r\nDTEND:20261201T000001Z\r\nRRULE:FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR={};BYMINUTE={}\r\nSUMMARY:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", list(24), list(60));
+    let mut many = String::from("BEGIN:VCALENDAR\r\n");
+    for k in 0..30 { many.push_str(&format!("BEGIN:VEVENT\r\nUID:s{k}\r\nDTSTART:20261201T000000Z\r\nDTEND:20261201T000001Z\r\nRRULE:FREQ=SECONDLY\r\nSUMMARY:s\r\nEND:VEVENT\r\n")); }
+    many.push_str("END:VCALENDAR\r\n");
+    let (a, b) = window();
+    for (name, text) in [("yearly x every minute", one), ("30 SECONDLY rules", many)] {
+        let f = parse(&text).unwrap();
+        let t0 = std::time::Instant::now();
+        let evs = expand(&f, "ics:t", "preset4", a, b);
+        let ms = t0.elapsed().as_millis();
+        assert!(evs.len() <= MAX_OCCURRENCES, "{name}");
+        assert!(ms < 1500, "{name}: {ms} ms (a hostile feed must not stall the worker)");
+    }
+}
+
+#[test]
+fn bug18_lenient_ipv4_trailing_dot_and_compatible_ipv6_are_private() {
+    for u in ["https://127.1/x", "https://localhost./x", "https://127.0.0.1./x", "https://0x7f000001/x", "https://0177.0.0.1/x", "https://[::127.0.0.1]/x",
+              "https://[64:ff9b::a00:1]/x", "https://10.1/x", "https://0x0a.0.0.1/x", "https://LOCALHOST/x", "https://foo.localhost./x", "https://printer.local./x"] {
+        assert_eq!(normalize_feed_url(u), None, "{u}");
+    }
+    for u in ["https://calendar.google.com/x.ics", "https://8.8.8.8/x", "https://example.org./x", "https://0x.example/x", "https://1e100.net/x"] {
+        assert!(normalize_feed_url(u).is_some(), "{u}");
+    }
+}
+
+#[test]
+fn bug19_ics_meeting_links_follow_the_invitation_rules() {
+    assert_eq!(extract_meeting_url(&[Some("https://outlook.office.com/calendar/item/abc")]), None, "an Outlook item is not a meeting link");
+    assert_eq!(extract_meeting_url(&[Some("see https://zoom.us/signin?next=x")]), None, "a Zoom sign-in page is not a meeting");
+    let wrapped = "Join: https://nam06.safelinks.protection.outlook.com/?url=https%3A%2F%2Fteams.microsoft.com%2Fl%2Fmeetup-join%2F19%253ameeting_abc%2540thread.v2%2F0&data=x";
+    assert_eq!(extract_meeting_url(&[Some(wrapped)]).as_deref(), Some("https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0"), "SafeLinks unwrapped");
+    assert_eq!(extract_meeting_url(&[None, Some("Room 4"), Some("Zoom: https://us02web.zoom.us/j/123?pwd=abc")]).as_deref(), Some("https://us02web.zoom.us/j/123?pwd=abc"));
+    assert!(teams_chat_link("https://teams.microsoft.com/L/Meetup-Join/19%3ameeting_abc%40thread.v2/0").is_some(), "chat link: path case like the deep link");
+}
+
+#[test]
+fn huge_titles_and_category_lists_are_capped() {
+    let cats = (0..100).map(|k| format!("c{k}")).collect::<Vec<_>>().join(",");
+    let text = format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:big\r\nDTSTART:20261216T090000Z\r\nDTEND:20261216T100000Z\r\nSUMMARY:{}\r\nLOCATION:{}\r\nCATEGORIES:{cats}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", "t".repeat(5000), "l".repeat(5000));
+    let f = parse(&text).unwrap();
+    let (a, b) = window();
+    let e = &expand(&f, "ics:t", "preset4", a, b)[0];
+    assert!(e.title.chars().count() <= crate::model::MAX_TEXT && e.location.as_deref().unwrap().chars().count() <= crate::model::MAX_TEXT);
+    assert!(e.categories.len() <= crate::model::MAX_CATEGORIES);
+}

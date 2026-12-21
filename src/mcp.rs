@@ -67,7 +67,7 @@ impl Mcp {
             .arg("mcp")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
-            .spawn().map_err(|e| format!("workiq.exe mcp: {e}"))?;
+            .spawn().map_err(|e| format!("workiq:start:{:?}", e.kind()))?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let stdin = child.stdin.take().unwrap();
@@ -83,7 +83,7 @@ impl Mcp {
         std::thread::spawn(move || { for _ in BufReader::new(stderr).lines() {} });
         LAST_CHILD_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
         let mut m = Mcp { child, stdin, rx, next: 0, session: uuid_like(), last_use: Instant::now() };
-        m.rpc("initialize", json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "FlashCal-Rust", "version": "0.1.0"}}), 45)?;
+        m.rpc("initialize", json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": client_info()}), 45)?;
         m.notify("notifications/initialized")?;
         m.wait_tool("fetch", 20)?;
         log(&format!("[mcp] workiq mcp session ready ({}ms)", t0.elapsed().as_millis()));
@@ -93,7 +93,7 @@ impl Mcp {
     fn send(&mut self, v: &Value) -> Result<(), String> {
         let mut s = serde_json::to_string(v).unwrap();
         s.push('\n');
-        self.stdin.write_all(s.as_bytes()).and_then(|_| self.stdin.flush()).map_err(|e| format!("mcp write: {e}"))
+        self.stdin.write_all(s.as_bytes()).and_then(|_| self.stdin.flush()).map_err(|e| format!("workiq:write:{:?}", e.kind()))
     }
     fn notify(&mut self, method: &str) -> Result<(), String> { self.send(&json!({"jsonrpc": "2.0", "method": method})) }
 
@@ -108,13 +108,11 @@ impl Mcp {
                 Ok(v) => {
                     if v.get("id").and_then(|x| x.as_i64()) != Some(id) { continue; }
                     self.last_use = Instant::now();
-                    if let Some(e) = v.get("error") {
-                        return Err(format!("Work IQ MCP RPC error: {}", e.get("message").and_then(|m| m.as_str()).unwrap_or(&e.to_string())));
-                    }
-                    return v.get("result").cloned().ok_or_else(|| "no result".to_string());
+                    if let Some(e) = v.get("error") { return Err(rpc_error(e)); }
+                    return v.get("result").cloned().ok_or_else(|| "workiq:no-result".to_string());
                 }
-                Err(RecvTimeoutError::Timeout) => return Err(format!("Work IQ MCP '{method}' timed out after {timeout_s}s")),
-                Err(RecvTimeoutError::Disconnected) => return Err("Work IQ MCP process exited".into()),
+                Err(RecvTimeoutError::Timeout) => return Err(format!("workiq:timeout:{method}")),
+                Err(RecvTimeoutError::Disconnected) => return Err("workiq:exited".into()),
             }
         }
     }
@@ -125,7 +123,7 @@ impl Mcp {
             let r = self.rpc("tools/list", json!({}), 30)?;
             let ok = r.get("tools").and_then(|t| t.as_array()).map(|a| a.iter().any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name))).unwrap_or(false);
             if ok { return Ok(()); }
-            if Instant::now() > deadline { return Err(format!("Work IQ MCP: tool '{name}' not available")); }
+            if Instant::now() > deadline { return Err(format!("workiq:no-tool:{name}")); }
             std::thread::sleep(StdDuration::from_millis(400));
         }
     }
@@ -137,7 +135,7 @@ impl Mcp {
             args["sessionId"] = json!(self.session);
             let r = match self.rpc("tools/call", json!({"name": tool, "arguments": args}), 60) {
                 Ok(r) => r,
-                Err(e) if e.contains("Unknown tool") && !relisted => { relisted = true; self.wait_tool(tool, 20)?; continue; }
+                Err(e) if e == "workiq:unknown-tool" && !relisted => { relisted = true; self.wait_tool(tool, 20)?; continue; }
                 Err(e) => return Err(e),
             };
             if let Some(sid) = r.pointer("/structuredContent/sessionId").and_then(|s| s.as_str()) { self.session = sid.to_string(); }
@@ -151,13 +149,29 @@ impl Mcp {
                     let _ = self.rpc("tools/call", json!({"name": "accept_eula", "arguments": {"eulaUrl": EULA_URL}}), 60);
                     continue;
                 }
-                let detail = if txt.is_empty() { r.get("structuredContent").map(|v| v.to_string().chars().take(400).collect::<String>()).unwrap_or_default() } else { txt };
-                return Err(format!("Work IQ MCP tool '{tool}' failed: {detail}"));
+                return Err(tool_error(tool, &r));
             }
             return Ok(r);
         }
     }
 
+}
+
+fn client_info() -> Value { json!({"name": "FlashCal-Rust", "version": env!("CARGO_PKG_VERSION")}) }
+
+/// Errors are short codes ("workiq:<what>[:<detail>]"): Work IQ and Graph error texts can echo
+/// paths, ids, subjects or request bodies, so they never reach the log, the UI or cache.json.
+/// The UI turns the code into a sentence in the user's language.
+fn rpc_error(e: &Value) -> String {
+    let unknown_tool = e.get("message").and_then(|m| m.as_str()).map(|m| m.contains("Unknown tool")).unwrap_or(false);
+    if unknown_tool { return "workiq:unknown-tool".into(); }
+    format!("workiq:rpc:{}", e.get("code").and_then(|c| c.as_i64()).unwrap_or(0))
+}
+
+fn tool_error(tool: &str, r: &Value) -> String {
+    let code = r.pointer("/structuredContent/statusCode").or(r.pointer("/structuredContent/status")).and_then(|c| c.as_i64());
+    let tool: String = tool.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(32).collect();
+    match code { Some(c) => format!("workiq:tool:{tool}:{c}"), None => format!("workiq:tool:{tool}") }
 }
 
 /// One item of a batched Work IQ `fetch`: HTTP status, body, Retry-After when throttled
@@ -190,8 +204,10 @@ pub fn retry_after(it: &Value) -> Option<u64> {
     digits.parse::<u64>().ok().filter(|n| *n > 0).map(|n| n.clamp(1, 30))
 }
 
+/// An item without a status code is a failure: only an explicit 2xx counts, so a malformed
+/// answer can never pass for an empty week (which would delete its cached events)
 fn parse_item(i: usize, it: &Value) -> Item {
-    let code = it.get("statusCode").or(it.get("status")).and_then(|c| c.as_i64()).unwrap_or(if it.get("error").is_some() { 500 } else { 200 });
+    let code = it.get("statusCode").or(it.get("status")).and_then(|c| c.as_i64()).unwrap_or(500);
     let mut ra = None;
     if !(200..=299).contains(&code) {
         ra = retry_after(it);
@@ -250,18 +266,17 @@ fn graph_time(v: &Value) -> String {
     format!("{base}+00:00")
 }
 
-fn teams_deep_link(join: &str) -> Option<String> {
-    for host in ["https://teams.microsoft.com", "https://teams.live.com"] {
-        if let Some(rest) = join.strip_prefix(host) { return Some(format!("msteams:{rest}")); }
-    }
-    None
-}
+/// A calendarView page counts only when it carries its `value` array
+fn page_values(data: &Option<Value>) -> Option<&Vec<Value>> { data.as_ref().and_then(|d| d.get("value")).and_then(|v| v.as_array()) }
 
 fn map_event(v: &Value, cal_id: &str, cats: &HashMap<String, String>) -> Option<Event> {
     let id = s(v, "/id")?.to_string();
-    let categories: Vec<String> = v.get("categories").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let categories: Vec<String> = v.get("categories").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(crate::model::MAX_CATEGORIES).collect()).unwrap_or_default();
     let color_preset = categories.iter().find_map(|c| cats.get(c).cloned()).or(Some("default".into()));
-    let join = s(v, "/onlineMeeting/joinUrl").or(s(v, "/onlineMeetingUrl")).filter(|u| u.starts_with("https://")).map(String::from);
+    // same rules as every other meeting link (links.rs): known meeting hosts and paths, https,
+    // no credentials, SafeLinks unwrapped; the Outlook web link only on Outlook's own hosts
+    let join = [s(v, "/onlineMeeting/joinUrl"), s(v, "/onlineMeetingUrl")].into_iter().flatten()
+        .find_map(|u| crate::links::classify(u).filter(|(_, k)| *k == crate::links::Kind::Meeting).map(|(l, _)| l));
     let typ = s(v, "/type").unwrap_or("");
     let series = s(v, "/seriesMasterId").map(String::from);
     // v1.3 rule: count every named attendee, store the first 25 (807-person town halls made
@@ -280,24 +295,24 @@ fn map_event(v: &Value, cal_id: &str, cats: &HashMap<String, String>) -> Option<
         calendar_id: Some(cal_id.to_string()),
         is_recurring: series.is_some() || matches!(typ, "occurrence" | "exception" | "seriesMaster"),
         series_master_id: series,
-        title: s(v, "/subject").unwrap_or("(sans titre)").to_string(),
+        title: crate::model::cap_text(s(v, "/subject").unwrap_or("(No title)").to_string()),
         start_utc: graph_time(v.get("start")?),
         end_utc: graph_time(v.get("end")?),
         is_all_day: v.get("isAllDay").and_then(|b| b.as_bool()).unwrap_or(false),
         is_cancelled: v.get("isCancelled").and_then(|b| b.as_bool()).unwrap_or(false),
         show_as: s(v, "/showAs").map(String::from),
         response_status: s(v, "/responseStatus/response").map(String::from),
-        location: s(v, "/location/displayName").map(String::from),
+        location: s(v, "/location/displayName").map(|l| crate::model::cap_text(l.to_string())),
         organizer_name: s(v, "/organizer/emailAddress/name").map(String::from),
         organizer_email: s(v, "/organizer/emailAddress/address").map(String::from),
         total_attendee_count: Some(total_att),
         attendees,
         categories,
         color_preset,
-        teams_deep_link: join.as_deref().and_then(teams_deep_link),
+        teams_deep_link: join.as_deref().and_then(crate::ics::teams_deep_link),
         is_online_meeting: v.get("isOnlineMeeting").and_then(|b| b.as_bool()).unwrap_or(false) || join.is_some(),
         join_url: join,
-        web_link: s(v, "/webLink").map(String::from),
+        web_link: s(v, "/webLink").and_then(crate::ics::sanitize_https_url),
         last_modified: s(v, "/lastModifiedDateTime").map(String::from),
         ..Default::default()
     };
@@ -347,7 +362,7 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
         k += slice;
     }
     let res = fetch_all(m, &urls)?;
-    if res.len() < 2 { return Err("Work IQ MCP: empty fetch result".into()); }
+    if res.len() < 2 { return Err("workiq:empty".into()); }
     // calendars
     let mut calendars = cur.calendars.clone();
     if let (200..=299, Some(d)) = (res[0].code, &res[0].data) {
@@ -389,14 +404,12 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
         let w = i - 2;
         let cal = { let c = &slots[w]; if c.is_empty() { default_id.clone() } else { c.clone() } };
         win_cal[w] = cal.clone();
-        if !(200..=299).contains(code) { errors += 1; continue; }
+        let Some(values) = page_values(data).filter(|_| (200..=299).contains(code)) else { errors += 1; continue; };
         win_ok[w] = true;
-        if let Some(d) = data {
-            for v in d.get("value").and_then(|v| v.as_array()).into_iter().flatten() {
-                if let Some(e) = map_event(v, &cal, &cats) { if seen.insert(e.id.clone()) { fresh.push(e); } }
-            }
-            if let Some(n) = s(d, "/@odata.nextLink") { pending.push((strip_base(n), w)); }
+        for v in values {
+            if let Some(e) = map_event(v, &cal, &cats) { if seen.insert(e.id.clone()) { fresh.push(e); } }
         }
+        if let Some(n) = data.as_ref().and_then(|d| s(d, "/@odata.nextLink")) { pending.push((strip_base(n), w)); }
     }
     let mut rounds = 0;
     while !pending.is_empty() && rounds < 6 {
@@ -405,18 +418,16 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
         let urls: Vec<String> = batch.iter().map(|b| b.0.clone()).collect();
         let res = fetch_all(m, &urls)?;
         for (Item { code, data, .. }, (_, w)) in res.iter().zip(batch.iter()) {
-            if !(200..=299).contains(code) { errors += 1; win_ok[*w] = false; continue; }
-            if let Some(d) = data {
-                for v in d.get("value").and_then(|v| v.as_array()).into_iter().flatten() {
-                    if let Some(e) = map_event(v, &win_cal[*w], &cats) { if seen.insert(e.id.clone()) { fresh.push(e); } }
-                }
-                if let Some(n) = s(d, "/@odata.nextLink") { pending.push((strip_base(n), *w)); }
+            let Some(values) = page_values(data).filter(|_| (200..=299).contains(code)) else { errors += 1; win_ok[*w] = false; continue; };
+            for v in values {
+                if let Some(e) = map_event(v, &win_cal[*w], &cats) { if seen.insert(e.id.clone()) { fresh.push(e); } }
             }
+            if let Some(n) = data.as_ref().and_then(|d| s(d, "/@odata.nextLink")) { pending.push((strip_base(n), *w)); }
         }
     }
     // pages still pending after 6 rounds: those windows are incomplete too
     for (_, w) in &pending { win_ok[*w] = false; errors += 1; }
-    if errors > 0 && fresh.is_empty() { return Err(format!("Work IQ: {errors} calendarView page(s) failed")); }
+    if errors > 0 && fresh.is_empty() { return Err(format!("workiq:pages:{errors}")); }
     let ok_wins: Vec<(i64, i64, String)> = (0..wins.len()).filter(|&w| win_ok[w]).map(|w| (wins[w].0, wins[w].1, win_cal[w].clone())).collect();
     // merge: replace only the slices that came back, keep the rest of the 42-day cache
     // (events are attached to the slice where they start, like the calendarView window)
@@ -429,12 +440,16 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
     let keep_from = crate::layout::day_start(today - Duration::days(14));
     events.retain(|e| e.e >= keep_from);
     let now_s = Utc::now().to_rfc3339();
+    // the dates now known; a window that failed is not part of it
+    let to = from + Duration::days(days);
+    let covered = if errors == 0 { Some(crate::model::merge_coverage(cur.coverage(), from, to, full)) } else { cur.covered.clone() };
     let mut out = Cache {
         full_synced_at_utc: if full { Some(now_s.clone()) } else { cur.full_synced_at_utc.clone() },
         synced_at_utc: Some(now_s),
         calendars, categories, events,
         feed_errors: cur.feed_errors.clone(),
-        last_error: if errors > 0 { Some(format!("{errors} page(s) en erreur")) } else { None },
+        last_error: if errors > 0 { Some(format!("workiq:pages:{errors}")) } else { None },
+        covered,
     };
     out.finalize();
     Ok(out)
@@ -476,10 +491,10 @@ pub enum Msg { Synced(Box<Cache>, u128, bool), Failed(String), RsvpDone(String, 
 /// Same extraction rules as v1.3 ExtractSingleResultData
 fn single_data(r: &Value) -> Result<Value, String> {
     if let Some(sc) = r.get("structuredContent").filter(|v| v.is_object()) {
-        if let Some(code) = sc.get("statusCode").and_then(|c| c.as_i64()) { if !(200..=299).contains(&code) { return Err(format!("Work IQ HTTP {code}")); } }
+        if let Some(code) = sc.get("statusCode").and_then(|c| c.as_i64()) { if !(200..=299).contains(&code) { return Err(format!("workiq:http:{code}")); } }
         if let Some(d) = sc.get("data").filter(|d| d.is_object() || d.is_array()) { return Ok(d.clone()); }
         if let Some(first) = sc.get("results").and_then(|a| a.as_array()).and_then(|a| a.first()) {
-            if let Some(code) = first.get("statusCode").and_then(|c| c.as_i64()) { if !(200..=299).contains(&code) { return Err(format!("Work IQ HTTP {code}")); } }
+            if let Some(code) = first.get("statusCode").and_then(|c| c.as_i64()) { if !(200..=299).contains(&code) { return Err(format!("workiq:http:{code}")); } }
             if let Some(d) = first.get("data").filter(|d| d.is_object() || d.is_array()) { return Ok(d.clone()); }
         }
         if sc.get("id").is_some() { return Ok(sc.clone()); }
@@ -491,14 +506,14 @@ fn single_data(r: &Value) -> Result<Value, String> {
             }
         }
     }
-    Err("Work IQ: empty answer".into())
+    Err("workiq:empty".into())
 }
 
 /// POST /me/events through create_entity (same body as v1.3 CreateEventAsync)
 pub fn create(m: &mut Mcp, path: &str, body: Value, cal_id: &str) -> Result<Event, String> {
     let r = m.call("create_entity", json!({"parentUrl": path, "jsonBody": body}))?;
     let d = single_data(&r)?;
-    map_event(&d, cal_id, &HashMap::new()).ok_or_else(|| "Work IQ: event not readable".to_string())
+    map_event(&d, cal_id, &HashMap::new()).ok_or_else(|| "workiq:unreadable".to_string())
 }
 
 /// After invitations were read: the worker's cache and links.json updated, the UI told
@@ -536,7 +551,7 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
             };
             let ensure = |client: &mut Option<Mcp>| -> Result<(), String> {
                 if client.is_none() {
-                    let exe = resolve_exe(&st).ok_or("workiq.exe introuvable")?;
+                    let exe = resolve_exe(&st).ok_or("workiq:not-found")?;
                     *client = Some(Mcp::start(&exe)?);
                 }
                 Ok(())
@@ -557,13 +572,16 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                             client = None;
                             r = ensure(&mut client).and_then(|_| sync(client.as_mut().unwrap(), &cache, &st, full));
                         }
-                        match r { Err(e) if feeds_on => { warn.push(format!("Work IQ: {e}")); Ok(cache.clone()) } x => x }
+                        match r { Err(e) if feeds_on => { warn.push(e); Ok(cache.clone()) } x => x }
                     } else if feeds_on {
                         let mut c = cache.clone();
                         let now = Utc::now().to_rfc3339();
                         c.synced_at_utc = Some(now.clone());
                         c.full_synced_at_utc = Some(now);
                         c.last_error = None;
+                        let (a, b) = crate::feeds::window();
+                        let day = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|d| d.date_naive().format("%Y-%m-%d").to_string()).unwrap_or_default();
+                        c.covered = Some((day(a), day(b)));
                         Ok(c)
                     } else { Err("no-source".into()) };
                     if let Ok(c) = r.as_mut() {
@@ -577,6 +595,8 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                             all.extend(warn);
                             c.last_error = Some(all.join(" | "));
                         }
+                        // a feed deleted while this sync ran stays deleted
+                        crate::model::reconcile_feeds(c, &st.ics_feeds);
                         // links found in locations and invitations survive Outlook's fresh copy
                         crate::links::apply(c, &links);
                         c.finalize();
@@ -620,24 +640,40 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     links_done(&mut cache, &mut links, res, Some(id), now, &out);
                     wake();
                 }
-                Cmd::Settings(s) => { st = *s; }
+                Cmd::Settings(s) => {
+                    // this worker owns cache.json (one writer): removed feeds and new colours
+                    // land here, then the file is saved
+                    st = *s;
+                    crate::model::reconcile_feeds(&mut cache, &st.ics_feeds);
+                    cache.finalize();
+                    let _ = crate::model::save_cache(&cache);
+                }
                 Cmd::AddIcs(url, name, color) => {
                     if http.is_none() { http = crate::net::WinHttp::new(); }
                     let r = match http.as_mut() { Some(h) => crate::feeds::add(h, &url, &name, &color, &st.ics_feeds), None => Err("net".into()) };
-                    if let Ok((f, _, _)) = &r { st.ics_feeds.push(f.clone()); }
+                    if let Ok((f, evs, cal)) = &r {
+                        st.ics_feeds.push(f.clone());
+                        cache.calendars.retain(|c| c.id != cal.id);
+                        cache.calendars.push(cal.clone());
+                        cache.events.extend(evs.iter().cloned());
+                        cache.finalize();
+                        let _ = crate::model::save_cache(&cache);
+                    }
                     out.lock().unwrap().push(Msg::IcsAdded(r.map(Box::new)));
                     wake();
                 }
                 Cmd::CheckUpdate => {
                     if http.is_none() { http = crate::net::WinHttp::new(); }
-                    let r = match http.as_mut() { Some(h) => crate::update::check(h, env!("CARGO_PKG_VERSION")), None => Err("net".into()) };
+                    // the update check is quick or nothing: 15 s for the whole request
+                    let r = match http.as_mut() { Some(h) => { h.deadline = StdDuration::from_secs(15); let r = crate::update::check(h, env!("CARGO_PKG_VERSION")); h.deadline = StdDuration::from_secs(60); r } None => Err("net".into()) };
                     log(&format!("[update] {}", match &r { Ok(u) => format!("latest {} newer {}", u.latest, u.newer), Err(e) => e.clone() }));
                     out.lock().unwrap().push(Msg::Update(r));
                     wake();
                 }
                 Cmd::Create(path, body, cal) => {
                     let r = ensure(&mut client).and_then(|_| create(client.as_mut().unwrap(), &path, body, &cal));
-                    log(&format!("[mcp] create event: {}", if r.is_ok() { "ok".to_string() } else { r.as_ref().err().cloned().unwrap_or_default() }));
+                    log(&format!("[mcp] create event: {}", match &r { Ok(_) => "ok", Err(e) => e.as_str() }));
+                    if let Ok(ev) = &r { cache.events.push(ev.clone()); cache.finalize(); let _ = crate::model::save_cache(&cache); }
                     out.lock().unwrap().push(Msg::Created(r.map(Box::new)));
                     wake();
                 }
@@ -798,5 +834,87 @@ mod tests {
         let mut f = Fake::new(|_, n| if n <= 2 { json!({"statusCode": 429}) } else { ok(json!({})) });
         fetch_all(&mut f, &["/a".to_string()]).unwrap();
         assert_eq!(f.sleeps, vec![1200, 2400]);
+    }
+
+    // ---- 2.0.4 (strict maintainer review) ----
+
+    fn two_events_and_answers(first: Value, others: Value) -> (Cache, Fake, NaiveDate) {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let cur = cur_cache(today);
+        let f = Fake::new(move |u, _| {
+            if u.starts_with("/me/calendars?") { return ok(json!({"value": [{"id": "cal1", "name": "Calendar", "isDefaultCalendar": true}]})); }
+            if u.starts_with("/me/outlook/") { return ok(json!({"value": []})); }
+            let first_window = u.contains(&format!("startDateTime={}", enc(&Local.from_local_datetime(&(today - Duration::days(1)).and_hms_opt(0, 0, 0).unwrap()).earliest().unwrap().with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string())));
+            if first_window { first.clone() } else { others.clone() }
+        });
+        (cur, f, today)
+    }
+
+    #[test]
+    fn bug11_item_without_status_or_value_never_wipes_a_week() {
+        // no statusCode at all, and a 200 whose data has no `value` array
+        for (first, others) in [(json!({}), json!({})), (json!({"statusCode": 200, "data": {"error": {"code": "x"}}}), json!({"statusCode": 200, "data": {"error": {"code": "x"}}}))] {
+            let (cur, mut f, today) = two_events_and_answers(first, others);
+            let r = sync_on(&mut f, &cur, &Settings::default(), false, today);
+            match r {
+                Ok(out) => {
+                    let ids: Vec<&str> = out.events.iter().map(|e| e.id.as_str()).collect();
+                    assert!(ids.contains(&"old1") && ids.contains(&"old2"), "cached events of a malformed week must stay: {ids:?}");
+                    assert!(out.last_error.is_some(), "a malformed page is reported");
+                }
+                Err(_) => {} // failing the whole sync also keeps the cache
+            }
+        }
+    }
+
+    #[test]
+    fn bug12_fresh_install_runs_the_42_day_sync() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let mut f = Fake::new(move |u, _| {
+            if u.starts_with("/me/calendars?") { return ok(json!({"value": [{"id": "cal1", "name": "Calendar", "isDefaultCalendar": true}]})); }
+            ok(json!({"value": []}))
+        });
+        let out = sync_on(&mut f, &Cache::default(), &Settings::default(), false, today).unwrap();
+        let s = SyncState { last_full: out.last_full_ts(), has_calendars: !out.calendars.is_empty(), full_interval_min: 20 };
+        let now = Utc::now().timestamp();
+        assert_eq!(plan(Trigger::AfterStartupSync, &s, now), Some(true), "first run: the fast sync must be followed by the full one");
+        assert_eq!(plan(Trigger::Timer, &s, now), Some(true), "and the timer keeps asking for it until it ran");
+    }
+
+    #[test]
+    fn bug13_workiq_errors_are_short_codes_without_bodies() {
+        let body = json!({"isError": true, "content": [{"type": "text", "text": "Graph said: SECRET subject 'Board pay review' for /me/events/AAMkSECRET"}]});
+        let e = tool_error("fetch", &body);
+        assert!(!e.contains("SECRET") && !e.contains("Board") && !e.contains("AAMk"), "{e}");
+        assert!(e.contains("fetch"), "{e}");
+        let e = rpc_error(&json!({"code": -32000, "message": "subject SECRET leaked"}));
+        assert!(!e.contains("SECRET") && e.contains("-32000"), "{e}");
+        assert_eq!(client_info()["version"], env!("CARGO_PKG_VERSION"));
+        // a partial sync is a code, never French text in an English UI
+        let later = ev_json("n2", NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(), 9, 0);
+        let (cur, mut f, today) = two_events_and_answers(json!({"statusCode": 500, "error": {"code": "x"}}), ok(json!({"value": [later]})));
+        let out = sync_on(&mut f, &cur, &Settings::default(), false, today).unwrap();
+        assert!(out.last_error.as_deref().map(|e| e.starts_with("workiq:")).unwrap_or(false), "{:?}", out.last_error);
+    }
+
+    #[test]
+    fn bug14_workiq_links_go_through_the_meeting_link_rules() {
+        let mut v = ev_json("a", NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(), 10, 0);
+        let cases = [
+            ("https://teams.microsoft.com.evil.example/l/meetup-join/19%3ameeting_x%40thread.v2/0", None),
+            ("https://teams.microsoft.com@evil.example/l/meetup-join/x", None),
+            ("https://phish.example/login", None),
+            ("https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7b%7d", Some("msteams:/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7b%7d")),
+        ];
+        for (join, deep) in cases {
+            v["onlineMeeting"] = json!({"joinUrl": join});
+            v["webLink"] = json!("file:///C:/Windows/System32/calc.exe");
+            let e = map_event(&v, "cal", &HashMap::new()).unwrap();
+            assert_eq!(e.teams_deep_link.as_deref(), deep, "{join}");
+            assert_eq!(e.join_url.is_some(), deep.is_some(), "{join} -> {:?}", e.join_url);
+            assert!(e.web_link.is_none(), "file: webLink refused");
+        }
+        v["webLink"] = json!("https://outlook.office365.com/owa/?itemid=AAMk&exvsurl=1&path=/calendar/item");
+        assert!(map_event(&v, "cal", &HashMap::new()).unwrap().web_link.is_some(), "Outlook web link kept");
     }
 }

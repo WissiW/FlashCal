@@ -2,6 +2,46 @@
 
 All notable changes to FlashCal are documented in this file.
 
+## [Unreleased] - 2.0.5
+
+- The "No events" message of an empty day stays in place when the day is scrolled (it scrolls with the grid today).
+- Event sheet buttons that sit below the visible part of a long sheet are not clickable through the list.
+- The pinned taskbar icon position is looked up per monitor.
+- A second launch during the first one's start-up is never dropped.
+- A feed URL stored in plain text in `settings.json` is refused instead of used.
+- Network errors name the host that failed, not the first one of the redirect chain.
+
+## [v2.0.4] - 2026-12-21
+
+Fixes from a strict review of 2.0.3.
+
+### Fixed
+- A malformed or incomplete answer from Work IQ no longer reads as an empty week: only a page that carries its event list counts, so cached events are never deleted by a bad page.
+- A new install (and a cache from 1.3) now runs the full 42-day sync right after the first fast sync. Before, the fast sync's time counted as a full sync, so dates past the next 8 days stayed empty until the next timer.
+- Join, Chat, Copy link, Outlook and RSVP act on the meeting they were drawn for, even when a sync lands between the frame and the click. A meeting that left the calendar does nothing.
+- Free slots for dates that were never synced say so ("Not synced yet") instead of showing a free day, and the copy button is off. Free slots and the tray tooltip use the same calendars as the day view.
+- One wrong value in `settings.json` no longer resets every setting: the other values, and the other ICS feeds with their encrypted URLs, are kept. The original file is kept as `settings.json.bad-<time>`.
+- An ICS feed deleted during a sync no longer comes back with that sync's events. Only the sync thread writes `cache.json`, through a temp file of its own.
+- Reopening after 2 minutes also closes the event sheet, the free-slots panel, menus and forms, and no longer jumps to midnight on its first frame. The first open after a `--background` start is on today at the current hour.
+- Error messages in the warning bar are short sentences in your language, instead of raw Work IQ text (which could hold paths, ids or subjects). The log keeps only short codes.
+- The tray icon comes back after Explorer restarts. Moving the flyout to a monitor with another scale uses the size Windows suggests.
+- The flyout fits the screen: on 1080p at 150 % the default 460 x 760 size is reduced to the work area instead of running under the taskbar.
+- A new shortcut is registered before the old one is released: a combination Windows refuses keeps the working one. Alt combinations can be recorded.
+- The Auto theme follows Windows for any value other than Dark or Light. The first launch from a pinned icon is no longer taken for a bounce.
+- Copy reports a clipboard failure instead of claiming success, and paste respects the field length.
+
+### Security
+- ICS recurrence rules have work limits (per period, per event, per feed): a small hostile feed can no longer keep the sync thread busy for minutes. Titles and locations are capped at 512 characters, categories at 16 per event.
+- ICS downloads have an overall deadline of 60 s (15 s for the update check), not only a per-read timeout.
+- Private, loopback and link-local addresses are refused in every form Windows accepts (`127.1`, `0x7f000001`, `localhost.`, IPv4 inside IPv6), for names that resolve to them, and for the address actually connected when no proxy is in between.
+- One set of rules for meeting links: Work IQ join links and web links, ICS links and invitation links all go through the same check. Only https links with a real host, or the Teams links FlashCal builds, are opened. Relative ICS redirects keep the port.
+- DPAPI never shows a prompt. The Work IQ client reports the real FlashCal version.
+
+### Changed
+- Takeover and handback (maintainer tools) stop with an error, before changing anything, when the recovery record is missing or unreadable, and check every copy and restore.
+- The proof scripts fail on any failed step, remove old reports first and build ARM64 with an explicit target. A release build stops when the icon and manifest cannot be embedded.
+- `SECURITY.md` and `CONTRIBUTING.md`; README corrections (Scoop, `workIqPath`, `--dump-layout`).
+
 ## [v2.0.3] - 2026-12-18
 
 - Join on meetings whose link is only in the invitation: large internal events, forwarded invites, "Join via Teams details below", a Zoom or Meet link in the location. FlashCal reads the location first, then the invitation text of meetings in the next 48 hours that look online, and of any event whose sheet you open ("Looking for the link..." while it reads). Only meeting links are accepted (Teams, Zoom, Google Meet, Webex; an aka.ms link only right after "Join"), Outlook Safe Links are unwrapped, and only the link is kept, never the text. Chat appears only when the link carries the Teams meeting chat.

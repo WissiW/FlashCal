@@ -1,8 +1,8 @@
 #![windows_subsystem = "windows"]
-//! FlashCal native prototype (Rust, no WebView). Win32 window + DirectComposition + Direct2D.
+//! FlashCal (Rust, no WebView): Win32 window + DirectComposition + Direct2D.
 //!
 //! Modes:
-//!   FlashCalRs.exe                       tray flyout (Ctrl+Alt+Shift+C), live Work IQ MCP sync
+//!   FlashCalRs.exe                       tray flyout (Ctrl+Alt+C by default), live Work IQ MCP sync
 //!   FlashCalRs.exe --snapshot out.png    offscreen render to PNG (no window), options below
 //!   FlashCalRs.exe --bench out.json      real window placed off-screen, measures startup/RAM/frames
 //!   FlashCalRs.exe --sync-once out.json  headless Work IQ MCP sync into %LocalAppData%\FlashCal-Rust
@@ -63,13 +63,22 @@ const WM_SHOWREQ: u32 = WM_APP + 3;
 const WM_SHOWREQ_AT: u32 = WM_APP + 4;
 const ICO: &[u8] = include_bytes!("../assets/flashcal.ico");
 
-enum Ev { ShowReq(Option<(i32, i32)>), Move(f32, f32), Leave, Down(f32, f32), Up(f32, f32), Wheel(f32), Char(u16), Key(u32), Deactivate, Tray(u32), Hotkey, Timer(usize), Sync, Dpi(u32), Theme, Close }
+enum Ev { ShowReq(Option<(i32, i32)>), Move(f32, f32), Leave, Down(f32, f32), Up(f32, f32), Wheel(f32), Char(u16), Key(u32), Deactivate, Tray(u32), Hotkey, Timer(usize), Sync, Dpi(u32), Theme, Close, TaskbarCreated }
 
 thread_local! {
     static QUEUE: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
     static HAND: Cell<bool> = const { Cell::new(false) };
+    /// the shortcut field is listening: Alt combinations arrive as WM_SYSKEYDOWN
+    static CAPTURING: Cell<bool> = const { Cell::new(false) };
 }
 fn push(e: Ev) { QUEUE.with(|q| q.borrow_mut().push(e)); }
+
+/// "TaskbarCreated": Explorer restarted and the notification area is new
+fn taskbar_created_msg() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+thread_local! { static DPI_RECT: Cell<Option<RECT>> = const { Cell::new(None) }; }
 
 fn lp_xy(lp: LPARAM) -> (f32, f32) { ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32) }
 
@@ -83,6 +92,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_MOUSEWHEEL => { push(Ev::Wheel(((wp.0 >> 16) & 0xFFFF) as i16 as f32)); LRESULT(0) }
             WM_CHAR => { push(Ev::Char(wp.0 as u16)); LRESULT(0) }
             WM_KEYDOWN => { push(Ev::Key(wp.0 as u32)); LRESULT(0) }
+            WM_SYSKEYDOWN if CAPTURING.with(|c| c.get()) => { push(Ev::Key(wp.0 as u32)); LRESULT(0) }
             WM_ACTIVATE => { if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE { push(Ev::Deactivate); } LRESULT(0) }
             WM_TRAY => { push(Ev::Tray((lp.0 & 0xFFFF) as u32)); LRESULT(0) }
             WM_HOTKEY => { push(Ev::Hotkey); LRESULT(0) }
@@ -90,8 +100,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_SYNC => { push(Ev::Sync); LRESULT(0) }
             WM_SHOWREQ => { push(Ev::ShowReq(None)); LRESULT(0) }
             WM_SHOWREQ_AT => { push(Ev::ShowReq(Some((wp.0 as isize as i32, lp.0 as i32)))); LRESULT(0) }
-            WM_DPICHANGED => { push(Ev::Dpi((wp.0 & 0xFFFF) as u32)); LRESULT(0) }
+            WM_DPICHANGED => {
+                // the suggested rect is only valid during the message: kept for the loop
+                if lp.0 != 0 { DPI_RECT.with(|c| c.set(Some(*(lp.0 as *const RECT)))); }
+                push(Ev::Dpi((wp.0 & 0xFFFF) as u32));
+                LRESULT(0)
+            }
             WM_SETTINGCHANGE => { push(Ev::Theme); DefWindowProcW(hwnd, msg, wp, lp) }
+            m if m == taskbar_created_msg() && m != 0 => { push(Ev::TaskbarCreated); LRESULT(0) }
             WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
                 let c = if HAND.with(|h| h.get()) { IDC_HAND } else { IDC_ARROW };
                 SetCursor(LoadCursorW(None, c).ok());
@@ -155,6 +171,8 @@ fn system_dark() -> bool {
 }
 
 fn resolve_dark(pref: &str) -> bool { match pref { "dark" => true, "light" => false, _ => system_dark() } }
+/// the theme setting follows Windows live
+fn follows_system(pref: &str) -> bool { !matches!(pref, "dark" | "light") }
 
 fn ft_ms(f: FILETIME) -> f64 { ((((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64) as f64) / 10_000.0 }
 fn since_process_start_ms() -> f64 {
@@ -251,7 +269,7 @@ fn sync_once(path: &str) {
     let (mut cache, _) = model::load_cache();
     cache.finalize();
     let t0 = Instant::now();
-    let r = mcp::resolve_exe(&st).ok_or("workiq.exe introuvable".to_string()).and_then(|exe| {
+    let r = mcp::resolve_exe(&st).ok_or("workiq:not-found".to_string()).and_then(|exe| {
         let t1 = Instant::now();
         let mut m = mcp::Mcp::start(&exe)?;
         let start_ms = t1.elapsed().as_millis();
@@ -306,27 +324,56 @@ fn load_tray_icon() -> Option<HICON> {
     unsafe { CreateIconFromResourceEx(&ICO[off..off + len], true, 0x0003_0000, want as i32, want as i32, LR_DEFAULTCOLOR).ok() }
 }
 
-fn copy_text(hwnd: HWND, s: &str) {
+/// Puts text on the clipboard; false when Windows refused (the caller says so)
+fn copy_text(hwnd: HWND, s: &str) -> bool {
     unsafe {
         let mut v = wide(s);
         v.push(0);
-        if OpenClipboard(Some(hwnd)).is_err() { return; }
+        if OpenClipboard(Some(hwnd)).is_err() { return false; }
         let _ = EmptyClipboard();
+        let mut ok = false;
         if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, v.len() * 2) {
             let p = GlobalLock(h) as *mut u16;
             if !p.is_null() {
                 std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len());
                 let _ = GlobalUnlock(h);
-                let _ = SetClipboardData(13 /* CF_UNICODETEXT */, Some(HANDLE(h.0)));
+                // the clipboard owns the memory only once SetClipboardData succeeded
+                ok = SetClipboardData(13 /* CF_UNICODETEXT */, Some(HANDLE(h.0))).is_ok();
             }
+            if !ok { let _ = GlobalFree(Some(h)); }
         }
         let _ = CloseClipboard();
+        ok
     }
 }
 
-fn open_url(u: &str) {
+/// UTF-16 text up to its terminator, never past the end of the block
+fn utf16z(units: &[u16]) -> String {
+    let n = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..n])
+}
+
+/// Only what FlashCal itself builds or validated may reach ShellExecute: https with a real host
+/// and no credentials, or the Teams links FlashCal builds (msteams:/l/meetup-join/...,
+/// msteams:/l/chat/...), whose characters stay inside the URL alphabet
+fn safe_to_open(u: &str) -> bool {
+    let url_chars = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}'));
+    if let Some(rest) = u.strip_prefix("msteams:/l/") {
+        return (rest.starts_with("meetup-join/") || rest.starts_with("chat/")) && url_chars(rest);
+    }
+    let Some(p) = ics::parse_url(u) else { return false };
+    p.scheme == "https" && !p.userinfo && url_chars(u) && p.host.contains('.') && !p.host.starts_with('.') && u.to_ascii_lowercase().starts_with("https://")
+}
+
+/// Opens a validated link; false when refused or when Windows could not open it
+fn open_url(u: &str) -> bool {
+    if !safe_to_open(u) { model::log("[ui] link refused (not a validated https or Teams link)"); return false; }
     let v: Vec<u16> = u.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe { ShellExecuteW(None, w!("open"), PCWSTR(v.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
+    let r = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(v.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    // ShellExecute returns a value above 32 on success
+    let ok = r.0 as isize > 32;
+    if !ok { model::log(&format!("[ui] ShellExecute failed ({})", r.0 as isize)); }
+    ok
 }
 
 struct Gpu { g: Gfx, t: WinTarget }
@@ -341,6 +388,12 @@ struct Win {
     layered: bool,
     visible: bool,
     hidden_at: Instant,
+    /// when a click elsewhere last hid the flyout (bounce guard); None until it happens
+    deact_hide: Option<Instant>,
+    /// layout of the last frame (day, view, search): its size is only valid for it
+    layout_sig: u64,
+    /// frames that failed to draw in a row
+    fails: u32,
     /// wall clock of the last hide (sleep counts); None until the first hide
     hidden_wall: Option<chrono::DateTime<Local>>,
     last_frame: Instant,
@@ -362,7 +415,7 @@ struct Win {
 
 impl Win {
     fn new(hwnd: HWND, dpi: u32, want_gpu: bool) -> Win {
-        Win { hwnd, dpi, gpu: None, want_gpu, anchor: None, layered: std::env::var("FCR_IMMEDIATE").is_err(), visible: false, hidden_at: Instant::now(), hidden_wall: None, last_frame: Instant::now(),
+        Win { hwnd, dpi, gpu: None, want_gpu, anchor: None, layered: std::env::var("FCR_IMMEDIATE").is_err(), visible: false, hidden_at: Instant::now(), deact_hide: None, layout_sig: 0, fails: 0, hidden_wall: None, last_frame: Instant::now(),
             mouse: (-1.0, -1.0), hits: vec![], base_hits: vec![], content_hits: vec![], base_key: 0, content_key: 0, s0: 0.0, win_h: 0.0, top: 0.0, content_h: 0.0, view_h: 0.0,
             dirty: true, animating: false, immediate_last: false }
     }
@@ -392,33 +445,60 @@ impl Win {
     }
 }
 
-fn place(hwnd: HWND, app: &App, offscreen: bool, anchor: Option<(i32, i32)>) -> u32 {
+/// Scroll target kept inside the body; a body not laid out yet (0 high) leaves it alone, so the
+/// first frame of a reopen never snaps the current hour back to midnight
+fn clamp_target(target: f32, content_h: f32, view_h: f32) -> f32 {
+    if content_h <= 0.0 { return target.max(0.0); }
+    target.clamp(0.0, (content_h - view_h).max(0.0))
+}
+
+/// Places the window for a show and sets its size: the monitor it lands on is chosen first
+/// (pinned: the saved place; else the click point or the cursor), its DPI gives the pixel
+/// size, and the size never exceeds that monitor's work area (460x760 DIP is 1140 px high at
+/// 150 %, more than a 1080p work area). Offscreen runs keep the full size.
+fn place(hwnd: HWND, app: &mut App, offscreen: bool, anchor: Option<(i32, i32)>) -> u32 {
     unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let refp = anchor.map(|(x, y)| POINT { x, y }).unwrap_or(pt);
-        let mon = MonitorFromPoint(refp, MONITOR_DEFAULTTOPRIMARY);
+        let saved = if app.pinned { app.st.detached_left.zip(app.st.detached_top) } else { None };
+        let refp = match (saved, anchor) { (Some((x, y)), _) | (None, Some((x, y))) => POINT { x, y }, _ => pt };
+        let mon = MonitorFromPoint(refp, if saved.is_some() { MONITOR_DEFAULTTONEAREST } else { MONITOR_DEFAULTTOPRIMARY });
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let k = dx as f32 / 96.0;
-        let (w, h) = ((app.w * k).round() as i32, (app.h * k).round() as i32);
-        let saved = if app.pinned { app.st.detached_left.zip(app.st.detached_top) } else { None };
-        let (x, y) = if offscreen {
-            (GetSystemMetrics(SM_XVIRTUALSCREEN) - w - 200, GetSystemMetrics(SM_YVIRTUALSCREEN))
+        let want = (app.st.window_width.unwrap_or(460) as f32, app.st.window_height.unwrap_or(760) as f32);
+        let (w, h) = ((want.0 * k).round() as i32, (want.1 * k).round() as i32);
+        let r = |r: RECT| (r.left, r.top, r.right, r.bottom);
+        let gap = (10.0 * k).round() as i32;
+        let (x, y, w2, h2) = if offscreen {
+            (GetSystemMetrics(SM_XVIRTUALSCREEN) - w - 200, GetSystemMetrics(SM_YVIRTUALSCREEN), w, h)
         } else if let Some((sx, sy)) = saved {
-            let smon = MonitorFromPoint(POINT { x: sx, y: sy }, MONITOR_DEFAULTTONEAREST);
-            let mut smi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(smon, &mut smi);
-            clamp_to_work((sx, sy), (w, h), (smi.rcWork.left, smi.rcWork.top, smi.rcWork.right, smi.rcWork.bottom))
+            let (fw, fh) = fit_size((w, h), r(mi.rcWork), 0);
+            let (x, y) = clamp_to_work((sx, sy), (fw, fh), r(mi.rcWork));
+            (x, y, fw, fh)
         } else {
-            let r = |r: RECT| (r.left, r.top, r.right, r.bottom);
-            flyout_pos(anchor, r(mi.rcWork), r(mi.rcMonitor), (w, h), (10.0 * k).round() as i32)
+            place_rect(anchor, r(mi.rcWork), r(mi.rcMonitor), (w, h), gap)
         };
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        // the layout follows the pixels actually given (DIPs)
+        app.w = if w2 == w { want.0 } else { w2 as f32 / k };
+        app.h = if h2 == h { want.1 } else { h2 as f32 / k };
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w2, h2, SWP_NOACTIVATE);
         dx
     }
+}
+
+/// size capped to the work area minus the gap on both sides
+fn fit_size((w, h): (i32, i32), (wl, wt, wr, wb): (i32, i32, i32, i32), gap: i32) -> (i32, i32) {
+    (w.min((wr - wl - 2 * gap).max(1)), h.min((wb - wt - 2 * gap).max(1)))
+}
+
+/// Window rect for a show: position next to the taskbar (size as asked)
+fn place_rect(anchor: Option<(i32, i32)>, work: (i32, i32, i32, i32), mon: (i32, i32, i32, i32), size: (i32, i32), gap: i32) -> (i32, i32, i32, i32) {
+    let (w, h) = fit_size(size, work, gap);
+    let (x, y) = flyout_pos(anchor, work, mon, (w, h), gap);
+    (x, y, w, h)
 }
 
 /// v1.3 FlyoutWindow.PositionWindow: next to the taskbar on whichever edge it sits, centred on
@@ -465,8 +545,9 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
     let t0 = Instant::now();
     let dt = w.last_frame.elapsed().as_secs_f32().min(0.05);
     w.last_frame = Instant::now();
-    let max = (w.content_h - w.view_h).max(0.0);
-    app.scroll_target = app.scroll_target.clamp(0.0, max);
+    // the last frame's size only counts for the same layout (day, view, search)
+    let sig = app.layout_sig();
+    if sig == w.layout_sig { app.scroll_target = clamp_target(app.scroll_target, w.content_h, w.view_h); }
     let diff = app.scroll_target - app.scroll;
     let scrolling = diff.abs() > 0.3;
     app.scroll = if scrolling { app.scroll + diff * (1.0 - (-dt * 16.0).exp()) } else { app.scroll_target };
@@ -475,14 +556,15 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
     let (g, t) = (&gp.g, &mut gp.t);
     let dpi = w.dpi as f32;
     let mut animating = scrolling;
+    let mut drawn_ok = true;
     if !w.layered || app.overlay_active() {
         // one immediate pass (sheet, popover, toast are modal and short)
         let mut f = Frame::new(w.mouse);
-        let _ = g.bind_swap(t, dpi);
+        drawn_ok &= g.bind_swap(t, dpi).is_ok();
         g.begin();
         app.draw(g, &mut f);
-        if g.end().is_err() { g.unbind(); }
-        unsafe { let _ = t.swap.Present(1, DXGI_PRESENT(0)); }
+        if g.end().is_err() { g.unbind(); drawn_ok = false; }
+        unsafe { drawn_ok &= t.swap.Present(1, DXGI_PRESENT(0)).is_ok(); }
         if !w.immediate_last { g.hide_layers(t); }
         w.immediate_last = true;
         w.hits = f.hits;
@@ -497,11 +579,11 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
         let bk = app.base_key(bh);
         if bk != w.base_key || w.immediate_last {
             let mut f = Frame::new(w.mouse);
-            let _ = g.bind_swap(t, dpi);
+            drawn_ok &= g.bind_swap(t, dpi).is_ok();
             g.begin();
             let (top, bottom, ch) = app.draw_base(g, &mut f);
-            if g.end().is_err() { g.unbind(); }
-            unsafe { let _ = t.swap.Present(1, DXGI_PRESENT(0)); }
+            if g.end().is_err() { g.unbind(); drawn_ok = false; }
+            unsafe { drawn_ok &= t.swap.Present(1, DXGI_PRESENT(0)).is_ok(); }
             w.base_hits = f.hits;
             w.top = top;
             w.view_h = bottom - top;
@@ -519,7 +601,7 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
         if ck != w.content_key {
             let mut f = Frame::new(cm);
             let (wp, hp) = ((app.w * dpi / 96.0).round() as u32, (wh * dpi / 96.0).round() as u32);
-            let _ = g.draw_content_surface(t, wp, hp, dpi, &mut |g| { app.draw_content(g, &mut f, s0, wh); });
+            drawn_ok &= g.draw_content_surface(t, wp, hp, dpi, &mut |g| { app.draw_content(g, &mut f, s0, wh); }).is_ok();
             w.content_hits = f.hits;
             w.content_key = ck;
             w.s0 = s0;
@@ -527,7 +609,7 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
         }
         let th = app.th();
         let thumb = ui::App::thumb(app.w, w.top, w.view_h, w.content_h, app.scroll);
-        let _ = g.set_layers(t, dpi, w.top, w.view_h, app.scroll - w.s0, thumb, th.border_strong);
+        drawn_ok &= g.set_layers(t, dpi, w.top, w.view_h, app.scroll - w.s0, thumb, th.border_strong).is_ok();
         if !w.immediate_last && scrolling { unsafe { let _ = DwmFlush(); } }
         w.immediate_last = false;
         // hits: chrome + content moved to the screen and clipped to the viewport
@@ -544,6 +626,17 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
     w.gpu = Some(gp);
     w.animating = animating;
     w.dirty = false;
+    // now the size of this layout is known: a target past its end is brought back next frame
+    w.layout_sig = sig;
+    if app.scroll_target > (w.content_h - w.view_h).max(0.0) + 0.5 && w.content_h > 0.0 { w.dirty = true; }
+    // a failed draw is not cached as a good frame: the keys go, the next frame redraws, and a
+    // device that keeps failing is rebuilt (3 tries, then the next event tries again)
+    if !drawn_ok {
+        w.base_key = 0; w.content_key = 0;
+        w.fails += 1;
+        if w.fails <= 3 { w.dirty = true; if w.fails == 3 { w.release_gpu(); } }
+        model::log("[ui] frame not drawn (graphics error): retried");
+    } else { w.fails = 0; }
     let hand = w.hits.iter().rev().find(|(r, _)| r.has(w.mouse.0, w.mouse.1)).map(|(_, a)| !matches!(a, Act::CloseOverlay | Act::Swallow)).unwrap_or(false);
     HAND.with(|h| h.set(hand));
     cpu
@@ -551,17 +644,20 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
 
 fn show(w: &mut Win, app: &mut App, activate: bool, offscreen: bool) {
+    let size0 = (app.w, app.h);
     let dpi = place(w.hwnd, app, offscreen, w.anchor.take());
-    if dpi != w.dpi {
+    if dpi != w.dpi || size0 != (app.w, app.h) {
         w.dpi = dpi;
         if let Some(gp) = w.gpu.as_mut() { gp.g.unbind(); let _ = gp.g.resize(&mut gp.t, (app.w * dpi as f32 / 96.0).round() as u32, (app.h * dpi as f32 / 96.0).round() as u32); }
         w.base_key = 0; w.content_key = 0;
     }
-    // first show, offscreen runs: as before. A real reopen: back on today at the current hour
-    // after REOPEN_GRACE_S hidden or a date change; a quick click-away and back keeps everything.
+    // offscreen runs (snapshots, benches, self-tests) keep their overrides. A real show: the
+    // first one (a --background start may be days old) and a reopen after REOPEN_GRACE_S hidden
+    // or a date change come back on today at the current hour; a quick click-away and back keeps
+    // everything.
     let hidden = w.hidden_wall.take();
-    if offscreen || hidden.is_none() { app.initial_scroll(); }
-    else if ui::reopen_is_fresh(hidden, Local::now()) { app.reopen_fresh(); }
+    if offscreen { app.initial_scroll(); }
+    else if hidden.is_none() || ui::reopen_is_fresh(hidden, Local::now()) { app.reopen_fresh(); }
     w.last_frame = Instant::now();
     render(w, app);
     unsafe {
@@ -570,6 +666,9 @@ fn show(w: &mut Win, app: &mut App, activate: bool, offscreen: bool) {
     }
     w.visible = true;
 }
+/// A launch that lands right after a click-away hide is the same click (no bounce)
+fn show_is_bounce(w: &Win, from_click: bool) -> bool { !w.visible && from_click && w.deact_hide.map(|t| t.elapsed().as_millis() < 600).unwrap_or(false) }
+
 fn hide(w: &mut Win) {
     unsafe { let _ = ShowWindow(w.hwnd, SW_HIDE); }
     w.visible = false;
@@ -592,9 +691,14 @@ fn wz(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect(
 
 fn main() {
     let o = opts();
+    // diagnostic modes read the settings but never write them (a first-run import included)
+    if o.selftest.is_some() || o.bench.is_some() || o.snapshot.is_some() || o.dump.is_some() { model::NO_SAVE.store(true, std::sync::atomic::Ordering::SeqCst); }
     if let Some(out) = o.dump.clone() { dump_layout(&o, &out); return; }
     { let a: Vec<String> = std::env::args().collect(); if let Some(i) = a.iter().position(|x| x == "--ics-dump") { ics_dump(&a[i + 1..]); return; }
       if let Some(i) = a.iter().position(|x| x == "--ics-probe") { ics_probe(&a[i + 1], &a[i + 2]); return; } }
+    // the UI thread's apartment, explicit and held for the whole run: toasts (WinRT), WIC and
+    // shell links all run on it
+    let _com = util::Com::sta();
     if let Some(sw) = o.switch.clone() { switch(&sw == "--takeover", o.dry); return; }
     if let Some(out) = o.recovery.clone() { test_recovery(&out); return; }
     unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
@@ -677,7 +781,8 @@ fn main() {
         model::log(&format!("[ui] hotkey {} {}", st.rust_hotkey, if hk_ok { "registered" } else { "FAILED (already taken by another app)" }));
         let mut tip_now = String::new();
         set_tip(&mut nid, &app, &mut tip_now, false);
-        if !offscreen { let _ = Shell_NotifyIconW(NIM_ADD, &nid); taskbar::refresh_async(); }
+        let mut tray_ok = offscreen || Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        if !offscreen { if !tray_ok { model::log("[ui] tray icon not added yet: retried every second"); } taskbar::refresh_async(); }
         SetTimer(Some(hwnd), 4, 1000, None);
         SetTimer(Some(hwnd), 1, 30_000, None);
         SetTimer(Some(hwnd), 2, st.sync_interval_minutes.max(1) * 60_000, None);
@@ -743,7 +848,7 @@ fn main() {
                     Ev::Wheel(d) => { if app.detail.is_none() && !app.slots_open { app.scroll_target -= d / 120.0 * 100.0; } }
                     Ev::Char(c) => {
                         if app.capturing_hotkey { }
-                        else if let (cap, Some(fs)) = (if app.focus == ui::Field::IcsUrl { 4096 } else { 160 }, field_mut(&mut app)) { if c >= 32 { if let Some(ch) = char::from_u32(c as u32) { if fs.chars().count() < cap { fs.push(ch); } } } }
+                        else if let (cap, Some(fs)) = (field_cap(app.focus), field_mut(&mut app)) { if c >= 32 { if let Some(ch) = char::from_u32(c as u32) { if fs.chars().count() < cap { fs.push(ch); } } } }
                         else if app.search_focus && c >= 32 { if let Some(ch) = char::from_u32(c as u32) { app.query.push(ch); app.scroll = 0.0; app.scroll_target = 0.0; } }
                     }
                     Ev::Key(vk) => {
@@ -756,9 +861,9 @@ fn main() {
                             if is_key && (ctrl || alt) {
                                 let name = if (0x70..=0x87).contains(&vk) { format!("F{}", vk - 0x6F) } else { (vk as u8 as char).to_string() };
                                 let combo = [(ctrl, "Ctrl"), (alt, "Alt"), (shift, "Shift")].iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join("+") + "+" + &name;
-                                let ok = rebind_hotkey(hwnd, &combo);
+                                let ok = combo == app.st.rust_hotkey || rebind_hotkey(hwnd, &combo);
                                 if ok { app.st.rust_hotkey = combo.clone(); let _ = model::save_settings(&app.st); app.toast(&i18n::Tr::fill(app.tr.s.shortcut_saved, &combo)); }
-                                else { let m = app.tr.s.shortcut_conflict; app.toast(m); let _ = rebind_hotkey(hwnd, &app.st.rust_hotkey); }
+                                else { let m = app.tr.s.shortcut_conflict; app.toast(m); }
                                 app.capturing_hotkey = false;
                             }
                             continue;
@@ -768,7 +873,7 @@ fn main() {
                                 VK_BACK => { if let Some(fs) = field_mut(&mut app) { fs.pop(); } continue; }
                                 VK_TAB => { app.focus = if app.focus == ui::Field::IcsUrl { ui::Field::IcsName } else { ui::Field::IcsUrl }; continue; }
                                 VK_RETURN => { handle(Act::IcsSubmit, &mut app, &mut win, &worker); continue; }
-                                _ if ctrl && vk == 'V' as u32 => { if let (Some(t), Some(fs)) = (paste_text(hwnd), field_mut(&mut app)) { fs.push_str(t.trim()); } continue; }
+                                _ if ctrl && vk == 'V' as u32 => { paste_into(&mut app, hwnd); continue; }
                                 _ => {}
                             }
                         }
@@ -782,7 +887,7 @@ fn main() {
                                     if let Some(fs) = field_mut(&mut app) { if let Some(v) = parse_hm(fs) { let n = (v as i32 + step).clamp(0, 23 * 60 + 45) as u32; *fs = format!("{:02}:{:02}", n / 60, n % 60); } }
                                     continue;
                                 }
-                                _ if ctrl && vk == 'V' as u32 => { if let (Some(t), Some(fs)) = (paste_text(hwnd), field_mut(&mut app)) { fs.push_str(t.trim()); } continue; }
+                                _ if ctrl && vk == 'V' as u32 => { paste_into(&mut app, hwnd); continue; }
                                 _ => {}
                             }
                         }
@@ -806,7 +911,7 @@ fn main() {
                             _ => {}
                         }
                     }
-                    Ev::Deactivate => { if !offscreen && !app.pinned && win.visible && app.pop != ui::Pop::Create && app.pop != ui::Pop::Ics { app.detail = None; app.slots_open = false; app.pop = ui::Pop::None; app.menu = 0; app.search_focus = false; app.capturing_hotkey = false; hide_and_trim(&mut win); } }
+                    Ev::Deactivate => { if !offscreen && !app.pinned && win.visible && app.pop != ui::Pop::Create && app.pop != ui::Pop::Ics { app.detail = None; app.slots_open = false; app.pop = ui::Pop::None; app.menu = 0; app.search_focus = false; app.capturing_hotkey = false; hide_and_trim(&mut win); win.deact_hide = Some(Instant::now()); } }
                     Ev::Tray(m) => {
                         if m == WM_LBUTTONUP {
                             if win.visible { hide_and_trim(&mut win); } else if win.hidden_at.elapsed().as_millis() > 300 {
@@ -832,7 +937,7 @@ fn main() {
                         // taskbar first deactivates (and hides) the flyout, then the new launch
                         // arrives: ignore it when it lands right after that hide (no bounce).
                         if win.visible && !app.pinned { hide_and_trim(&mut win); }
-                        else if !win.visible && at.is_some() && win.hidden_at.elapsed().as_millis() < 600 {}
+                        else if show_is_bounce(&win, at.is_some()) {}
                         else {
                             if let Some(a) = at { remember_anchor(&mut app, a); }
                             win.anchor = at.or(app.st.last_anchor);
@@ -852,6 +957,7 @@ fn main() {
                     }
                     Ev::Timer(id) => {
                         if id == 4 && quit_at.map(|q| Instant::now() > q).unwrap_or(false) { break 'outer; }
+                        if id == 4 && !tray_ok { nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; tray_ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool(); if tray_ok { model::log("[ui] tray icon added"); } }
                         if id == 4 && !win.visible && win.gpu.is_some() && win.hidden_at.elapsed().as_secs() >= RELEASE_AFTER_S { win.release_gpu(); model::log("[ui] hidden 60 s: graphics released"); }
                         if id == 2 { request_sync(&mut app, &worker, mcp::Trigger::Timer, &mut queued); }
                         if id == 1 { set_tip(&mut nid, &app, &mut tip_now, !offscreen); }
@@ -868,8 +974,8 @@ fn main() {
                                     app.sync_failed = false;
                                     app.set_cache(*c);
                                     app.source = "FlashCal-Rust";
-                                    if std::mem::take(&mut startup_sync) { request_sync(&mut app, &worker, mcp::Trigger::AfterStartupSync, &mut queued); }
-                                    if let Some(full) = queued.take() { send_sync(&mut app, &worker, full); }
+                                    let after = if std::mem::take(&mut startup_sync) { mcp::plan(mcp::Trigger::AfterStartupSync, &sync_state(&app), chrono::Utc::now().timestamp()) } else { None };
+                                    for full in next_syncs(after, queued.take()) { send_sync(&mut app, &worker, full); }
                                     set_tip(&mut nid, &app, &mut tip_now, !offscreen);
                                 }
                                 mcp::Msg::IcsAdded(r) => {
@@ -889,6 +995,7 @@ fn main() {
                                     app.sync_failed = true;
                                     app.cache.last_error = Some(app.tr.s.no_source_notice.to_string());
                                     startup_sync = false;
+                                    queued = None;
                                 }
                                 mcp::Msg::Failed(e) => {
                                     app.syncing = false;
@@ -903,14 +1010,13 @@ fn main() {
                                         Ok(ev) => {
                                             app.cache.events.push(*ev);
                                             app.cache.finalize();
-                                            let _ = model::save_cache(&app.cache);
                                             app.refresh_visible();
                                             app.pop = ui::Pop::None;
                                             app.focus = ui::Field::None;
                                             let m = app.tr.s.created_ok; app.toast(m);
                                             request_sync(&mut app, &worker, mcp::Trigger::Manual, &mut queued);
                                         }
-                                        Err(e) => { app.form.error = Some(e.chars().take(90).collect()); }
+                                        Err(_) => { app.form.error = Some(app.tr.x.workiq_failed.into()); }
                                     }
                                 }
                                 mcp::Msg::Links(found, asked) => {
@@ -927,27 +1033,42 @@ fn main() {
                                         }
                                         app.refresh_visible();
                                         let msg = app.tr.rsvp_sent; app.toast(msg);
-                                    } else if let Err(e) = r { app.toast(&e.chars().take(60).collect::<String>()); }
+                                    } else { let m = app.tr.x.workiq_failed; app.toast(m); }
                                 }
                             }
                         }
                     }
                     Ev::Dpi(d) => {
+                        if let Some(r) = DPI_RECT.with(|c| c.take()) {
+                            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
                         win.dpi = d;
                         let k = d as f32 / 96.0;
                         if let Some(gp) = win.gpu.as_mut() { gp.g.unbind(); let _ = gp.g.resize(&mut gp.t, (app.w * k).round() as u32, (app.h * k).round() as u32); }
                         win.base_key = 0; win.content_key = 0;
                     }
-                    Ev::Theme => { if app.st.theme == "system" { let d = system_dark(); if d != app.dark { app.dark = d; apply_backdrop(hwnd, d, app.mica); } } }
+                    Ev::Theme => { if follows_system(&app.st.theme) { let d = system_dark(); if d != app.dark { app.dark = d; apply_backdrop(hwnd, d, app.mica); } } }
                     Ev::Close => break 'outer,
+                    Ev::TaskbarCreated => {
+                        // Explorer restarted: its notification area has no icon of ours any more
+                        if !offscreen {
+                            nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+                            tray_ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                            model::log(&format!("[ui] taskbar re-created: tray icon {}", if tray_ok { "added again" } else { "not added yet" }));
+                            taskbar::invalidate();
+                            taskbar::refresh_async();
+                        }
+                    }
                 }
             }
+            CAPTURING.with(|c| c.set(app.capturing_hotkey));
             if app.search_focus { SetTimer(Some(hwnd), 3, 530, None); }
             if win.visible && (win.dirty || win.animating) { render(&mut win, &mut app); }
             else if QUEUE.with(|q| q.borrow().is_empty()) { let _ = WaitMessage(); }
         }
         let _ = worker.send(mcp::Cmd::Quit);
         if !offscreen { let _ = Shell_NotifyIconW(NIM_DELETE, &nid); }
+        if !nid.hIcon.is_invalid() { let _ = DestroyIcon(nid.hIcon); }
         let (pm, _) = mem_mb();
         model::log(&format!("[ui] exit, private {:.1} MB", pm));
         let _ = DestroyWindow(hwnd);
@@ -956,7 +1077,7 @@ fn main() {
 
 /// Tray tooltip, refreshed every 30 s and after each sync (v1.3 TrayTooltipFormatter)
 unsafe fn set_tip(nid: &mut NOTIFYICONDATAW, app: &App, cur: &mut String, live: bool) {
-    let t = tip::format(&app.cache.events, &app.st.enabled_calendar_ids, chrono::Utc::now().timestamp(), &Local, &app.tr.lang);
+    let t = tip::format(&app.cache.events, &layout::enabled_ids(&app.st, &app.cache.calendars), chrono::Utc::now().timestamp(), &Local, &app.tr.lang);
     if t == *cur { return; }
     *cur = t;
     let w = wide(cur);
@@ -979,6 +1100,11 @@ fn request_sync(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>, t: mc
     let Some(full) = mcp::plan(t, &sync_state(app), chrono::Utc::now().timestamp()) else { return };
     if app.syncing { if full || t == mcp::Trigger::CalendarsChanged { *queued = Some(queued.unwrap_or(false) || full); } return; }
     send_sync(app, worker, full);
+}
+
+/// Syncs to start once one finished: the startup follow-up and what waited in the queue
+fn next_syncs(after_startup: Option<bool>, queued: Option<bool>) -> Vec<bool> {
+    match (after_startup, queued) { (None, None) => vec![], (a, q) => vec![a.unwrap_or(false) || q.unwrap_or(false)] }
 }
 
 fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender<mcp::Cmd>) {
@@ -1016,7 +1142,6 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
                 let (id, col) = (fd.id.clone(), fd.color_preset.clone());
                 for c in app.cache.calendars.iter_mut().filter(|c| c.id == id) { c.color_token = Some(col.clone()); }
                 for e in app.cache.events.iter_mut().filter(|e| e.calendar_id.as_deref() == Some(id.as_str())) { e.color_preset = Some(col.clone()); }
-                let _ = model::save_cache(&app.cache);
                 settings_changed(app, worker);
             }
         }
@@ -1028,7 +1153,7 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
                 app.cache.events.retain(|e| e.calendar_id.as_deref() != Some(fd.id.as_str()));
                 app.cache.feed_errors.remove(&fd.id);
                 feeds::forget(&fd.id);
-                let _ = model::save_cache(&app.cache);
+                // the worker drops them from its cache and saves it when it gets the settings
                 settings_changed(app, worker);
                 app.ics.hosts.retain(|(id, _)| *id != fd.id);
                 let m = app.tr.s.ics_removed; app.toast(m);
@@ -1042,7 +1167,7 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
             let _ = worker.send(mcp::Cmd::AddIcs(app.ics.url.trim().to_string(), app.ics.name.trim().to_string(), app.ics.color.clone()));
         }
         Act::CheckUpdate => { if !app.update_busy { app.update_busy = true; let _ = worker.send(mcp::Cmd::CheckUpdate); } }
-        Act::OpenRelease => { if let Some(Ok(u)) = &app.update { if let Some(url) = u.url.as_deref().and_then(update::sanitize_release_url) { open_url(&url); } } }
+        Act::OpenRelease => { if let Some(Ok(u)) = &app.update { if let Some(url) = u.url.as_deref().and_then(update::sanitize_release_url) { let _ = open_url(&url); } } }
         Act::SetTheme(k) => {
             app.st.theme = ["auto", "dark", "light"][k as usize].into();
             app.dark = resolve_dark(&app.st.theme);
@@ -1067,7 +1192,7 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
         Act::ToggleAllDay => app.form.all_day = !app.form.all_day,
         Act::ToggleTeams => app.form.teams = !app.form.teams,
         Act::CreateDate => { app.month_view = app.form.date; app.month_for_create = true; app.pop = ui::Pop::Month; app.pop_t0 = Instant::now() - std::time::Duration::from_millis(400); }
-        Act::MoreInOutlook => { open_url("https://outlook.office.com/calendar/deeplink/compose"); }
+        Act::MoreInOutlook => { let _ = open_url("https://outlook.office.com/calendar/deeplink/compose"); }
         Act::Create => submit_create(app, worker),
         Act::Refresh => { app.want_sync = Some(mcp::Trigger::Manual); }
         Act::Pin => {
@@ -1087,7 +1212,8 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
         Act::WeekPrev => { let d = app.sel - chrono::Duration::days(7); app.select(d); }
         Act::WeekNext => { let d = app.sel + chrono::Duration::days(7); app.select(d); }
         Act::SelectDay(d) => { app.view = View::Day; app.select(d); }
-        Act::Open(i) => {
+        Act::Open(k) => {
+            let Some(i) = app.find(&k) else { return };
             app.slots_open = false; app.detail = Some(i); app.detail_t0 = Instant::now();
             // no link from Outlook: the worker reads the invitation (once, then from links.json)
             let e = &app.cache.events[i];
@@ -1096,34 +1222,43 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
                 let _ = worker.send(mcp::Cmd::FindLink(e.id.clone()));
             }
         }
-        Act::Join(i) => {
-            let e = &app.cache.events[i];
-            if let Some(u) = e.teams_deep_link.as_deref().or(e.join_url.as_deref()) { open_url(u); }
-            if !app.pinned { app.detail = None; hide(win); }
+        Act::Join(k) => {
+            let Some(i) = app.find(&k) else { return };
+            let ok = links::join_target(&app.cache.events[i]).map(|u| open_url(&u)).unwrap_or(false);
+            if !ok { let m = app.tr.x.open_failed; app.toast(m); }
+            else if !app.pinned { app.detail = None; hide(win); }
         }
         Act::CloseOverlay => {
             if app.menu != 0 { app.menu = 0; }
             else if app.month_for_create { app.month_for_create = false; app.pop = ui::Pop::Create; }
             else { app.detail = None; app.slots_open = false; app.pop = ui::Pop::None; app.focus = ui::Field::None; app.capturing_hotkey = false; }
         }
-        Act::Chat(i) => {
-            if let Some(u) = app.cache.events[i].join_url.as_deref().and_then(ics::teams_chat_link) { open_url(&u); }
-            if !app.pinned { app.detail = None; hide(win); }
+        Act::Chat(k) => {
+            let Some(i) = app.find(&k) else { return };
+            let ok = app.cache.events[i].join_url.as_deref().and_then(ics::teams_chat_link).map(|u| open_url(&u)).unwrap_or(false);
+            if !ok { let m = app.tr.x.open_failed; app.toast(m); }
+            else if !app.pinned { app.detail = None; hide(win); }
         }
-        Act::CopyLink(i) => { if let Some(u) = app.cache.events[i].join_url.clone() { copy_text(win.hwnd, &u); let m = app.tr.link_copied; app.toast(m); } }
-        Act::OpenWeb(i) => { if let Some(u) = app.cache.events[i].web_link.clone() { open_url(&u); } }
-        Act::Rsvp(i, verb) => { let id = app.cache.events[i].id.clone(); let _ = worker.send(mcp::Cmd::Rsvp(id, verb.to_string())); }
+        Act::CopyLink(k) => {
+            let Some(i) = app.find(&k) else { return };
+            if let Some(u) = app.cache.events[i].join_url.clone() { let m = if copy_text(win.hwnd, &u) { app.tr.link_copied } else { app.tr.x.copy_failed }; app.toast(m); }
+        }
+        Act::OpenWeb(k) => {
+            let Some(i) = app.find(&k) else { return };
+            if let Some(u) = app.cache.events[i].web_link.clone() { if !open_url(&u) { let m = app.tr.x.open_failed; app.toast(m); } }
+        }
+        Act::Rsvp(k, verb) => { let Some(i) = app.find(&k) else { return }; let id = app.cache.events[i].id.clone(); let _ = worker.send(mcp::Cmd::Rsvp(id, verb.to_string())); }
         Act::WorkStart => { app.st.workday_start_hour = if app.st.workday_start_hour >= 10 { 7 } else { app.st.workday_start_hour + 1 }; }
         Act::WorkEnd => { app.st.workday_end_hour = if app.st.workday_end_hour >= 20 { 16 } else { app.st.workday_end_hour + 1 }; }
         Act::SlotDay => app.slot_week = false,
         Act::SlotWeek => app.slot_week = true,
         Act::CopySlots => {
             let text = app.slots_copy_text();
-            copy_text(win.hwnd, &text);
-            let m = app.tr.slots_copied; app.toast(m);
-            app.slots_open = false;
+            let ok = copy_text(win.hwnd, &text);
+            let m = if ok { app.tr.slots_copied } else { app.tr.x.copy_failed }; app.toast(m);
+            if ok { app.slots_open = false; }
         }
-        Act::OpenOutlook => open_url("https://outlook.office.com/calendar/view/day"),
+        Act::OpenOutlook => { let _ = open_url("https://outlook.office.com/calendar/view/day"); }
         Act::Swallow => {}
         Act::ToggleBackdrop => { app.st.backdrop = !app.st.backdrop; if !app.st.backdrop { if let Some(gp) = win.gpu.as_ref() { gp.g.drop_backdrop(); } } let _ = model::save_settings(&app.st); }
     }
@@ -1153,7 +1288,6 @@ fn ics_added(app: &mut App, (cfg, evs, cal): mcp::IcsAdded) {
     app.cache.calendars.push(cal);
     app.cache.events.extend(evs);
     app.cache.finalize();
-    let _ = model::save_cache(&app.cache);
     app.ics.url.clear();
     app.ics.name.clear();
     app.ics.error = None;
@@ -1240,7 +1374,7 @@ fn check_reminders(app: &App, notified: &mut std::collections::HashSet<String>, 
         if !notified.insert(format!("{}|{}", e.id, e.s)) { continue; }
         let tl = format!("{} - {}", layout::hm(e.start_local()), layout::hm(e.end_local()));
         let sub = match e.location.as_deref().filter(|l| !l.is_empty()) { Some(l) => format!("{tl} | {l}"), None => tl.clone() };
-        let url = e.teams_deep_link.clone().or(e.join_url.clone()).filter(|u| u.starts_with("https://") || u.starts_with("msteams:"));
+        let url = links::join_target(e).filter(|u| safe_to_open(u));
         let label = match e.join_url.as_deref() {
             Some(u) if u.contains("teams.") => app.tr.s.join_teams,
             Some(u) if u.contains("meet.google") => app.tr.s.join_meet,
@@ -1279,6 +1413,8 @@ fn run_bench(win: &mut Win, app: &mut App, out: &str, t_main: f64, t_data: f64, 
     show(win, app, false, true);
     unsafe { let _ = DwmFlush(); }
     let t_first = since_process_start_ms();
+    // the renderer actually created (a GPU request can fall back to WARP)
+    let renderer = win.gpu.as_ref().map(|g| if g.g.warp { "warp" } else { "gpu" }).unwrap_or("none");
     let (priv_first, ws_first) = mem_mb();
     pump(2000);
     let (priv_idle, ws_idle) = mem_mb();
@@ -1355,7 +1491,7 @@ fn run_bench(win: &mut Win, app: &mut App, out: &str, t_main: f64, t_data: f64, 
     let exe_mb = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len() as f64 / 1048576.0).unwrap_or(0.0);
     let res = serde_json::json!({
         "exeMB": r2(exe_mb),
-        "renderer": if win.want_gpu { "gpu" } else { "warp" },
+        "renderer": renderer,
         "dpi": win.dpi,
         "events": app.cache.events.len(),
         "dataSource": app.source,
@@ -1456,6 +1592,17 @@ fn dump_layout(o: &Opts, out: &str) {
     let _ = std::fs::write(out, serde_json::to_vec_pretty(&res).unwrap());
 }
 
+/// characters a field takes (typing and pasting alike)
+fn field_cap(f: ui::Field) -> usize { if f == ui::Field::IcsUrl { 4096 } else { 160 } }
+
+fn paste_into(app: &mut App, hwnd: HWND) {
+    let cap = field_cap(app.focus);
+    if let (Some(t), Some(fs)) = (paste_text(hwnd), field_mut(app)) {
+        let room = cap.saturating_sub(fs.chars().count());
+        fs.extend(t.trim().chars().filter(|c| !c.is_control()).take(room));
+    }
+}
+
 fn field_mut(app: &mut App) -> Option<&mut String> {
     if app.pop == ui::Pop::Ics {
         return match app.focus { ui::Field::IcsUrl => Some(&mut app.ics.url), ui::Field::IcsName => Some(&mut app.ics.name), _ => None };
@@ -1472,14 +1619,26 @@ fn field_mut(app: &mut App) -> Option<&mut String> {
     }
 }
 
+/// id of the registered global shortcut (1 or 2: a new one is registered beside the old one)
+static HOTKEY_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
 fn rebind_hotkey(hwnd: HWND, combo: &str) -> bool {
     let Some((m, vk)) = parse_hotkey(combo) else { return false };
-    unsafe {
-        let _ = UnregisterHotKey(Some(hwnd), 1);
-        let ok = RegisterHotKey(Some(hwnd), 1, m, vk).is_ok();
-        model::log(&format!("[ui] hotkey {combo} {}", if ok { "registered" } else { "FAILED" }));
-        ok
-    }
+    let active = HOTKEY_ID.load(std::sync::atomic::Ordering::SeqCst);
+    let r = rebind_ids(active, &mut |id| unsafe { RegisterHotKey(Some(hwnd), id, m, vk).is_ok() }, &mut |id| unsafe { let _ = UnregisterHotKey(Some(hwnd), id); });
+    if let Some(id) = r { HOTKEY_ID.store(id, std::sync::atomic::Ordering::SeqCst); }
+    model::log(&format!("[ui] hotkey {combo} {}", if r.is_some() { "registered" } else { "FAILED (the previous one stays)" }));
+    r.is_some()
+}
+
+/// The new combination is registered under the spare id while the old one still works; the
+/// old one goes only once the new one is in. Returns the id now active, None when refused
+/// (the old shortcut is untouched).
+fn rebind_ids(active: i32, register: &mut dyn FnMut(i32) -> bool, unregister: &mut dyn FnMut(i32)) -> Option<i32> {
+    let spare = if active == 1 { 2 } else { 1 };
+    if !register(spare) { return None; }
+    unregister(active);
+    Some(spare)
 }
 
 fn paste_text(hwnd: HWND) -> Option<String> {
@@ -1489,11 +1648,14 @@ fn paste_text(hwnd: HWND) -> Option<String> {
         OpenClipboard(Some(hwnd)).ok()?;
         let h = GetClipboardData(13);
         let out = h.ok().and_then(|h| {
-            let p = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0)) as *const u16;
+            let hg = windows::Win32::Foundation::HGLOBAL(h.0);
+            // bounded by the block size: a clipboard text without its terminator is read to
+            // its end, not past it
+            let units = GlobalSize(hg) / 2;
+            let p = GlobalLock(hg) as *const u16;
             if p.is_null() { return None; }
-            let mut n = 0; while *p.add(n) != 0 { n += 1; }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0));
+            let s = utf16z(std::slice::from_raw_parts(p, units.min(1 << 20)));
+            let _ = GlobalUnlock(hg);
             Some(s)
         });
         let _ = CloseClipboard();
@@ -1535,7 +1697,7 @@ fn run_selftest(win: &mut Win, app: &mut App, out: &str) {
             frame(win, app, 2, &mut renders, &mut empty_hit_frames);
             let ids: Vec<usize> = app.vis.iter().copied().filter(|&i| layout::on_date(&app.cache.events[i], d)).collect();
             for i in ids {
-                handle(Act::Open(i), app, win, &tx); acts += 1;
+                handle(Act::Open(app.ek(i)), app, win, &tx); acts += 1;
                 frame(win, app, 3, &mut renders, &mut empty_hit_frames);
                 handle(Act::CloseOverlay, app, win, &tx); acts += 1;
             }
@@ -1594,26 +1756,27 @@ fn run_selftest(win: &mut Win, app: &mut App, out: &str) {
     // invariants
     checks.push(("every frame produced clickable areas".into(), empty_hit_frames == 0));
     let first = app.cache.events.iter().position(|e| !e.is_all_day);
-    if let Some(i) = first { handle(Act::Open(i), app, win, &tx); frame(win, app, 2, &mut renders, &mut empty_hit_frames); checks.push(("detail sheet exposes its close button".into(), win.hits.iter().any(|(_, a)| matches!(a, Act::CloseOverlay)))); handle(Act::CloseOverlay, app, win, &tx); }
+    if let Some(i) = first { handle(Act::Open(app.ek(i)), app, win, &tx); frame(win, app, 2, &mut renders, &mut empty_hit_frames); checks.push(("detail sheet exposes its close button".into(), win.hits.iter().any(|(_, a)| matches!(a, Act::CloseOverlay)))); handle(Act::CloseOverlay, app, win, &tx); }
     // 2.0.3: the sheet of an event without a link asks the worker for its invitation link and
     // shows "looking for the link" until the answer; the answer puts the Join button there
     if let Some(i) = app.cache.events.iter().position(|e| e.join_url.is_none() && !e.id.is_empty() && !e.is_cancelled && !e.calendar_id.as_deref().unwrap_or("").starts_with(ics::ID_PREFIX)) {
         let _ = rx.try_iter().count();
         let had = app.has_workiq;
         app.has_workiq = true;
-        handle(Act::Open(i), app, win, &tx);
+        handle(Act::Open(app.ek(i)), app, win, &tx);
         let id = app.cache.events[i].id.clone();
         let asked = rx.try_iter().any(|c| matches!(c, mcp::Cmd::FindLink(ref x) if *x == id));
         frame(win, app, 2, &mut renders, &mut empty_hit_frames);
         // the sheet's own buttons only (the banner may show Join for a live meeting)
-        let no_join = !win.hits.iter().any(|(_, a)| matches!(a, Act::Join(k) if *k == i));
+        let key = app.ek(i);
+        let no_join = !win.hits.iter().any(|(_, a)| matches!(a, Act::Join(k) if *k == key));
         checks.push(("sheet without a link asks the worker for the invitation link".into(), asked && app.link_pending.as_deref() == Some(id.as_str()) && no_join));
         let saved = app.cache.events[i].clone();
         links::apply_one(&mut app.cache.events[i], Some("https://teams.microsoft.com/meet/2941234567890?p=AbCdEf123XyZ"));
         app.link_pending = None;
         frame(win, app, 2, &mut renders, &mut empty_hit_frames);
-        let join = win.hits.iter().any(|(_, a)| matches!(a, Act::Join(k) if *k == i));
-        let chat = win.hits.iter().any(|(_, a)| matches!(a, Act::Chat(k) if *k == i));
+        let join = win.hits.iter().any(|(_, a)| matches!(a, Act::Join(k) if *k == key));
+        let chat = win.hits.iter().any(|(_, a)| matches!(a, Act::Chat(k) if *k == key));
         checks.push(("a link found in the invitation shows Join, and no Chat without a thread id".into(), join && !chat));
         app.cache.events[i] = saved;
         app.has_workiq = had;
@@ -1695,13 +1858,11 @@ fn emulated() -> bool {
     unsafe { IsWow64Process2(GetCurrentProcess(), &mut pm, Some(&mut nm)).is_ok() && nm == windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64 }
 }
 
+/// Compacts the process's default heap only: the other heaps belong to WARP, UI Automation or
+/// the system and can be destroyed on another thread between enumeration and use
 fn compact_heaps() {
-    use windows::Win32::System::Memory::{GetProcessHeaps, HeapCompact, HEAP_FLAGS};
-    unsafe {
-        let mut hs = vec![windows::Win32::Foundation::HANDLE::default(); 64];
-        let n = GetProcessHeaps(&mut hs) as usize;
-        for h in hs.iter().take(n.min(64)) { let _ = HeapCompact(*h, HEAP_FLAGS(0)); }
-    }
+    use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+    unsafe { if let Ok(h) = GetProcessHeap() { let _ = HeapCompact(h, HEAP_FLAGS(0)); } }
 }
 
 /// --takeover: FlashCal 2 replaces v1.3 on a PC where 1.3 stays installed (the public upgrade is
@@ -1752,27 +1913,39 @@ fn switch(takeover: bool, dry: bool) {
         if !left.is_empty() { model::log(&format!("[switch] {} FlashCal 2 process(es) still running after 5 s: stopped", left.len())); kill_pids_and_workiq(&left); std::thread::sleep(std::time::Duration::from_millis(300)); }
     };
     let mut st = model::load_settings();
+    // stops before any change, with a message and exit code 1
+    let stop = |why: String| -> ! { model::log(&format!("[switch] {} stopped: {why}", if takeover { "takeover" } else { "handback" })); eprintln!("{} stopped: {why}", if takeover { "takeover" } else { "handback" }); std::process::exit(1) };
     if takeover {
-        let _ = std::fs::create_dir_all(&app_dir);
-        let _ = std::fs::create_dir_all(&hb_dir);
-        // a second takeover must not lose the v1.3 entry saved by the first one
-        if v13_run.is_some() || !hb.exists() { let _ = std::fs::write(&hb, serde_json::to_vec_pretty(&serde_json::json!({ "v13Run": v13_run })).unwrap()); }
-        for (l, bk) in &links {
-            if l.exists() && !bk.exists() && !lnk_target(l).map(|t| points_to_us(&t)).unwrap_or(false) { let _ = std::fs::copy(l, bk); }
+        if let Err(e) = std::fs::create_dir_all(&app_dir).and_then(|_| std::fs::create_dir_all(&hb_dir)) { stop(format!("cannot create the app folder ({})", e.kind())); }
+        // the recovery record first: a second takeover must not lose the v1.3 entry saved by
+        // the first one; the v1.3 exe is kept too (a 1.3 without autostart is restarted as well)
+        if v13_run.is_some() || !hb.exists() {
+            let v13_exe = links.iter().find_map(|(l, _)| lnk_target(l)).filter(|t| !points_to_us(t));
+            if let Err(e) = std::fs::write(&hb, serde_json::to_vec_pretty(&serde_json::json!({ "v13Run": v13_run, "v13Exe": v13_exe })).unwrap()) { stop(format!("cannot save handback.json ({})", e.kind())); }
         }
-        if sandboxed { model::log("[switch] sandbox: v1.3 process left alone"); } else { kill_by_name("FlashCal.exe"); }
+        if read_handback(std::fs::read(&hb).ok()).is_err() { stop("handback.json is not readable after writing it".into()); }
+        for (l, bk) in &links {
+            if l.exists() && !bk.exists() && !lnk_target(l).map(|t| points_to_us(&t)).unwrap_or(false) {
+                if let Err(e) = std::fs::copy(l, bk) { stop(format!("cannot save the {} shortcut ({})", l.file_name().unwrap().to_string_lossy(), e.kind())); }
+            }
+        }
         quit_own();
         if let Ok(me) = std::env::current_exe() {
             if me != installed {
-                if let Err(e) = std::fs::copy(&me, &installed) {
-                    // nothing else changes: the installed FlashCal 2 and its entries stay as they were
-                    model::log(&format!("[switch] takeover stopped: could not install the exe ({})", e.kind()));
-                    eprintln!("takeover stopped: could not copy the exe to {} ({e})", installed.display());
-                    if !sandboxed && installed.exists() { let _ = std::process::Command::new(&installed).arg("--background").spawn(); }
-                    std::process::exit(1);
+                let want = std::fs::metadata(&me).map(|m| m.len()).unwrap_or(0);
+                match std::fs::copy(&me, &installed) {
+                    Ok(n) if n == want && want > 0 => {}
+                    r => {
+                        // nothing else changes: v1.3 keeps running, the installed FlashCal 2 and its entries stay as they were
+                        let why = match r { Err(e) => format!("{}", e.kind()), Ok(n) => format!("copied {n} of {want} bytes") };
+                        if !sandboxed && installed.exists() { let _ = std::process::Command::new(&installed).arg("--background").spawn(); }
+                        stop(format!("could not install the exe to {} ({why})", installed.display()));
+                    }
                 }
             }
         }
+        // only now, with FlashCal 2 in place, does v1.3 stop
+        if sandboxed { model::log("[switch] sandbox: v1.3 process left alone"); } else { kill_by_name("FlashCal.exe"); }
         let legacy: serde_json::Value = std::fs::read(model::legacy_dir().join("settings.json")).ok().and_then(|b| serde_json::from_slice(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).ok()).unwrap_or_default();
         let from13 = model::import_v13(&legacy);
         st.rust_hotkey = from13.rust_hotkey;
@@ -1785,8 +1958,10 @@ fn switch(takeover: bool, dry: bool) {
         if !sandboxed { let _ = std::process::Command::new(&installed).arg("--background").spawn(); }
         model::log("[switch] takeover done");
     } else {
-        let saved: serde_json::Value = std::fs::read(&hb).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let v13 = saved.get("v13Run").and_then(|v| v.as_str()).map(|s| s.to_string());
+        // no valid recovery record: nothing is changed (no entry deleted, nothing stopped)
+        let v13 = match read_handback(std::fs::read(&hb).ok()) { Ok(v) => v, Err(e) => stop(e) };
+        let v13_exe: Option<String> = std::fs::read(&hb).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v.get("v13Exe").and_then(|x| x.as_str()).map(String::from));
+        let mut failed: Vec<String> = vec![];
         st.rust_hotkey = "Ctrl+Alt+Shift+C".into();
         st.reminder_lead_minutes = 0;
         st.auto_start = false;
@@ -1795,13 +1970,34 @@ fn switch(takeover: bool, dry: bool) {
         notify::set_run_value(notify::PREVIEW_RUN_VALUE, None);
         notify::set_run_value(notify::OWN_RUN_VALUE, v13.as_deref());
         for (l, bk) in &links {
-            if bk.exists() { let ok = std::fs::copy(bk, l).is_ok(); model::log(&format!("[switch] shortcut {} back to v1.3: {}", l.file_name().unwrap().to_string_lossy(), if ok { "ok" } else { "failed" })); }
+            if bk.exists() {
+                let ok = std::fs::copy(bk, l).is_ok();
+                model::log(&format!("[switch] shortcut {} back to v1.3: {}", l.file_name().unwrap().to_string_lossy(), if ok { "ok" } else { "failed" }));
+                if !ok { failed.push(format!("shortcut {}", l.file_name().unwrap().to_string_lossy())); }
+            }
         }
-        if let (Some(v), false) = (v13, sandboxed) {
-            let exe = v.split('"').nth(1).map(|s| s.to_string()).unwrap_or(v.clone());
-            let _ = std::process::Command::new(exe).arg("--background").spawn();
+        // v1.3 restarts from its autostart command, else from its saved exe
+        let exe = v13.as_deref().map(|v| v.split('"').nth(1).map(|s| s.to_string()).unwrap_or(v.to_string())).or(v13_exe);
+        if let (Some(exe), false) = (exe, sandboxed) {
+            if std::process::Command::new(&exe).arg("--background").spawn().is_err() { failed.push("start of FlashCal 1.3".into()); }
+        }
+        if !failed.is_empty() {
+            model::log(&format!("[switch] handback incomplete: {}", failed.join(", ")));
+            eprintln!("handback incomplete: {}", failed.join(", "));
+            std::process::exit(1);
         }
         model::log("[switch] handback done");
+    }
+}
+
+/// handback.json -> the v1.3 start-with-Windows command (None: it had none)
+fn read_handback(bytes: Option<Vec<u8>>) -> Result<Option<String>, String> {
+    let b = bytes.ok_or("handback.json missing (no takeover to undo)")?;
+    let saved: serde_json::Value = serde_json::from_slice(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).map_err(|_| "handback.json unreadable".to_string())?;
+    match saved.get("v13Run") {
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+        _ => Err("handback.json has no valid v13Run entry".into()),
     }
 }
 
@@ -1809,8 +2005,8 @@ fn switch(takeover: bool, dry: bool) {
 fn lnk_target(path: &std::path::Path) -> Option<String> {
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
+    let _com = util::Com::sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let pf: IPersistFile = windows::core::Interface::cast(&l).ok()?;
         let p = wz(&path.to_string_lossy());
@@ -1825,8 +2021,8 @@ fn lnk_target(path: &std::path::Path) -> Option<String> {
 fn set_lnk(path: &std::path::Path, exe: &std::path::Path) -> bool {
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
+    let _com = util::Com::sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(l) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return false };
         let Ok(pf) = windows::core::Interface::cast::<IPersistFile>(&l) else { return false };
         let p = wz(&path.to_string_lossy());
@@ -2068,5 +2264,137 @@ mod taskbar_live {
         let p = crate::taskbar::find(crate::notify::AUMID);
         eprintln!("pinned icon at {p:?}");
         assert!(p.is_some());
+    }
+}
+
+#[cfg(test)]
+mod fixes_204 {
+    use super::*;
+
+    fn ev(id: &str, start: &str) -> model::Event {
+        let mut e = model::Event { id: id.into(), title: format!("T {id}"), start_utc: start.into(), end_utc: start.replace("T10", "T11"), ..Default::default() };
+        e.finalize();
+        e
+    }
+    fn app_with(ids: &[(&str, &str)]) -> App {
+        let mut c = model::Cache::default();
+        c.events = ids.iter().map(|(i, s)| ev(i, s)).collect();
+        App::new(c, "test", model::Settings::default(), true)
+    }
+
+    #[test]
+    fn bug21_a_sync_between_draw_and_click_never_hits_another_meeting() {
+        let mut app = app_with(&[("A", "2026-12-16T10:00:00Z"), ("B", "2026-12-16T10:00:00Z")]);
+        let mut win = Win::new(HWND::default(), 96, false);
+        let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        // the RSVP button was drawn for A (index 0); then a sync reorders the cache
+        let act = Act::Rsvp(app.ek(0), "accept");
+        let mut c = app.cache.clone();
+        c.events.reverse();
+        app.set_cache(c);
+        handle(act, &mut app, &mut win, &tx);
+        match rx.try_recv() { Ok(mcp::Cmd::Rsvp(id, _)) => assert_eq!(id, "A", "the click goes to the meeting it was drawn for"), _ => panic!("no RSVP sent") }
+        // the meeting left the cache: nothing is sent
+        let act = Act::Rsvp(app.ek(0), "accept");
+        app.set_cache(model::Cache::default());
+        handle(act, &mut app, &mut win, &tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bug24_unknown_layout_does_not_clamp_the_scroll_to_midnight() {
+        assert_eq!(clamp_target(780.0, 0.0, 0.0), 780.0, "first frame: size not known yet");
+        assert_eq!(clamp_target(780.0, 1464.0, 500.0), 780.0);
+        assert_eq!(clamp_target(2000.0, 1464.0, 500.0), 964.0);
+    }
+
+    #[test]
+    fn clipboard_text_is_read_inside_its_block() {
+        assert_eq!(utf16z(&[0x41, 0x42, 0, 0x43]), "AB");
+        assert_eq!(utf16z(&[0x41, 0x42]), "AB", "no terminator: read to the end of the block, not past it");
+        assert_eq!(utf16z(&[]), "");
+    }
+
+    #[test]
+    fn hotkey_rebind_keeps_the_old_shortcut_until_the_new_one_works() {
+        let mut registered = vec![1];
+        let r = rebind_ids(1, &mut |_id| false, &mut |id| registered.retain(|x| *x != id));
+        assert_eq!(r, None);
+        assert_eq!(registered, vec![1], "a refused combination never loses the working one");
+        let mut registered = vec![1];
+        let r = rebind_ids(1, &mut |_id| true, &mut |id| registered.retain(|x| *x != id));
+        assert!(r.is_some());
+    }
+
+    #[test]
+    fn auto_theme_follows_windows_whatever_its_spelling() {
+        assert!(follows_system("system") && follows_system("auto") && !follows_system("dark") && !follows_system("light"));
+    }
+
+    #[test]
+    fn a_launch_just_after_startup_is_not_a_bounce() {
+        let w = Win::new(HWND::default(), 96, false);
+        assert!(!show_is_bounce(&w, true), "never hidden by a click: the pinned-icon launch must open");
+    }
+
+    #[test]
+    fn explorer_restart_and_dpi_change_reach_the_loop() {
+        QUEUE.with(|q| q.borrow_mut().clear());
+        let id = taskbar_created_msg();
+        assert_ne!(id, 0);
+        let _ = wndproc(HWND::default(), id, WPARAM(0), LPARAM(0));
+        assert!(QUEUE.with(|q| !q.borrow().is_empty()), "TaskbarCreated queued (the tray icon is added again)");
+        QUEUE.with(|q| q.borrow_mut().clear());
+        let r = RECT { left: 10, top: 20, right: 700, bottom: 1160 };
+        let _ = wndproc(HWND::default(), WM_DPICHANGED, WPARAM(144 | (144 << 16)), LPARAM(&r as *const RECT as isize));
+        assert_eq!(DPI_RECT.with(|c| c.get()).map(|r| (r.left, r.top, r.right, r.bottom)), Some((10, 20, 700, 1160)), "the suggested rect is kept");
+    }
+
+    #[test]
+    fn default_window_fits_1080p_at_150_percent() {
+        // 1920x1080 at 150 %, 72 px taskbar: work area 1008 px high; default 460x760 DIP = 690x1140 px
+        let (x, y, w, h) = place_rect(None, (0, 0, 1920, 1008), (0, 0, 1920, 1080), (690, 1140), 15);
+        assert!(y >= 15 && y + h <= 1008 - 15 + 1, "inside the work area: y {y} h {h}");
+        assert!(x >= 0 && x + w <= 1920);
+    }
+
+    #[test]
+    fn handback_refuses_without_a_valid_recovery_record() {
+        assert!(read_handback(None).is_err(), "missing");
+        assert!(read_handback(Some(b"{ not json".to_vec())).is_err(), "corrupt");
+        assert!(read_handback(Some(b"{}".to_vec())).is_err(), "no v13Run key");
+        assert_eq!(read_handback(Some(br#"{"v13Run": null}"#.to_vec())), Ok(None));
+        assert_eq!(read_handback(Some(br#"{"v13Run": "\"C:\\x\\FlashCal.exe\""}"#.to_vec())).unwrap().as_deref(), Some("\"C:\\x\\FlashCal.exe\""));
+    }
+
+    #[test]
+    fn one_sync_at_a_time_after_startup() {
+        assert!(next_syncs(Some(true), Some(false)).len() <= 1, "startup full sync and a queued request: one sync");
+        assert_eq!(next_syncs(Some(true), Some(false)), vec![true]);
+        assert_eq!(next_syncs(None, Some(true)), vec![true]);
+        assert!(next_syncs(None, None).is_empty());
+    }
+
+    #[test]
+    fn shortcut_helpers_leave_the_com_apartment_as_they_found_it() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        let ok = std::thread::spawn(|| {
+            let _ = lnk_target(std::path::Path::new("C:\\no\\such\\file.lnk"));
+            // balanced: this thread can still choose its own apartment
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr.is_ok() { unsafe { CoUninitialize() }; }
+            hr.is_ok()
+        }).join().unwrap();
+        assert!(ok, "lnk_target left an STA apartment open on the thread");
+    }
+
+    #[test]
+    fn only_validated_links_reach_shellexecute() {
+        for u in ["file:///C:/Windows/System32/calc.exe", "javascript:alert(1)", "https://user@evil.example/x", "msteams:@evil.example/x", "ms-settings:", "https://", "http://example.org/x", "msteams:/l/chat/19:a@thread.v2/conversations\" & calc"] {
+            assert!(!safe_to_open(u), "{u}");
+        }
+        for u in ["https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/0", "msteams:/l/meetup-join/19%3ameeting_x%40thread.v2/0?context=%7b%7d", "msteams:/l/chat/19:meeting_x@thread.v2/conversations", "https://outlook.office.com/calendar/view/day", "https://aka.ms/EventJoin"] {
+            assert!(safe_to_open(u), "{u}");
+        }
     }
 }

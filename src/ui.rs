@@ -20,8 +20,10 @@ pub enum Act {
     SearchFocus, SearchClear,
     Today, ViewDay, ViewAgenda, Add,
     WeekPrev, WeekNext, SelectDay(NaiveDate),
-    Open(usize), Join(usize), Chat(usize),
-    CloseOverlay, CopyLink(usize), OpenWeb(usize), Rsvp(usize, &'static str),
+    // event actions name the event (id + start), never a cache index: a sync can replace the
+    // cache between the frame that drew the button and the click (2.0.4)
+    Open(EvKey), Join(EvKey), Chat(EvKey),
+    CloseOverlay, CopyLink(EvKey), OpenWeb(EvKey), Rsvp(EvKey, &'static str),
     SlotDay, SlotWeek, CopySlots, WorkStart, WorkEnd,
     OpenOutlook, Swallow, ToggleBackdrop,
     // popovers and sheets added in 0.2
@@ -32,6 +34,11 @@ pub enum Act {
     // 2.0.0: ICS feeds sheet, update check
     IcsColor(usize), IcsCycle(usize), IcsDelete(usize), IcsSubmit, CheckUpdate, OpenRelease,
 }
+
+/// An event as an action names it: its id and start (recurring ICS occurrences share nothing
+/// else), resolved against the cache of the moment by App::find
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvKey(pub String, pub i64);
 
 #[derive(Clone, Copy, PartialEq, Debug, Hash)]
 pub enum Field { None, Title, Start, End, Attendees, Location, IcsUrl, IcsName }
@@ -153,7 +160,16 @@ impl App {
     pub fn now(&self) -> DateTime<Local> { self.now_override.unwrap_or_else(Local::now) }
     pub fn th(&self) -> Theme { theme(self.dark) }
     pub fn refresh_visible(&mut self) { self.vis = layout::visible_in(&self.cache.events, &self.st, &self.cache.calendars); self.data_ver += 1; }
+    /// What decides the body's size: day, view and search (a new one means a new height)
+    pub fn layout_sig(&self) -> u64 { self.key(("layout", self.sel, self.view == View::Agenda, self.query.trim().to_string())) }
+    pub fn ek(&self, i: usize) -> EvKey { self.cache.events.get(i).map(|e| EvKey(e.id.clone(), e.s)).unwrap_or(EvKey(String::new(), 0)) }
+    /// The event an action names, in the cache of now (None: it is gone)
+    pub fn find(&self, k: &EvKey) -> Option<usize> {
+        if k.0.is_empty() { return None; }
+        self.cache.events.iter().position(|e| e.id == k.0 && e.s == k.1).or_else(|| self.cache.events.iter().position(|e| e.id == k.0))
+    }
     pub fn set_cache(&mut self, mut c: Cache) {
+        crate::model::reconcile_feeds(&mut c, &self.st.ics_feeds);
         c.finalize();
         let keep = self.detail.and_then(|i| self.cache.events.get(i)).map(|e| e.id.clone());
         self.cache = c;
@@ -170,6 +186,15 @@ impl App {
     /// Reopen after a real absence: today, the current hour, no leftover search. The view (Day or
     /// Agenda) is a preference and stays.
     pub fn reopen_fresh(&mut self) {
+        // nothing of the last visit stays open (sheet, slots, popovers, menus, forms)
+        self.detail = None;
+        self.slots_open = false;
+        self.pop = Pop::None;
+        self.menu = 0;
+        self.month_for_create = false;
+        self.capturing_hotkey = false;
+        self.focus = Field::None;
+        self.link_pending = None;
         self.sel = self.now().date_naive();
         self.month_view = self.sel;
         self.query.clear();
@@ -191,6 +216,7 @@ impl App {
         let partial = self.cache.last_error.as_deref().map(|e| !e.is_empty()).unwrap_or(false);
         let stale_after = (self.st.sync_interval_minutes.max(1) as i64 * 3).max(15);
         let stale = synced.map(|s| (now - s).num_minutes() > stale_after).unwrap_or(true);
+        if let Some(d) = self.uncovered_slot_date() { return Some(Tr::fill(self.tr.x.not_synced, self.tr.date_short(d))); }
         if !stale && !partial && !self.sync_failed { return None; }
         let x = self.tr.x;
         let when = match synced {
@@ -203,10 +229,43 @@ impl App {
         Some(t)
     }
 
+    /// The warning bar under the week strip: Work IQ codes and ICS feed codes as sentences in
+    /// the UI language (the codes themselves stay in the log)
+    pub fn error_bar_text(&self) -> Option<String> {
+        let raw = self.cache.last_error.as_deref().filter(|e| !e.is_empty())?;
+        let x = self.tr.x;
+        let mut parts: Vec<String> = vec![];
+        for p in raw.split(" | ") {
+            let t = if p.starts_with("workiq:pages:") { x.workiq_partial.to_string() }
+                else if p.starts_with("workiq:") { x.workiq_failed.to_string() }
+                else if let Some((who, code)) = p.rsplit_once(": ") { format!("{who}: {}", self.ics_error_text(code)) }
+                else { p.to_string() };
+            if !parts.contains(&t) { parts.push(t); }
+        }
+        Some(parts.join(" | "))
+    }
+
+    /// First date of the free-slots range that no sync covered (None: all known)
+    pub fn uncovered_slot_date(&self) -> Option<NaiveDate> {
+        let span = if self.slot_week { 7 } else { 1 };
+        let today = self.now().date_naive();
+        let cov = self.cache.coverage();
+        (0..span).map(|k| self.sel + Duration::days(k)).filter(|d| *d >= today).find(|d| !cov.map(|(a, b)| *d >= a && *d < b).unwrap_or(false))
+    }
+
+    /// Free slots over the calendars the day view shows (an empty choice = the default
+    /// calendar only, like the flyout); nothing when the dates were never synced
+    pub fn slots(&self) -> (usize, String) {
+        if let Some(d) = self.uncovered_slot_date() { return (0, Tr::fill(self.tr.x.not_synced, self.tr.date_short(d))); }
+        let mut st = self.st.clone();
+        st.enabled_calendar_ids = layout::enabled_ids(&self.st, &self.cache.calendars);
+        layout::free_slots(&self.cache.events, &st, self.sel, self.slot_week, self.now(), &self.tr)
+    }
+
     /// Text put on the clipboard by "Copy free slots" (with the data note when doubtful)
     pub fn slots_copy_text(&self) -> String {
-        let text = layout::free_slots(&self.cache.events, &self.st, self.sel, self.slot_week, self.now(), &self.tr).1;
-        match self.data_note() { Some(n) => format!("{text}\n({n})"), None => text }
+        let text = self.slots().1;
+        match self.data_note() { Some(n) if !text.contains(&n) => format!("{text}\n({n})"), _ => text }
     }
 
     fn anim(&self, t0: Instant, ms: f32) -> f32 {
@@ -269,7 +328,8 @@ impl App {
                 y = self.next_pill(g, f, t, w, y, &n);
             }
         }
-        if let Some(err) = self.cache.last_error.as_deref().filter(|e| !e.is_empty()) {
+        if let Some(err) = self.error_bar_text() {
+            let err = err.as_str();
             y += 8.0;
             g.fill_rr(12.0, y, w - 24.0, 28.0, 7.0, Color::rgba(230, 188, 60, 0.14));
             g.stroke_rr(12.0, y, w - 24.0, 28.0, 7.0, Color::rgba(230, 188, 60, 0.35), 1.0);
@@ -315,6 +375,8 @@ impl App {
     pub fn draw_base(&self, g: &Gfx, f: &mut Frame) -> (f32, f32, f32) {
         let t = self.th();
         self.paint_bg(g, &t);
+        // clear-only floor (FCR_DBG=clear): the same exe drawing a plain colour, layered too
+        if crate::gfx::dbg("clear") { f.hit(0.0, 0.0, self.w, self.h, Act::Swallow); return (40.0, self.h - FOOTER, 1.0); }
         let body = self.body_model();
         let top = self.chrome(g, f, &t, &body);
         self.footer(g, f, &t, self.w, self.h);
@@ -332,6 +394,7 @@ impl App {
 
     /// Scrolled content from s0, transparent background, `hgt` tall.
     pub fn draw_content(&self, g: &Gfx, f: &mut Frame, s0: f32, hgt: f32) -> f32 {
+        if crate::gfx::dbg("clear") { return 1.0; }
         let t = self.th();
         let body = self.body_model();
         let ch = self.body_height(&body);
@@ -542,7 +605,7 @@ impl App {
             let hov = f.hov(jx, y + 7.0, jw, 24.0);
             g.fill_rr(jx, y + 7.0, jw, 24.0, 6.0, if hov { t.accent_solid_hover } else { t.accent_solid });
             g.text(lbl, 11.5, 600, jx, y + 7.0, jw, 24.0, Color::hex(0xFFFFFF), Align::Center);
-            f.hit(jx, y + 7.0, jw, 24.0, Act::Join(n.idx));
+            f.hit(jx, y + 7.0, jw, 24.0, Act::Join(self.ek(n.idx)));
             right = jx - 8.0;
             if e.join_url.as_deref().and_then(crate::ics::teams_chat_link).is_some() {
                 let cx = jx - 6.0 - 24.0;
@@ -550,13 +613,13 @@ impl App {
                 g.fill_rr(cx, y + 7.0, 24.0, 24.0, 6.0, if hov { t.surface_hover } else { t.surface });
                 g.stroke_rr(cx, y + 7.0, 24.0, 24.0, 6.0, t.border_strong, 1.0);
                 g.icon("chat", cx + 5.0, y + 12.0, 14.0, t.ink, 1.8);
-                f.hit(cx, y + 7.0, 24.0, 24.0, Act::Chat(n.idx));
+                f.hit(cx, y + 7.0, 24.0, 24.0, Act::Chat(self.ek(n.idx)));
                 right = cx - 8.0;
             }
         }
         let tx = x + 10.0 + bw + 8.0;
         g.text(&e.title, 12.5, 500, tx, y, right - tx, ph, t.ink, Align::Left);
-        f.hit(x, y, right - x, ph, Act::Open(n.idx));
+        f.hit(x, y, right - x, ph, Act::Open(self.ek(n.idx)));
         y + ph
     }
 
@@ -574,7 +637,7 @@ impl App {
             g.stroke_rr(x, cy, tw, 24.0, 6.0, c.border, 1.0);
             g.fill_rr(x + 8.0, cy + 6.0, 3.0, 12.0, 2.0, c.accent);
             g.text(&e.title, 11.5, 500, x + 17.0, cy, tw - 25.0, 24.0, c.text, Align::Left);
-            f.hit(x, cy, tw, 24.0, Act::Open(i));
+            f.hit(x, cy, tw, 24.0, Act::Open(self.ek(i)));
             x += tw + 6.0;
         }
         let by = cy + 24.0 + 8.0;
@@ -691,11 +754,11 @@ impl App {
             let hb = f.hov(bx, by, 22.0, bh);
             g.fill_rr(bx, by, 22.0, bh, 5.0, if hb { t.accent_solid_hover } else { t.accent_solid });
             g.icon("video", bx + 5.0, by + bh / 2.0 - 6.0, 12.0, Color::hex(0xFFFFFF), 2.0);
-            f.hit(x, y, w, h, Act::Open(idx));
-            f.hit(bx, by, 22.0, bh, Act::Join(idx));
+            f.hit(x, y, w, h, Act::Open(self.ek(idx)));
+            f.hit(bx, by, 22.0, bh, Act::Join(self.ek(idx)));
             right = bx - 4.0;
         } else {
-            f.hit(x, y, w, h, Act::Open(idx));
+            f.hit(x, y, w, h, Act::Open(self.ek(idx)));
         }
         if e.is_recurring && w >= 96.0 {
             let iy = if e.join_url.is_some() && !declined { y + 3.0 + ((h - 6.0).min(20.0) - 11.0) / 2.0 } else { y + 5.0 };
@@ -758,14 +821,14 @@ impl App {
                     }
                     let bx = x + 8.0 + 3.0 + 10.0 + 74.0 + 10.0;
                     let mut right = x + rw - 8.0;
-                    f.hit(x, y, rw, rh, Act::Open(i));
+                    f.hit(x, y, rw, rh, Act::Open(self.ek(i)));
                     if e.join_url.is_some() && !e.is_declined() {
                         let jx = right - 22.0;
                         let jy = y + (rh - 20.0) / 2.0;
                         let hb = f.hov(jx, jy, 22.0, 20.0);
                         g.fill_rr(jx, jy, 22.0, 20.0, 5.0, if hb { t.accent_solid_hover } else { t.accent_solid });
                         g.icon("video", jx + 5.0, jy + 4.0, 12.0, Color::hex(0xFFFFFF), 2.0);
-                        f.hit(jx, jy, 22.0, 20.0, Act::Join(i));
+                        f.hit(jx, jy, 22.0, 20.0, Act::Join(self.ek(i)));
                         right = jx - 10.0;
                     }
                     let ty = if has_sub { y + 8.0 } else { y + 9.0 };
@@ -816,13 +879,13 @@ impl App {
         g.fill_rect(0.0, 0.0, w, self.h, t.scrim.with_alpha(a));
         f.hit(0.0, 0.0, w, self.h, Act::CloseOverlay);
         let (pw, px, py) = (296.0, w - 12.0 - 296.0, 42.0);
-        let (count, text) = layout::free_slots(&self.cache.events, &self.st, self.sel, self.slot_week, self.now(), &self.tr);
+        let (count, text) = self.slots();
         let tw = pw - 24.0 - 20.0;
         // measured with the line height it is drawn with (17.4): the natural one (16) made the
         // box too short and DirectWrite dropped the last line ("Availability (GMT):" alone)
         let text_h = g.measure_wrap_lh(&text, 12.0, 400, tw, 17.4).max(17.4).min(140.0 - 16.0);
         // doubtful data (failed, partial or old sync): said here and in the copied text
-        let note = self.data_note();
+        let note = self.data_note().filter(|n| !text.contains(n.as_str()));
         let note_h = if note.is_some() { 16.0 + 8.0 } else { 0.0 };
         let ph = 12.0 + 28.0 + 10.0 + 26.0 + 10.0 + (text_h + 16.0) + 10.0 + note_h + 32.0 + 12.0;
         g.set_opacity_layer(a, -4.0 * (1.0 - a), 0.96 + 0.04 * a, px + pw, py);
@@ -871,7 +934,7 @@ impl App {
             y += note_h;
         }
         let hov = count > 0 && f.hov(ix, y, pw - 24.0, 32.0);
-        g.fill_rr(ix, y, pw - 24.0, 32.0, 7.0, if hov { t.accent_solid_hover } else { t.accent_solid });
+        g.fill_rr(ix, y, pw - 24.0, 32.0, 7.0, if count == 0 { t.accent_solid.with_alpha(0.45) } else if hov { t.accent_solid_hover } else { t.accent_solid });
         g.text(self.tr.copy_slots, 12.5, 500, ix, y, pw - 24.0, 32.0, Color::hex(0xFFFFFF), Align::Center);
         if count > 0 { f.hit(ix, y, pw - 24.0, 32.0, Act::CopySlots); }
         g.pop_layer();
@@ -954,7 +1017,7 @@ impl App {
                 g.fill_rr(bx, y, bw, 32.0, 7.0, if hv { t.accent_solid_hover } else { t.accent_solid });
                 g.icon("video", bx + 12.0, y + 8.5, 15.0, Color::hex(0xFFFFFF), 1.9);
                 g.text(lbl, 12.5, 500, bx + 12.0 + 15.0 + 6.0, y, bw - 33.0, 32.0, Color::hex(0xFFFFFF), Align::Left);
-                f.hit(bx, y, bw, 32.0, Act::Join(i));
+                f.hit(bx, y, bw, 32.0, Act::Join(self.ek(i)));
                 bx += bw + 8.0;
                 if crate::ics::teams_chat_link(u).is_some() {
                     // compact, like Outlook's Chat next to Join: icon + label, nothing more
@@ -964,14 +1027,14 @@ impl App {
                     g.stroke_rr(bx, y, bw, 32.0, 7.0, t.border_strong, 1.0);
                     g.icon("chat", bx + 10.0, y + 8.5, 15.0, t.ink, 1.8);
                     g.text("Chat", 12.5, 500, bx + 10.0 + 15.0 + 6.0, y, bw - 31.0, 32.0, t.ink, Align::Left);
-                    f.hit(bx, y, bw, 32.0, Act::Chat(i));
+                    f.hit(bx, y, bw, 32.0, Act::Chat(self.ek(i)));
                     bx += bw + 8.0;
                 }
                 let hv = f.hov(bx, y, 38.0, 32.0);
                 g.fill_rr(bx, y, 38.0, 32.0, 7.0, if hv { t.surface_hover } else { t.surface });
                 g.stroke_rr(bx, y, 38.0, 32.0, 7.0, t.border_strong, 1.0);
                 g.icon("copy", bx + 12.0, y + 9.0, 14.0, t.ink, 1.8);
-                f.hit(bx, y, 38.0, 32.0, Act::CopyLink(i));
+                f.hit(bx, y, 38.0, 32.0, Act::CopyLink(self.ek(i)));
                 bx += 38.0 + 8.0;
             }
             if e.web_link.is_some() {
@@ -981,7 +1044,7 @@ impl App {
                 g.fill_rr(bx, y, bw, 32.0, 7.0, if hv { t.surface_hover } else { t.surface });
                 g.stroke_rr(bx, y, bw, 32.0, 7.0, t.border_strong, 1.0);
                 g.text(lbl, 12.5, 500, bx, y, bw, 32.0, t.ink, Align::Center);
-                f.hit(bx, y, bw, 32.0, Act::OpenWeb(i));
+                f.hit(bx, y, bw, 32.0, Act::OpenWeb(self.ek(i)));
             }
             y += 32.0 + 12.0;
         }
@@ -1003,7 +1066,7 @@ impl App {
                     g.stroke_rr(bx, y, bw, 28.0, 6.0, t.border_strong, 1.0);
                 }
                 g.text(lbl, 12.0, 500, bx, y, bw, 28.0, if on { col } else if hv { t.ink } else { t.ink2 }, Align::Center);
-                f.hit(bx, y, bw, 28.0, Act::Rsvp(i, verb));
+                f.hit(bx, y, bw, 28.0, Act::Rsvp(self.ek(i), verb));
             }
             y += 28.0 + 10.0;
         }
@@ -1509,7 +1572,7 @@ impl App {
         let x = self.tr.x;
         let (k, arg) = code.split_once(':').unwrap_or((code, ""));
         match k {
-            "bad-url" | "unsafe-redirect" => x.ics_bad_url.into(),
+            "bad-url" | "unsafe-redirect" | "private-host" => x.ics_bad_url.into(),
             "dup" => x.ics_duplicate.into(),
             "not-cal" => x.ics_not_calendar.into(),
             "too-big" => x.ics_too_big.into(),
@@ -1559,6 +1622,71 @@ mod tests {
         a.sync_failed = true;
         assert!(a.slots_copy_text().contains("Données du 09:58"), "{}", a.slots_copy_text());
     }
+
+    fn ev(id: &str, cal: &str, start: &str, end: &str, all_day: bool) -> Event {
+        let mut e = Event { id: id.into(), calendar_id: Some(cal.into()), title: format!("T {id}"), start_utc: start.into(), end_utc: end.into(), is_all_day: all_day, show_as: Some("busy".into()), ..Default::default() };
+        e.finalize();
+        e
+    }
+
+    #[test]
+    fn bug22_dates_outside_the_synced_window_are_never_free() {
+        let mut a = app_at("2026-12-16 10:00", 2, None);
+        a.st.language = "en".into(); a.tr = crate::i18n::tr("en");
+        a.sel = NaiveDate::from_ymd_opt(2027, 2, 1).unwrap();
+        let t = a.slots_copy_text();
+        assert!(!t.contains("09:00"), "a date nobody synced must not read as a free day: {t}");
+        assert!(a.data_note().is_some(), "the panel says so");
+        // inside the window: unchanged
+        a.sel = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        assert!(a.slots_copy_text().contains("09:00"), "{}", a.slots_copy_text());
+    }
+
+    #[test]
+    fn bug23_a_feed_deleted_during_a_sync_does_not_come_back() {
+        let mut a = app_at("2026-12-16 10:00", 2, None);
+        let mut c = a.cache.clone();
+        c.calendars.push(crate::model::Calendar { id: "ics:aaaa11112222".into(), name: "Home".into(), provider_id: Some("ics".into()), ..Default::default() });
+        c.events.push(ev("ics:aaaa11112222::x::1", "ics:aaaa11112222", "2026-12-16T12:00:00Z", "2026-12-16T13:00:00Z", false));
+        // settings no longer list the feed (deleted while the worker was syncing)
+        a.st.ics_feeds.clear();
+        a.set_cache(c);
+        assert!(a.cache.events.iter().all(|e| !e.id.starts_with("ics:aaaa")), "events of a deleted feed are dropped");
+        assert!(a.cache.calendars.iter().all(|x| x.id != "ics:aaaa11112222"));
+    }
+
+    #[test]
+    fn bug24_fresh_reopen_closes_every_overlay() {
+        let mut a = app_at("2026-12-16 10:00", 2, None);
+        a.cache.events.push(ev("e1", "", "2026-12-16T12:00:00Z", "2026-12-16T13:00:00Z", false));
+        a.refresh_visible();
+        a.detail = Some(0); a.slots_open = true; a.pop = Pop::Settings; a.menu = 1; a.month_for_create = true; a.capturing_hotkey = true; a.focus = Field::Title;
+        a.reopen_fresh();
+        assert!(a.detail.is_none() && !a.slots_open && a.pop == Pop::None && a.menu == 0 && !a.month_for_create && !a.capturing_hotkey && a.focus == Field::None);
+    }
+
+    #[test]
+    fn bug13_the_warning_bar_is_a_sentence_in_the_ui_language() {
+        let mut a = app_at("2026-12-16 10:00", 2, Some("workiq:pages:2 | Home (calendar.example): http:503"));
+        a.st.language = "en".into(); a.tr = crate::i18n::tr("en");
+        let t = a.error_bar_text().unwrap();
+        assert!(!t.contains("workiq:") && !t.contains("http:503"), "{t}");
+        assert!(t.contains("Home (calendar.example)"), "the feed is named: {t}");
+    }
+
+    #[test]
+    fn free_slots_and_the_day_view_agree_on_the_default_calendar() {
+        let mut a = app_at("2026-12-16 08:00", 2, None);
+        a.st.language = "en".into(); a.tr = crate::i18n::tr("en");
+        a.cache.calendars = vec![crate::model::Calendar { id: "main".into(), name: "Calendar".into(), is_default: true, ..Default::default() }, crate::model::Calendar { id: "other".into(), name: "Other".into(), ..Default::default() }];
+        // no explicit choice = default calendar only; an all-day event of another calendar is not shown...
+        a.cache.events.push(ev("x", "other", "2026-12-16T00:00:00Z", "2026-12-17T00:00:00Z", true));
+        a.refresh_visible();
+        assert!(a.vis.is_empty());
+        // ...so it must not eat the whole day in free slots either
+        assert!(a.slots_copy_text().contains("09:00"), "{}", a.slots_copy_text());
+    }
+
 }
 
 /// Backdrop strength: 26 % on dark, 12 % on light (the poster is dark, so it shows less on a

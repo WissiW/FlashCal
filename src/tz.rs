@@ -40,7 +40,10 @@ pub fn resolve(tzid: &str) -> Option<String> {
     let c = C.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(v) = c.lock().unwrap().get(tzid) { return v.clone(); }
     let v = resolve_uncached(tzid);
-    c.lock().unwrap().insert(tzid.to_string(), v.clone());
+    // TZIDs come from the feeds: the cache is bounded (a hostile feed can carry thousands)
+    let mut m = c.lock().unwrap();
+    if m.len() >= 256 { m.clear(); }
+    if tzid.len() <= 128 { m.insert(tzid.to_string(), v.clone()); }
     v
 }
 

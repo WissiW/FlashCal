@@ -87,6 +87,10 @@ impl Event {
 /// attendees stored per event (v1.3 WorkIqCliProvider / IcsCalendarProvider); the real number
 /// is kept in total_attendee_count
 pub const MAX_ATTENDEES: usize = 25;
+/// title and location kept per event, categories per event (a feed can send megabytes)
+pub const MAX_TEXT: usize = 512;
+pub const MAX_CATEGORIES: usize = 16;
+pub fn cap_text(mut s: String) -> String { if s.chars().count() > MAX_TEXT { s = s.chars().take(MAX_TEXT).collect(); } s }
 
 #[derive(Deserialize, Serialize, Clone, Default, Debug)]
 #[serde(rename_all = "camelCase", default)]
@@ -111,6 +115,10 @@ pub struct Cache {
     pub last_error: Option<String>,
     /// ICS feed id -> error code of its last refresh (its previous events are kept)
     pub feed_errors: std::collections::BTreeMap<String, String>,
+    /// local dates [from, to) the Microsoft 365 data covers (2.0.4): free slots outside it are
+    /// unknown, never free
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covered: Option<(String, String)>,
 }
 
 /// An ICS subscription, same JSON shape as v1.3 IcsFeedConfig. The URL is only stored
@@ -141,9 +149,19 @@ impl Cache {
         }
         // keep the cache order: v1.3 sorts are stable on it, so ties resolve the same way
     }
-    /// when the last full sync ran, as unix seconds (v1.3 caches: their sync time)
+    /// when the last full (42-day) sync ran, as unix seconds. Never the fast sync's time: that
+    /// fallback made a new install (and every v1.3 cache) look full-synced forever.
     pub fn last_full_ts(&self) -> Option<i64> {
-        self.full_synced_at_utc.as_deref().or(self.synced_at_utc.as_deref()).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp())
+        self.full_synced_at_utc.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp())
+    }
+    /// Dates the data covers: the recorded window, else (caches before 2.0.4) the window of the
+    /// last full sync (-7 .. +35 days) or of the last fast one (-1 .. +7)
+    pub fn coverage(&self) -> Option<(NaiveDate, NaiveDate)> {
+        let p = |x: &str| NaiveDate::parse_from_str(x, "%Y-%m-%d").ok();
+        if let Some((a, b)) = self.covered.as_ref().and_then(|(a, b)| Some((p(a)?, p(b)?))) { return Some((a, b)); }
+        let day = |s: &Option<String>| s.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Local).date_naive());
+        if let Some(d) = day(&self.full_synced_at_utc) { return Some((d - chrono::Duration::days(7), d + chrono::Duration::days(35))); }
+        day(&self.synced_at_utc).map(|d| (d - chrono::Duration::days(1), d + chrono::Duration::days(7)))
     }
     pub fn synced_local(&self) -> Option<DateTime<Local>> {
         self.synced_at_utc.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Local))
@@ -172,9 +190,9 @@ pub struct Settings {
     pub workday_start_hour: u32,
     pub workday_end_hour: u32,
     pub min_free_slot_minutes: u32,
-    /// prototype only: show the Windows 11 backdrop (Acrylic) through the panel
+    /// Windows 11 backdrop (Acrylic) through the panel
     pub mica: bool,
-    /// prototype only: hardware Direct3D device instead of WARP
+    /// hardware Direct3D device instead of WARP ("gpu": true in settings.json)
     pub gpu: bool,
     /// global shortcut ("Ctrl+Alt+C"; imported from v1.3 hotkeyModifiers + hotkeyKey)
     pub rust_hotkey: String,
@@ -232,11 +250,37 @@ fn read_json<T: for<'de> Deserialize<'de>>(p: &PathBuf) -> Option<T> {
     serde_json::from_slice(b).ok()
 }
 
+/// Events and calendars of ICS feeds that are no longer in the settings go (a feed deleted
+/// while a sync was running must not come back with that sync's result); the colour of each
+/// remaining feed follows its settings.
+/// Window [from, to) recorded after a sync: a full sync's own window, a fast one joined to the
+/// recorded window when they touch (else the fast window alone)
+pub fn merge_coverage(prev: Option<(NaiveDate, NaiveDate)>, from: NaiveDate, to: NaiveDate, full: bool) -> (String, String) {
+    let (a, b) = match prev { Some((pa, pb)) if !full && pa <= to && from <= pb => (pa.min(from), pb.max(to)), _ => (from, to) };
+    (a.format("%Y-%m-%d").to_string(), b.format("%Y-%m-%d").to_string())
+}
+
+pub fn reconcile_feeds(c: &mut Cache, feeds: &[IcsFeed]) {
+    let known = |id: &str| feeds.iter().any(|f| f.id == id);
+    let is_ics = |id: &str| id.starts_with(crate::ics::ID_PREFIX);
+    c.calendars.retain(|x| !is_ics(&x.id) || known(&x.id));
+    c.events.retain(|e| { let id = e.calendar_id.as_deref().unwrap_or(""); !is_ics(id) || known(id) });
+    c.feed_errors.retain(|id, _| known(id));
+    for f in feeds.iter().filter(|f| !f.color_preset.is_empty()) {
+        for x in c.calendars.iter_mut().filter(|x| x.id == f.id) { x.color_token = Some(f.color_preset.clone()); }
+        for e in c.events.iter_mut().filter(|e| e.calendar_id.as_deref() == Some(f.id.as_str())) { e.color_preset = Some(f.color_preset.clone()); }
+    }
+}
+
 /// Own cache first, then the v1.3 cache opened read-only.
 pub fn load_cache() -> (Cache, &'static str) {
-    if let Some(c) = read_json::<Cache>(&own_dir().join("cache.json")) {
+    let own = own_dir().join("cache.json");
+    if let Some(c) = read_json::<Cache>(&own) {
         return (c, "FlashCal-Rust");
     }
+    // an unreadable own cache is rebuilt by the next sync: the old 1.3 copy would show stale
+    // data as current
+    if own.exists() { log("[cache] own cache unreadable: starting empty"); return (Cache::default(), "FlashCal-Rust"); }
     if let Some(c) = read_json::<Cache>(&legacy_dir().join("cache.json")) {
         return (c, "FlashCal (lecture seule)");
     }
@@ -246,14 +290,60 @@ pub fn load_cache() -> (Cache, &'static str) {
 /// Own settings; on first run an import of the v1.3 settings (read-only): 2.0 is the upgrade
 /// of 1.3, so everything carries over (theme, language, shortcut, reminders, calendars,
 /// start with Windows, Work IQ path, ICS feeds re-protected for this app, window size).
-pub fn load_settings() -> Settings {
-    if let Some(s) = read_json::<Settings>(&own_dir().join("settings.json")) { return s; }
-    let s = match read_json::<serde_json::Value>(&legacy_dir().join("settings.json")) {
+pub fn load_settings() -> Settings { load_settings_from(&own_dir(), &legacy_dir()) }
+
+pub fn load_settings_from(own: &std::path::Path, legacy: &std::path::Path) -> Settings {
+    let path = own.join("settings.json");
+    if let Ok(bytes) = std::fs::read(&path) {
+        let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let (s, bad) = match serde_json::from_slice::<serde_json::Value>(b) {
+            Ok(v) if v.is_object() => lenient_settings(&v),
+            _ => (None, vec!["<file>".to_string()]),
+        };
+        if !bad.is_empty() {
+            // never lost: the file is kept aside before anything overwrites it (field names
+            // only in the log, never values: feed URLs and paths live there)
+            let aside = own.join(format!("settings.json.bad-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3f")));
+            let kept = std::fs::copy(&path, &aside).is_ok();
+            log(&format!("[settings] unreadable field(s) {} set to default; original kept: {kept}", bad.join(", ")));
+        }
+        if let Some(s) = s { return s; }
+    }
+    let s = match read_json::<serde_json::Value>(&legacy.join("settings.json")) {
         Some(v) => { let s = import_v13(&v); log(&format!("[import] settings from v1.3: {} calendar(s), {} ICS feed(s), shortcut {}", s.enabled_calendar_ids.len(), s.ics_feeds.len(), s.rust_hotkey)); s }
         None => Settings::default(),
     };
-    let _ = save_settings(&s);
+    let _ = save_settings_to(own, &s);
     s
+}
+
+/// One wrong-typed field keeps its default, the rest survive; in `icsFeeds` a bad entry is
+/// dropped alone (the other feeds and their protected URLs stay). Returns the settings and the
+/// names of the fields that could not be read.
+fn lenient_settings(v: &serde_json::Value) -> (Option<Settings>, Vec<String>) {
+    let (mut s, mut bad) = lenient::<Settings>(v, &["icsFeeds"]);
+    let mut feeds = vec![];
+    for (k, f) in v.get("icsFeeds").and_then(|a| a.as_array()).into_iter().flatten().enumerate() {
+        match serde_json::from_value::<IcsFeed>(f.clone()) { Ok(x) => feeds.push(x), Err(_) => bad.push(format!("icsFeeds[{k}]")) }
+    }
+    if v.get("icsFeeds").map(|a| !a.is_array() && !a.is_null()).unwrap_or(false) { bad.push("icsFeeds".into()); }
+    s.ics_feeds = feeds;
+    (Some(s), bad)
+}
+
+/// Deserialise field by field over the defaults (`skip` fields are left to the caller)
+fn lenient<T: Default + Serialize + for<'de> Deserialize<'de>>(v: &serde_json::Value, skip: &[&str]) -> (T, Vec<String>) {
+    let mut base = serde_json::to_value(T::default()).unwrap_or_default();
+    let mut bad = vec![];
+    if let (Some(obj), Some(b)) = (v.as_object(), base.as_object_mut()) {
+        for (k, val) in obj {
+            if skip.contains(&k.as_str()) { continue; }
+            let mut trial = serde_json::Value::Object(b.clone());
+            trial[k] = val.clone();
+            if serde_json::from_value::<T>(trial).is_ok() { b.insert(k.clone(), val.clone()); } else { bad.push(k.clone()); }
+        }
+    }
+    (serde_json::from_value(base).unwrap_or_default(), bad)
 }
 
 /// v1.3 HotkeyModifiers (MOD_ALT 1, MOD_CONTROL 2, MOD_SHIFT 4, MOD_WIN 8) + WinForms Keys
@@ -296,21 +386,38 @@ pub fn import_v13(v: &serde_json::Value) -> Settings {
 /// may be running and a restore at the end would undo its changes)
 pub static NO_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn save_settings(s: &Settings) -> std::io::Result<()> {
+pub fn save_settings(s: &Settings) -> std::io::Result<()> { save_settings_to(&own_dir(), s) }
+
+pub fn save_settings_to(dir: &std::path::Path, s: &Settings) -> std::io::Result<()> {
     if NO_SAVE.load(std::sync::atomic::Ordering::SeqCst) { return Ok(()); }
-    let dir = own_dir();
-    std::fs::create_dir_all(&dir)?;
-    let tmp = dir.join("settings.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(s).unwrap_or_default())?;
-    std::fs::rename(&tmp, dir.join("settings.json"))
+    std::fs::create_dir_all(dir)?;
+    write_atomic(&dir.join("settings.json"), &serde_json::to_vec_pretty(s).unwrap_or_default())
 }
 
-pub fn save_cache(c: &Cache) -> std::io::Result<()> {
-    let dir = own_dir();
-    std::fs::create_dir_all(&dir)?;
-    let tmp = dir.join("cache.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(c).unwrap_or_default())?;
-    std::fs::rename(tmp, dir.join("cache.json"))
+/// Write to a temp file of this writer only (process, thread, counter), then rename over the
+/// target: two writers never share a temp file, and a reader never sees half a file
+pub fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tid = format!("{:?}", std::thread::current().id()).chars().filter(|c| c.is_ascii_digit()).collect::<String>();
+    let tmp = target.with_extension(format!("tmp-{}-{tid}-{n}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    // MoveFileEx(REPLACE_EXISTING) can fail for a moment while another writer's rename lands
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries < 20 => { let _ = e; tries += 1; std::thread::sleep(std::time::Duration::from_millis(5)); }
+            Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(e); }
+        }
+    }
+}
+
+pub fn save_cache(c: &Cache) -> std::io::Result<()> { save_cache_to(&own_dir(), c) }
+
+pub fn save_cache_to(dir: &std::path::Path, c: &Cache) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    write_atomic(&dir.join("cache.json"), &serde_json::to_vec(c).unwrap_or_default())
 }
 
 /// Diagnostic log, same rules as v1.3 DiagnosticLog: a 128 KB ring (the older half is dropped
@@ -455,5 +562,59 @@ mod tests {
         c.finalize();
         assert_eq!(c.events[0].attendees.len(), 25);
         assert_eq!(c.events[0].total_attendee_count, Some(300));
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("fc-{name}-{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn bug15_one_wrong_typed_field_keeps_the_other_settings() {
+        let own = scratch("settings-own");
+        let legacy = scratch("settings-legacy");
+        let p = crate::util::protect("https://calendar.example/private/basic.ics").unwrap();
+        let file = serde_json::json!({
+            "theme": "dark", "gpu": "true", "rustHotkey": "Ctrl+Alt+K",
+            "icsFeeds": [ { "id": "ics:111122223333", "name": "Home", "protectedUrl": p, "colorPreset": "preset8", "enabled": true }, { "id": 5 } ]
+        });
+        std::fs::write(own.join("settings.json"), serde_json::to_vec(&file).unwrap()).unwrap();
+        let s = load_settings_from(&own, &legacy);
+        assert_eq!(s.theme, "dark", "good fields survive");
+        assert_eq!(s.rust_hotkey, "Ctrl+Alt+K");
+        assert!(!s.gpu, "the bad field takes its default");
+        assert_eq!(s.ics_feeds.len(), 1, "the good feed and its protected URL survive");
+        assert_eq!(s.ics_feeds[0].protected_url.as_deref(), Some(p.as_str()));
+        let kept = std::fs::read_dir(&own).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with("settings.json.bad-"));
+        assert!(kept, "the original file is kept aside");
+        // not JSON at all: kept aside too, never overwritten in place
+        std::fs::write(own.join("settings.json"), b"{ not json").unwrap();
+        let _ = load_settings_from(&own, &legacy);
+        let n = std::fs::read_dir(&own).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("settings.json.bad-")).count();
+        assert!(n >= 2, "{n}");
+        let _ = std::fs::remove_dir_all(&own);
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    fn bug16_concurrent_cache_saves_never_collide() {
+        let dir = scratch("cache-save");
+        let mut c = Cache::default();
+        c.events = (0..200).map(|k| Event { id: format!("e{k}"), title: "x".repeat(200), ..Default::default() }).collect();
+        let errs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hs: Vec<_> = (0..4).map(|_| { let (d, c, errs) = (dir.clone(), c.clone(), errs.clone()); std::thread::spawn(move || { for _ in 0..60 { if save_cache_to(&d, &c).is_err() { errs.fetch_add(1, std::sync::atomic::Ordering::SeqCst); } } }) }).collect();
+        for h in hs { h.join().unwrap(); }
+        assert_eq!(errs.load(std::sync::atomic::Ordering::SeqCst), 0, "each writer has its own temp file");
+        let back: Cache = serde_json::from_slice(&std::fs::read(dir.join("cache.json")).unwrap()).unwrap();
+        assert_eq!(back.events.len(), 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug12_last_full_sync_is_never_the_fast_sync_time() {
+        let c = Cache { synced_at_utc: Some("2026-12-16T10:00:00Z".into()), ..Default::default() };
+        assert_eq!(c.last_full_ts(), None);
     }
 }

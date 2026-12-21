@@ -119,3 +119,4 @@ const kinds = {};
 for (const d of diffs) kinds[d.kind] = (kinds[d.kind] || 0) + 1;
 fs.writeFileSync(reportPath, JSON.stringify({ days: dump.days.length, checks, diffCount: diffs.length, kinds, diffs: diffs.slice(0, 60) }, null, 2));
 console.log(`days ${dump.days.length}, checks ${checks}, differences ${diffs.length}`, kinds);
+if (diffs.length > 0) process.exitCode = 1;
