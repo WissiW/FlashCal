@@ -182,12 +182,13 @@ pub struct X {
     pub ics_duplicate: &'static str,
     pub ics_not_calendar: &'static str,
     pub ics_too_big: &'static str,
+    pub ics_too_complex: &'static str,
+    pub reminder_off: &'static str,
+    pub sync_incomplete: &'static str,
     /// "{}" = host
     pub ics_unreachable: &'static str,
     /// "{}" = HTTP status
     pub ics_http: &'static str,
-    pub ics_only: &'static str,
-    pub paste_hint: &'static str,
     /// detail sheet, while the invitation is read for its join link (2.0.3)
     pub finding_link: &'static str,
     /// 2.0.4: Work IQ errors as sentences (the codes stay in the log)
@@ -197,24 +198,26 @@ pub struct X {
     pub not_synced: &'static str,
     pub copy_failed: &'static str,
     pub open_failed: &'static str,
+    /// settings.json could not be written (2.0.5)
+    pub save_failed: &'static str,
 }
 
 pub fn extra(lang: &str) -> &'static X {
     match lang {
         "fr" => &X { data_from: "Données du {}", incomplete: "incomplètes", sync_failed: "dernière synchro en échec", quit_tray: "Quitter FlashCal",
             ics_bad_url: "Lien invalide : https:// ou webcal:// public uniquement", ics_duplicate: "Ce flux ICS est déjà ajouté", ics_not_calendar: "Ce lien ne renvoie pas de calendrier .ics",
-            ics_too_big: "Flux trop volumineux (10 Mo max)", ics_unreachable: "Impossible de joindre {}", ics_http: "Erreur HTTP {}", ics_only: "Flux ICS (sans Work IQ)", paste_hint: "Ctrl+V pour coller", finding_link: "Recherche du lien…", workiq_failed: "Synchro Microsoft 365 en échec", workiq_partial: "Microsoft 365 : certaines semaines n'ont pas pu être lues", not_synced: "Pas encore synchronisé pour le {} : actualisez", copy_failed: "Copie impossible", open_failed: "Impossible d'ouvrir le lien" },
+            ics_too_big: "Flux trop volumineux (10 Mo max)", ics_too_complex: "Flux trop complexe : une partie n'a pas été lue", reminder_off: "Désactivé", sync_incomplete: "Synchronisation incomplète", ics_unreachable: "Impossible de joindre {}", ics_http: "Erreur HTTP {}", finding_link: "Recherche du lien…", workiq_failed: "Synchro Microsoft 365 en échec", workiq_partial: "Microsoft 365 : certaines semaines n'ont pas pu être lues", not_synced: "Pas encore synchronisé pour le {} : actualisez", copy_failed: "Copie impossible", open_failed: "Impossible d'ouvrir le lien", save_failed: "Impossible d'enregistrer les réglages" },
         "es" => &X { data_from: "Datos de las {}", incomplete: "incompletos", sync_failed: "falló la última sincronización", quit_tray: "Salir de FlashCal",
             ics_bad_url: "Enlace no válido: solo https:// o webcal:// públicos", ics_duplicate: "Este calendario ICS ya está añadido", ics_not_calendar: "Este enlace no devuelve un calendario .ics",
-            ics_too_big: "Calendario demasiado grande (máx. 10 MB)", ics_unreachable: "No se puede conectar con {}", ics_http: "Error HTTP {}", ics_only: "Calendarios ICS (sin Work IQ)", paste_hint: "Ctrl+V para pegar", finding_link: "Buscando el enlace…", workiq_failed: "Falló la sincronización de Microsoft 365", workiq_partial: "Microsoft 365: no se pudieron leer algunas semanas", not_synced: "Aún sin sincronizar para el {}: actualiza", copy_failed: "No se pudo copiar", open_failed: "No se pudo abrir el enlace" },
+            ics_too_big: "Calendario demasiado grande (máx. 10 MB)", ics_too_complex: "Calendario demasiado complejo: una parte no se leyó", reminder_off: "Desactivado", sync_incomplete: "Sincronización incompleta", ics_unreachable: "No se puede conectar con {}", ics_http: "Error HTTP {}", finding_link: "Buscando el enlace…", workiq_failed: "Falló la sincronización de Microsoft 365", workiq_partial: "Microsoft 365: no se pudieron leer algunas semanas", not_synced: "Aún sin sincronizar para el {}: actualiza", copy_failed: "No se pudo copiar", open_failed: "No se pudo abrir el enlace", save_failed: "No se pudo guardar la configuración" },
         "nl" => &X { data_from: "Gegevens van {}", incomplete: "onvolledig", sync_failed: "laatste synchronisatie mislukt", quit_tray: "FlashCal afsluiten",
             ics_bad_url: "Ongeldige link: alleen openbare https:// of webcal://", ics_duplicate: "Deze ICS-agenda is al toegevoegd", ics_not_calendar: "Deze link geeft geen .ics-agenda terug",
-            ics_too_big: "Agenda te groot (max. 10 MB)", ics_unreachable: "Kan {} niet bereiken", ics_http: "HTTP-fout {}", ics_only: "ICS-agenda's (zonder Work IQ)", paste_hint: "Ctrl+V om te plakken", finding_link: "Link zoeken…", workiq_failed: "Synchronisatie met Microsoft 365 mislukt", workiq_partial: "Microsoft 365: sommige weken konden niet worden gelezen", not_synced: "Nog niet gesynchroniseerd voor {}: vernieuw", copy_failed: "Kopiëren mislukt", open_failed: "Kan de link niet openen" },
+            ics_too_big: "Agenda te groot (max. 10 MB)", ics_too_complex: "Agenda te complex: een deel is niet gelezen", reminder_off: "Uit", sync_incomplete: "Synchronisatie onvolledig", ics_unreachable: "Kan {} niet bereiken", ics_http: "HTTP-fout {}", finding_link: "Link zoeken…", workiq_failed: "Synchronisatie met Microsoft 365 mislukt", workiq_partial: "Microsoft 365: sommige weken konden niet worden gelezen", not_synced: "Nog niet gesynchroniseerd voor {}: vernieuw", copy_failed: "Kopiëren mislukt", open_failed: "Kan de link niet openen", save_failed: "Instellingen konden niet worden opgeslagen" },
         "pt" => &X { data_from: "Dados das {}", incomplete: "incompletos", sync_failed: "a última sincronização falhou", quit_tray: "Sair do FlashCal",
             ics_bad_url: "Link inválido: apenas https:// ou webcal:// públicos", ics_duplicate: "Este calendário ICS já foi adicionado", ics_not_calendar: "Este link não devolve um calendário .ics",
-            ics_too_big: "Calendário demasiado grande (máx. 10 MB)", ics_unreachable: "Não foi possível contactar {}", ics_http: "Erro HTTP {}", ics_only: "Calendários ICS (sem Work IQ)", paste_hint: "Ctrl+V para colar", finding_link: "A procurar o link…", workiq_failed: "A sincronização do Microsoft 365 falhou", workiq_partial: "Microsoft 365: não foi possível ler algumas semanas", not_synced: "Ainda não sincronizado para {}: atualize", copy_failed: "Não foi possível copiar", open_failed: "Não foi possível abrir o link" },
+            ics_too_big: "Calendário demasiado grande (máx. 10 MB)", ics_too_complex: "Calendário demasiado complexo: uma parte não foi lida", reminder_off: "Desativado", sync_incomplete: "Sincronização incompleta", ics_unreachable: "Não foi possível contactar {}", ics_http: "Erro HTTP {}", finding_link: "A procurar o link…", workiq_failed: "A sincronização do Microsoft 365 falhou", workiq_partial: "Microsoft 365: não foi possível ler algumas semanas", not_synced: "Ainda não sincronizado para {}: atualize", copy_failed: "Não foi possível copiar", open_failed: "Não foi possível abrir o link", save_failed: "Não foi possível guardar as definições" },
         _ => &X { data_from: "Data from {}", incomplete: "incomplete", sync_failed: "last sync failed", quit_tray: "Quit FlashCal",
             ics_bad_url: "Invalid link: public https:// or webcal:// only", ics_duplicate: "This ICS calendar is already added", ics_not_calendar: "This link does not return an .ics calendar",
-            ics_too_big: "Calendar too large (10 MB max)", ics_unreachable: "Cannot reach {}", ics_http: "HTTP error {}", ics_only: "ICS calendars (no Work IQ)", paste_hint: "Ctrl+V to paste", finding_link: "Looking for the link…", workiq_failed: "Microsoft 365 sync failed", workiq_partial: "Microsoft 365: some weeks could not be read", not_synced: "Not synced yet for {}: refresh", copy_failed: "Could not copy", open_failed: "Could not open the link" },
+            ics_too_big: "Calendar too large (10 MB max)", ics_too_complex: "Calendar too complex: part of it was not read", reminder_off: "Off", sync_incomplete: "Sync incomplete", ics_unreachable: "Cannot reach {}", ics_http: "HTTP error {}", finding_link: "Looking for the link…", workiq_failed: "Microsoft 365 sync failed", workiq_partial: "Microsoft 365: some weeks could not be read", not_synced: "Not synced yet for {}: refresh", copy_failed: "Could not copy", open_failed: "Could not open the link", save_failed: "Settings could not be saved" },
     }
 }

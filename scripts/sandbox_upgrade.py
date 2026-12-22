@@ -135,7 +135,8 @@ if ICS_ONLY:
     )
     env.pop("FLASHCAL_WORKIQ_PATH", None)
 t0 = time.time()
-subprocess.run([exe, "--run-offscreen", "45", "--background"], env=env, creationflags=NOWIN, timeout=120)
+rr = subprocess.run([exe, "--run-offscreen", "45", "--background"], env=env, creationflags=NOWIN, timeout=120)
+assert rr.returncode == 0, f"--run-offscreen exited {rr.returncode}"
 ran_s = round(time.time() - t0, 1)
 
 own = os.path.join(local, "FlashCal-Rust")

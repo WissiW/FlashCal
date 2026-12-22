@@ -11,9 +11,6 @@ impl Color {
         Color { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a }
     }
     pub fn with_alpha(self, a: f32) -> Self { Color { a: self.a * a, ..self } }
-    pub fn lerp(self, o: Color, t: f32) -> Self {
-        Color { r: self.r + (o.r - self.r) * t, g: self.g + (o.g - self.g) * t, b: self.b + (o.b - self.b) * t, a: self.a + (o.a - self.a) * t }
-    }
     /// CSS filter: brightness(k) approximation
     pub fn brighten(self, k: f32) -> Self {
         Color { r: (self.r * k).min(1.0), g: (self.g * k).min(1.0), b: (self.b * k).min(1.0), a: self.a }
@@ -60,8 +57,6 @@ pub fn event_colors(preset: Option<&str>, dark: bool) -> EvColors {
     EvColors { surface: Color::hex(a[0]), border: Color::hex(a[1]), accent: Color::hex(a[2]), text: Color::hex(a[3]), muted: Color::hex(a[4]) }
 }
 
-pub fn preset_count() -> usize { PRESETS.len() - 1 }
-
 /// Same tokens as styles.css :root (dark) and html[data-theme=light]
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -69,7 +64,6 @@ pub struct Theme {
     pub bg: Color,
     pub surface: Color,
     pub surface_hover: Color,
-    pub surface_active: Color,
     pub popover: Color,
     pub border: Color,
     pub border_strong: Color,
@@ -98,7 +92,6 @@ pub fn theme(dark: bool) -> Theme {
             bg: Color::hex(0x1C1C1F),
             surface: Color::hex(0x242428),
             surface_hover: Color::hex(0x2C2C31),
-            surface_active: Color::hex(0x34343A),
             popover: Color::hex(0x27272C),
             border: Color::rgba(255, 255, 255, 0.085),
             border_strong: Color::rgba(255, 255, 255, 0.15),
@@ -125,7 +118,6 @@ pub fn theme(dark: bool) -> Theme {
             bg: Color::hex(0xF6F7F9),
             surface: Color::hex(0xFFFFFF),
             surface_hover: Color::hex(0xEEF0F4),
-            surface_active: Color::hex(0xE4E7EE),
             popover: Color::hex(0xFFFFFF),
             border: Color::rgba(15, 23, 42, 0.09),
             border_strong: Color::rgba(15, 23, 42, 0.16),

@@ -51,22 +51,25 @@ If you installed 1.x with Scoop, `scoop update flashcal` does the same (manifest
 Later updates: Settings > Check opens the latest release.
 
 ## Numbers
-Same Windows 11 ARM64 laptop, median of 5 runs, warm disk cache. FlashCal 2.0.4 measured on 21 December 2026, 1.3 on 16 December 2026.
+Same Windows 11 ARM64 laptop, median of 5 runs, warm disk cache. FlashCal 2.0.5 measured on 22 December 2026, 1.3 on 16 December 2026.
 
-| | 1.3 (C# + WebView2) | 2.0.4 ARM64 | 2.0.4 x64 |
+| | 1.3 (C# + WebView2) | 2.0.5 ARM64 | 2.0.5 x64 |
 |---|---|---|---|
-| App folder | 28.8 MB, 27 files, plus the .NET runtime | 1.06 MB, 1 file | 1.24 MB, 1 file |
-| Start to first frame | about 540 ms | 62 ms | 87 ms (emulated) |
-| Open from the tray | not measured | 9 ms, 25 ms after 60 s hidden | 17 ms, 26 ms (emulated) |
-| Private memory, first frame | 235 MB, 8 processes | 19 MB, 1 process | 33 MB (emulated) |
-| Private memory, idle | 347 MB, 8 processes (hidden) | 17 MB, 7.0 MB after 60 s hidden | 33 MB, 27 MB after 60 s hidden (emulated) |
-| Event cache on disk (16 Dec data) | 1.08 MB | 0.80 MB | 0.80 MB |
+| App folder | 28.8 MB, 27 files, plus the .NET runtime | 1.13 MB, 1 exe | 1.32 MB, 1 exe |
+| Start to first frame | about 540 ms | 65 ms | 90 ms (emulated) |
+| Open from the tray | not measured | 13 ms, 24 ms after 60 s hidden | 13 ms, 24 ms (emulated) |
+| Private memory, first frame | 235 MB, 8 processes | 24 MB, 1 process | 37 MB (emulated) |
+| Private memory, idle | 347 MB, 8 processes (hidden) | 21 MB, 7.4 MB after 60 s hidden | 37 MB, 29 MB after 60 s hidden (emulated) |
+| Event cache on disk (16 Dec data) | 1.03 MB | 0.76 MB | 0.76 MB |
 
 Method:
-- Memory is the private bytes of the whole process tree. The Work IQ CLI is left out on both sides, since both versions use the same one.
-- 1.3 start time and first-frame memory: a WinForms + WebView2 host with the same HTML and data, runs 2 to 5 (run 1 was disk-cold). 1.3 hidden memory: the real 1.3 running in the tray. 2.0: `FlashCal.exe --bench`, a real window placed off screen. Idle is 2 s after the first frame. The infographic uses the ARM64 values above, rounded: 62 ms cold, 9 ms warm open, 17 MB idle, 7 MB asleep (after 60 s hidden).
+- Memory is the private bytes of the whole process tree. The Work IQ CLI is left out on both sides, since both versions use the same one. Sizes are in MB of 1,048,576 bytes.
+- 1.3 start time and first-frame memory: a WinForms + WebView2 host with the same HTML and data, runs 2 to 5 (run 1 was disk-cold). 1.3 hidden memory: the real 1.3 running in the tray. 2.0: `FlashCal.exe --bench`, a real window placed off screen. Idle is 2 s after the first frame.
+- Open from the tray is the time from the show call to the frame on screen, after a normal hide (drawing surfaces dropped, graphics device kept: `openFromHiddenWarmMs`) and after 60 s hidden (the device is released and created again: `openFromReleasedMs`). Both include the wait for the next screen refresh. Showing it again right after a hide, before anything is dropped, takes 9 ms (`toggleShowMs`).
+- The infographic uses the ARM64 values above, rounded: 65 ms cold start, 13 ms open from the tray, 21 MB idle, 7 MB asleep (after 60 s hidden).
+- Times and memory come from the last bench run on a quiet PC (22 December, 2.0.5 before its last fixes, which do not change the cost of start-up or drawing). The final proof run of 2.0.5 ran on a busy PC (the floor took 121 ms instead of 50 ms). There, the build before the last fixes and the final build, run in turn 6 times each, gave matching values: first frame 93 and 95 ms, open from the tray 19 and 19.5 ms, idle 20 and 19 MB. The exe sizes are those of the final build.
 - The x64 build was measured on the same ARM64 PC under the x64 emulator, which is slower and uses more memory than a real x64 PC. Its sizes are exact, its times and memory are upper bounds.
-- The floor, the same exe drawing a plain colour only, is 52 ms to first frame and 5.3 MB after 60 s hidden on ARM64: what is left above it is the cost of Windows itself.
+- The floor, the same exe drawing a plain colour only, is 50 ms to first frame and 5.3 MB after 60 s hidden on ARM64: what is left above it is the cost of Windows itself.
 
 ## Contributors
 Thanks to everyone who helped shape FlashCal.
@@ -81,7 +84,7 @@ Thanks to everyone who helped shape FlashCal.
 Everything stays on your PC. ICS URLs are encrypted with Windows DPAPI (current user) and never written to logs or file names (feeds are stored under a hash). The diagnostic log, `%LocalAppData%\FlashCal-Rust\flashcal-rs.log`, is a 128 KB ring with URLs cut to the host, and never holds titles, attendees or secrets. ICS feeds are fetched over `https` only, with private, loopback and link-local addresses refused (in every IP form, for names that resolve to them, and for the address actually connected), every redirect checked, 10 MB and 60 s at most, and limits on recurrence rules. Meeting links go through one check before they open: https with a real host, or the Teams links FlashCal builds. Join links found in an invitation are stored in `links.json` (event id and link only, never the invitation text). The update check is one request to the GitHub Releases API, only when you click Check. No telemetry.
 
 ## Build from source
-Rust stable with the `aarch64-pc-windows-gnullvm` and `x86_64-pc-windows-gnullvm` targets and [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH` (user install, no Visual Studio needed).
+Rust 1.85 or later with a `gnullvm` host toolchain, the `aarch64-pc-windows-gnullvm` and `x86_64-pc-windows-gnullvm` targets, and the `ucrt` release of [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH` (user install, no Visual Studio needed). CONTRIBUTING.md has the rustup commands.
 
 ```bash
 cargo build --release --target aarch64-pc-windows-gnullvm    # ARM64

@@ -136,8 +136,54 @@ pub fn next_meeting(events: &[Event], vis: &[usize], now: i64) -> Option<Next> {
 
 pub fn hm(t: DateTime<Local>) -> String { format!("{:02}:{:02}", t.hour(), t.minute()) }
 
-pub fn free_slots(events: &[Event], st: &Settings, sel: NaiveDate, week: bool, now: DateTime<Local>, tr: &Tr) -> (usize, String) {
+/// The dates free slots evaluate (one list for the slots and for the "synced?" check): the
+/// selected day, or 3 workdays from it (weekends skipped, the rest of today skipped after work
+/// hours); dates in the past and a today already over are left out.
+pub fn slot_dates(st: &Settings, sel: NaiveDate, week: bool, now: DateTime<Local>) -> Vec<NaiveDate> {
     let day_count = if week { 3 } else { 1 };
+    let sh = st.workday_start_hour.clamp(5, 14);
+    let eh = st.workday_end_hour.clamp(sh + 1, 23);
+    let today = now.date_naive();
+    let rounded = round15(now);
+    let mut dates = vec![];
+    let mut cur = sel;
+    if day_count > 1 && cur == today && rounded >= at_hour(cur, eh) { cur = cur + Duration::days(1); }
+    while dates.len() < day_count {
+        let wd = cur.weekday().num_days_from_monday();
+        if day_count == 1 || wd < 5 { dates.push(cur); }
+        cur = cur + Duration::days(1);
+    }
+    dates.into_iter().filter(|&d| {
+        if d < today { return false; }
+        let eff = if d == today && rounded > at_hour(d, sh) { rounded } else { at_hour(d, sh) };
+        eff < at_hour(d, eh)
+    }).collect()
+}
+fn round15(now: DateTime<Local>) -> DateTime<Local> {
+    let mut r = now.with_second(0).unwrap().with_nanosecond(0).unwrap();
+    let m = now.minute() % 15;
+    if m != 0 || now.second() > 0 { r = r + Duration::minutes((15 - m) as i64); }
+    r
+}
+fn at_hour(d: NaiveDate, h: u32) -> DateTime<Local> { Local.from_local_datetime(&d.and_hms_opt(h, 0, 0).unwrap()).earliest().unwrap() }
+
+/// The calendars free slots rely on: the day view's choice (the "default" alias resolved), or,
+/// with no choice and no default calendar (ICS only), every calendar listed. A chosen calendar
+/// the list lacks is still waited for (unknown, never free); only a feed that is no longer on
+/// is not
+pub fn slot_calendars(st: &Settings, cals: &[crate::model::Calendar]) -> Vec<String> {
+    let e = enabled_ids(st, cals);
+    let ids: Vec<String> = if e.is_empty() { cals.iter().map(|c| c.id.clone()).collect() } else { e.into_iter().filter(|x| x != "default").collect() };
+    ids.into_iter().filter(|id| !id.starts_with(crate::ics::ID_PREFIX) || st.ics_feeds.iter().any(|f| f.id == *id && f.enabled)).collect()
+}
+
+/// "GMT" or "UTC+01:00" for the offset of `t`
+fn tz_label(t: DateTime<Local>) -> String {
+    let off = t.offset().local_minus_utc() / 60;
+    if off == 0 { "GMT".to_string() } else { format!("UTC{}{:02}:{:02}", if off >= 0 { "+" } else { "-" }, off.abs() / 60, off.abs() % 60) }
+}
+
+pub fn free_slots(events: &[Event], st: &Settings, sel: NaiveDate, week: bool, now: DateTime<Local>, tr: &Tr) -> (usize, String) {
     let sh = st.workday_start_hour.clamp(5, 14);
     let eh = st.workday_end_hour.clamp(sh + 1, 23);
     let min_m = st.min_free_slot_minutes.max(15) as i64;
@@ -147,20 +193,11 @@ pub fn free_slots(events: &[Event], st: &Settings, sel: NaiveDate, week: bool, n
             && (enabled.is_empty() || e.calendar_id.as_ref().map(|c| enabled.contains(c)).unwrap_or(true))
     }).collect();
     let today = now.date_naive();
-    let mut rounded = now.with_second(0).unwrap().with_nanosecond(0).unwrap();
-    let m = now.minute() % 15;
-    if m != 0 || now.second() > 0 { rounded = rounded + Duration::minutes((15 - m) as i64); }
-    let at = |d: NaiveDate, h: u32| Local.from_local_datetime(&d.and_hms_opt(h, 0, 0).unwrap()).earliest().unwrap();
-
-    let mut dates = vec![];
-    let mut cur = sel;
-    if day_count > 1 && cur == today && rounded >= at(cur, eh) { cur = cur + Duration::days(1); }
-    while dates.len() < day_count {
-        let wd = cur.weekday().num_days_from_monday();
-        if day_count == 1 || wd < 5 { dates.push(cur); }
-        cur = cur + Duration::days(1);
-    }
+    let rounded = round15(now);
+    let at = at_hour;
+    let dates = slot_dates(st, sel, week, now);
     let mut lines = vec![];
+    let mut shown: Vec<NaiveDate> = vec![];
     let mut total = 0;
     for d in dates {
         if d < today { continue; }
@@ -192,14 +229,17 @@ pub fn free_slots(events: &[Event], st: &Settings, sel: NaiveDate, week: bool, n
         }
         if e1 > free && (e1 - free) / 60 >= min_m { slots.push(format!("{}-{}", f(free), f(e1))); }
         if !slots.is_empty() {
+            shown.push(d);
             total += slots.len();
             let lbl = tr.date_short(d);
             lines.push(tr.availability_line(&lbl, &slots.join(", ")));
         }
     }
     if lines.is_empty() { return (0, tr.no_free_slots.to_string()); }
-    let off = now.offset().local_minus_utc() / 60;
-    let tz = if off == 0 { "GMT".to_string() } else { format!("UTC{}{:02}:{:02}", if off >= 0 { "+" } else { "-" }, off.abs() / 60, off.abs() % 60) };
+    // the offset of the dates advertised, not of today: across a clock change each date
+    // that differs from the first says its own
+    let tz = tz_label(at(shown[0], sh));
+    let lines: Vec<String> = lines.into_iter().zip(shown.iter()).map(|(l, d)| { let z = tz_label(at(*d, sh)); if z == tz { l } else { format!("{l} ({z})") } }).collect();
     let head = tr.availability_head(&tz);
     (total, format!("{}\n{}", head, lines.join("\n")))
 }

@@ -61,9 +61,13 @@ const WM_SHOWREQ: u32 = WM_APP + 3;
 /// show request from a second launch (pinned taskbar icon, Start menu) with the click point,
 /// like v1.3's "toggle|x|y" pipe message: wParam = x, lParam = y (screen pixels)
 const WM_SHOWREQ_AT: u32 = WM_APP + 4;
+/// a launch that waited for the first instance to start: open (never close) at the point
+const WM_SHOWREQ_OPEN: u32 = WM_APP + 5;
+/// window property of a first instance that finished starting (see launch_request)
+const READY_PROP: PCWSTR = w!("FlashCalReady");
 const ICO: &[u8] = include_bytes!("../assets/flashcal.ico");
 
-enum Ev { ShowReq(Option<(i32, i32)>), Move(f32, f32), Leave, Down(f32, f32), Up(f32, f32), Wheel(f32), Char(u16), Key(u32), Deactivate, Tray(u32), Hotkey, Timer(usize), Sync, Dpi(u32), Theme, Close, TaskbarCreated }
+enum Ev { ShowReq(Option<(i32, i32)>, bool), Move(f32, f32), Leave, Down(f32, f32), Up(f32, f32), Wheel(f32), Char(u16), Key(u32, u32), Deactivate, Tray(u32), Hotkey(i32), Timer(usize), Sync, Dpi(u32, Option<RECT>), Theme, Close, TaskbarCreated }
 
 thread_local! {
     static QUEUE: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
@@ -78,7 +82,13 @@ fn taskbar_created_msg() -> u32 {
     static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
-thread_local! { static DPI_RECT: Cell<Option<RECT>> = const { Cell::new(None) }; }
+
+/// Modifiers held when the key message being handled was sent (GetKeyState follows the
+/// message queue): Alt 1, Ctrl 2, Shift 4, Win 8, read here, not after the queue was drained
+fn key_mods() -> u32 {
+    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+    (down(VK_MENU) as u32) | (down(VK_CONTROL) as u32) << 1 | (down(VK_SHIFT) as u32) << 2 | ((down(VK_LWIN) || down(VK_RWIN)) as u32) << 3
+}
 
 fn lp_xy(lp: LPARAM) -> (f32, f32) { ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32) }
 
@@ -91,19 +101,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_LBUTTONUP => { let (x, y) = lp_xy(lp); push(Ev::Up(x, y)); LRESULT(0) }
             WM_MOUSEWHEEL => { push(Ev::Wheel(((wp.0 >> 16) & 0xFFFF) as i16 as f32)); LRESULT(0) }
             WM_CHAR => { push(Ev::Char(wp.0 as u16)); LRESULT(0) }
-            WM_KEYDOWN => { push(Ev::Key(wp.0 as u32)); LRESULT(0) }
-            WM_SYSKEYDOWN if CAPTURING.with(|c| c.get()) => { push(Ev::Key(wp.0 as u32)); LRESULT(0) }
+            WM_KEYDOWN => { push(Ev::Key(wp.0 as u32, key_mods())); LRESULT(0) }
+            WM_SYSKEYDOWN if CAPTURING.with(|c| c.get()) => { push(Ev::Key(wp.0 as u32, key_mods())); LRESULT(0) }
             WM_ACTIVATE => { if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE { push(Ev::Deactivate); } LRESULT(0) }
             WM_TRAY => { push(Ev::Tray((lp.0 & 0xFFFF) as u32)); LRESULT(0) }
-            WM_HOTKEY => { push(Ev::Hotkey); LRESULT(0) }
+            WM_HOTKEY => { push(Ev::Hotkey(wp.0 as i32)); LRESULT(0) }
             WM_TIMER => { push(Ev::Timer(wp.0)); LRESULT(0) }
             WM_SYNC => { push(Ev::Sync); LRESULT(0) }
-            WM_SHOWREQ => { push(Ev::ShowReq(None)); LRESULT(0) }
-            WM_SHOWREQ_AT => { push(Ev::ShowReq(Some((wp.0 as isize as i32, lp.0 as i32)))); LRESULT(0) }
+            WM_SHOWREQ => { push(Ev::ShowReq(None, true)); LRESULT(0) }
+            WM_SHOWREQ_AT => { push(Ev::ShowReq(Some((wp.0 as isize as i32, lp.0 as i32)), true)); LRESULT(0) }
+            WM_SHOWREQ_OPEN => { push(Ev::ShowReq(Some((wp.0 as isize as i32, lp.0 as i32)), false)); LRESULT(0) }
             WM_DPICHANGED => {
-                // the suggested rect is only valid during the message: kept for the loop
-                if lp.0 != 0 { DPI_RECT.with(|c| c.set(Some(*(lp.0 as *const RECT)))); }
-                push(Ev::Dpi((wp.0 & 0xFFFF) as u32));
+                // the suggested rect is only valid during the message: each event carries its own
+                let r = if lp.0 != 0 { Some(*(lp.0 as *const RECT)) } else { None };
+                push(Ev::Dpi((wp.0 & 0xFFFF) as u32, r));
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => { push(Ev::Theme); DefWindowProcW(hwnd, msg, wp, lp) }
@@ -145,22 +156,10 @@ fn opts() -> Opts {
     }
 }
 
-/// "Ctrl+Alt+Shift+C" -> (modifiers, virtual key)
+/// "Ctrl+Alt+Shift+C" -> (modifiers, virtual key), through the one strict chord parser
 fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
-    let mut m = MOD_NOREPEAT;
-    let mut vk = None;
-    for part in s.split('+').map(|p| p.trim().to_ascii_lowercase()) {
-        match part.as_str() {
-            "ctrl" | "control" => m |= MOD_CONTROL,
-            "alt" => m |= MOD_ALT,
-            "shift" | "maj" => m |= MOD_SHIFT,
-            "win" => m |= MOD_WIN,
-            k if k.len() == 1 => vk = Some(k.to_ascii_uppercase().as_bytes()[0] as u32),
-            k if k.starts_with('f') => vk = k[1..].parse::<u32>().ok().filter(|n| (1..=24).contains(n)).map(|n| 0x70 + n - 1),
-            _ => return None,
-        }
-    }
-    vk.map(|v| (m, v))
+    let (m, vk, _) = model::parse_chord(s)?;
+    Some((MOD_NOREPEAT | HOT_KEY_MODIFIERS(m), vk))
 }
 
 fn system_dark() -> bool {
@@ -239,6 +238,13 @@ fn snapshot(path: &str, o: &Opts) {
     };
     let mut c = cache;
     c.finalize();
+    // a fixture or a cache from before 2.0.5 has no known dates: a picture of a day (--at) is
+    // drawn as if its calendars had been synced around that day
+    if c.coverage.is_empty() {
+        let d = o.at.as_deref().and_then(|a| NaiveDateTime::parse_from_str(a, "%Y-%m-%d %H:%M").ok()).map(|n| n.date()).unwrap_or_else(|| Local::now().date_naive());
+        let ids: Vec<String> = c.calendars.iter().map(|x| x.id.clone()).chain(c.events.iter().filter_map(|e| e.calendar_id.clone())).collect();
+        for id in ids { c.add_coverage(&id, d - chrono::Duration::days(7), d + chrono::Duration::days(35)); }
+    }
     let dark = resolve_dark(o.theme.as_deref().unwrap_or(&st.theme));
     let mut app = App::new(c, src, st, dark);
     app.no_anim = true;
@@ -411,13 +417,17 @@ struct Win {
     dirty: bool,
     animating: bool,
     immediate_last: bool,
+    /// a swap chain size not applied yet (a failed resize is retried before each frame)
+    resize_pending: Option<(u32, u32)>,
+    /// the last layered frame's targets (None after an immediate frame: `hits` then)
+    layered_hits: Option<LayeredHits>,
 }
 
 impl Win {
     fn new(hwnd: HWND, dpi: u32, want_gpu: bool) -> Win {
         Win { hwnd, dpi, gpu: None, want_gpu, anchor: None, layered: std::env::var("FCR_IMMEDIATE").is_err(), visible: false, hidden_at: Instant::now(), deact_hide: None, layout_sig: 0, fails: 0, hidden_wall: None, last_frame: Instant::now(),
             mouse: (-1.0, -1.0), hits: vec![], base_hits: vec![], content_hits: vec![], base_key: 0, content_key: 0, s0: 0.0, win_h: 0.0, top: 0.0, content_h: 0.0, view_h: 0.0,
-            dirty: true, animating: false, immediate_last: false }
+            dirty: true, animating: false, immediate_last: false, resize_pending: None, layered_hits: None }
     }
     fn px(&self, v: f32) -> u32 { (v * self.dpi as f32 / 96.0).round() as u32 }
     /// Create device, swap chain and composition tree if released.
@@ -427,11 +437,15 @@ impl Win {
         let g = Gfx::new(self.want_gpu).expect("gfx");
         let t = g.create_window_target(self.hwnd, self.px(w), self.px(h)).expect("swapchain");
         self.gpu = Some(Gpu { g, t });
+        // a new swap chain has the size of now: an older pending resize is void
+        self.resize_pending = None;
         self.base_key = 0;
         self.content_key = 0;
     }
     /// Give everything graphic back (device, swap chain, surfaces, caches). Next open rebuilds it.
     fn release_gpu(&mut self) {
+        // the last frame's targets (event ids) go with the device; the next frame rebuilds them
+        self.hits = vec![]; self.base_hits = vec![]; self.content_hits = vec![]; self.layered_hits = None;
         if let Some(mut gp) = self.gpu.take() {
             gp.g.teardown_target(&mut gp.t);
             let Gpu { g, t } = gp;
@@ -488,6 +502,20 @@ fn place(hwnd: HWND, app: &mut App, offscreen: bool, anchor: Option<(i32, i32)>)
         dx
     }
 }
+
+/// WM_DPICHANGED: the suggested rect (l, t, r, b) cut to the work area and kept inside it;
+/// returns the window rect (x, y, w, h) and the layout size in DIPs actually given
+fn dpi_geometry((l, t, r, b): (i32, i32, i32, i32), dpi: u32, want: (f32, f32), work: (i32, i32, i32, i32)) -> ((i32, i32, i32, i32), (f32, f32)) {
+    let k = dpi.max(1) as f32 / 96.0;
+    let (rw, rh) = (r - l, b - t);
+    let (w, h) = fit_size((rw, rh), work, 0);
+    let (x, y) = clamp_to_work((l, t), (w, h), work);
+    ((x, y, w, h), (layout_len(w, k, want.0), layout_len(h, k, want.1)))
+}
+
+/// Layout length (DIP) of `px` physical pixels at scale `k`: the window's real size, or the
+/// setting when that is the same size rounded (no drift of a fraction at each change)
+fn layout_len(px: i32, k: f32, want: f32) -> f32 { let v = px as f32 / k; if (v - want).abs() < 1.0 { want } else { v } }
 
 /// size capped to the work area minus the gap on both sides
 fn fit_size((w, h): (i32, i32), (wl, wt, wr, wb): (i32, i32, i32, i32), gap: i32) -> (i32, i32) {
@@ -556,7 +584,7 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
     let (g, t) = (&gp.g, &mut gp.t);
     let dpi = w.dpi as f32;
     let mut animating = scrolling;
-    let mut drawn_ok = true;
+    let mut drawn_ok = resize_step(&mut w.resize_pending, &mut |pw, ph| g.resize(t, pw, ph).is_ok());
     if !w.layered || app.overlay_active() {
         // one immediate pass (sheet, popover, toast are modal and short)
         let mut f = Frame::new(w.mouse);
@@ -565,9 +593,9 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
         app.draw(g, &mut f);
         if g.end().is_err() { g.unbind(); drawn_ok = false; }
         unsafe { drawn_ok &= t.swap.Present(1, DXGI_PRESENT(0)).is_ok(); }
-        if !w.immediate_last { g.hide_layers(t); }
-        w.immediate_last = true;
+        drawn_ok &= hide_step(&mut w.immediate_last, &mut || g.hide_layers(t).is_ok());
         w.hits = f.hits;
+        w.layered_hits = None;
         w.content_h = f.content_h;
         w.view_h = f.view_h;
         animating |= f.animating;
@@ -594,10 +622,9 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
         // content: drawn once into its surface (a 3-screen window), redrawn on data/hover/minute
         // changes or when scrolling leaves the window
         let (s0, wh) = ui::App::content_window(w.content_h, w.view_h, app.scroll, if w.content_key == 0 { None } else { Some(w.s0) });
-        let in_vp = w.mouse.1 >= w.top && w.mouse.1 < w.top + w.view_h;
-        let cm = if in_vp { (w.mouse.0, w.mouse.1 - w.top + app.scroll - s0) } else { (-1.0, -1.0) };
+        let cm = content_mouse(w.mouse, dpi, w.top, w.view_h, app.scroll - s0).unwrap_or((-1.0, -1.0));
         let ch_hover = if s0 == w.s0 { w.content_hits.iter().rposition(|(r, _)| r.has(cm.0, cm.1)) } else { None };
-        let ck = app.content_key((ch_hover, (s0 * 4.0) as i64, (wh * 4.0) as i64));
+        let ck = app.content_key((ch_hover, (s0 * 4.0) as i64, (wh * 4.0) as i64, app.content_scroll_key()));
         if ck != w.content_key {
             let mut f = Frame::new(cm);
             let (wp, hp) = ((app.w * dpi / 96.0).round() as u32, (wh * dpi / 96.0).round() as u32);
@@ -613,14 +640,10 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
         if !w.immediate_last && scrolling { unsafe { let _ = DwmFlush(); } }
         w.immediate_last = false;
         // hits: chrome + content moved to the screen and clipped to the viewport
-        let vp = ui::R { x: 0.0, y: w.top, w: app.w, h: w.view_h };
         let mut hits = w.base_hits.clone();
-        for (r, a) in &w.content_hits {
-            let s = ui::R { x: r.x, y: r.y + w.top - (app.scroll - w.s0), w: r.w, h: r.h };
-            let c = s.clip_to(&vp);
-            if c.w > 0.0 && c.h > 0.0 { hits.push((c, a.clone())); }
-        }
+        hits.extend(layered_content_hits(&w.content_hits, dpi, w.top, w.view_h, app.scroll - w.s0, app.w));
         w.hits = hits;
+        w.layered_hits = Some(LayeredHits { content: w.content_hits.clone(), base: w.base_hits.clone(), dpi, top: w.top, view_h: w.view_h, rel: app.scroll - w.s0, w: app.w });
     }
     let cpu = t0.elapsed().as_secs_f64() * 1000.0;
     w.gpu = Some(gp);
@@ -629,26 +652,48 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
     // now the size of this layout is known: a target past its end is brought back next frame
     w.layout_sig = sig;
     if app.scroll_target > (w.content_h - w.view_h).max(0.0) + 0.5 && w.content_h > 0.0 { w.dirty = true; }
-    // a failed draw is not cached as a good frame: the keys go, the next frame redraws, and a
-    // device that keeps failing is rebuilt (3 tries, then the next event tries again)
-    if !drawn_ok {
-        w.base_key = 0; w.content_key = 0;
-        w.fails += 1;
-        if w.fails <= 3 { w.dirty = true; if w.fails == 3 { w.release_gpu(); } }
-        model::log("[ui] frame not drawn (graphics error): retried");
-    } else { w.fails = 0; }
+    settle_frame(w, drawn_ok);
     let hand = w.hits.iter().rev().find(|(r, _)| r.has(w.mouse.0, w.mouse.1)).map(|(_, a)| !matches!(a, Act::CloseOverlay | Act::Swallow)).unwrap_or(false);
     HAND.with(|h| h.set(hand));
     cpu
 }
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
 
+/// A resize that failed leaves the swap chain at its old size: it stays pending, is tried again
+/// before each frame, and every frame until it works counts as failed
+fn resize_step(pending: &mut Option<(u32, u32)>, resize: &mut dyn FnMut(u32, u32) -> bool) -> bool {
+    let Some((w, h)) = *pending else { return true };
+    let ok = resize(w, h);
+    if ok { *pending = None; }
+    ok
+}
+/// The layers are hidden once before the first immediate frame; a failed hide fails the frame
+/// and is tried again (the old layers would cover the new controls)
+fn hide_step(immediate_last: &mut bool, hide: &mut dyn FnMut() -> bool) -> bool {
+    if *immediate_last { return true; }
+    *immediate_last = hide();
+    *immediate_last
+}
+
+/// After a frame: a failed draw is not cached as a good frame (the keys go, the next frame
+/// redraws, a device that keeps failing is rebuilt after 3 tries) and its hits are dropped, so a
+/// click never lands on a button the screen does not show (2.0.5)
+fn settle_frame(w: &mut Win, drawn_ok: bool) {
+    if !drawn_ok {
+        w.base_key = 0; w.content_key = 0;
+        w.hits.clear(); w.base_hits.clear(); w.content_hits.clear(); w.layered_hits = None;
+        w.fails += 1;
+        if w.fails <= 3 { w.dirty = true; if w.fails == 3 { w.release_gpu(); } }
+        model::log("[ui] frame not drawn (graphics error): retried");
+    } else { w.fails = 0; }
+}
+
 fn show(w: &mut Win, app: &mut App, activate: bool, offscreen: bool) {
     let size0 = (app.w, app.h);
     let dpi = place(w.hwnd, app, offscreen, w.anchor.take());
     if dpi != w.dpi || size0 != (app.w, app.h) {
         w.dpi = dpi;
-        if let Some(gp) = w.gpu.as_mut() { gp.g.unbind(); let _ = gp.g.resize(&mut gp.t, (app.w * dpi as f32 / 96.0).round() as u32, (app.h * dpi as f32 / 96.0).round() as u32); }
+        if let Some(gp) = w.gpu.as_mut() { gp.g.unbind(); w.resize_pending = Some(((app.w * dpi as f32 / 96.0).round() as u32, (app.h * dpi as f32 / 96.0).round() as u32)); }
         w.base_key = 0; w.content_key = 0;
     }
     // offscreen runs (snapshots, benches, self-tests) keep their overrides. A real show: the
@@ -657,7 +702,7 @@ fn show(w: &mut Win, app: &mut App, activate: bool, offscreen: bool) {
     // everything.
     let hidden = w.hidden_wall.take();
     if offscreen { app.initial_scroll(); }
-    else if hidden.is_none() || ui::reopen_is_fresh(hidden, Local::now()) { app.reopen_fresh(); }
+    else if fresh_on_show(w.visible, hidden, Local::now()) { app.reopen_fresh(); }
     w.last_frame = Instant::now();
     render(w, app);
     unsafe {
@@ -714,9 +759,18 @@ fn main() {
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe {
                 let c = wz(&tray_class());
-                match FindWindowW(PCWSTR(c.as_ptr()), PCWSTR::null()) {
-                    Ok(other) => { let mut pt = POINT::default(); let _ = GetCursorPos(&mut pt); let _ = PostMessageW(Some(other), WM_SHOWREQ_AT, WPARAM(pt.x as isize as usize), LPARAM(pt.y as isize)); }
-                    Err(_) => model::log("[ui] another FlashCal (1.3?) holds the single-instance lock: not starting"),
+                // the click point of this launch, before any wait
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                // the first instance may still be starting (lock taken, window not made yet):
+                // its window is waited for, so this launch is not dropped; a launch that waited
+                // only opens the flyout (the first instance may show it already)
+                let ready = |h: HWND| !GetPropW(h, READY_PROP).is_invalid();
+                match launch_request(|| FindWindowW(PCWSTR(c.as_ptr()), PCWSTR::null()).ok(), ready, 60, std::time::Duration::from_millis(50)) {
+                    Some((other, msg)) => {
+                        if PostMessageW(Some(other), msg, WPARAM(pt.x as isize as usize), LPARAM(pt.y as isize)).is_err() { model::log("[ui] could not reach the running FlashCal"); }
+                    }
+                    None => model::log("[ui] another FlashCal (1.3?) holds the single-instance lock: not starting"),
                 }
             }
             return;
@@ -754,6 +808,8 @@ fn main() {
         win.ensure_gpu_wh(ww, wh);
         let t_gfx = since_process_start_ms();
         let (cache, src) = loader.join().unwrap();
+        // a feed deleted just before the last exit is not shown, and the worker saves the file
+        let (cache, reconciled) = model::startup_cache(cache, &st, !model::SETTINGS_READ_ONLY.load(std::sync::atomic::Ordering::SeqCst));
         let t_data = since_process_start_ms();
         let mut app = App::new(cache, src, st.clone(), dark0);
         app.has_workiq = mcp::resolve_exe(&st).is_some();
@@ -776,8 +832,10 @@ fn main() {
         // tray + hotkey
         let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY, ..Default::default() };
         if let Some(i) = load_tray_icon() { nid.hIcon = i; }
-        let hk = parse_hotkey(&st.rust_hotkey).or(parse_hotkey("Ctrl+Alt+Shift+C")).unwrap();
-        let hk_ok = offscreen || RegisterHotKey(Some(hwnd), 1, hk.0, hk.1).is_ok();
+        // the settings hold a valid chord (model::sane): the one we register is the one shown
+        let mut owned: Option<Owned> = None;
+        if !offscreen { owned = rebind(None, &st.rust_hotkey, &mut |id| parse_hotkey(&st.rust_hotkey).map(|(m, vk)| RegisterHotKey(Some(hwnd), id, m, vk).is_ok()).unwrap_or(false), &mut |_| true); }
+        let hk_ok = offscreen || owned.is_some();
         model::log(&format!("[ui] hotkey {} {}", st.rust_hotkey, if hk_ok { "registered" } else { "FAILED (already taken by another app)" }));
         let mut tip_now = String::new();
         set_tip(&mut nid, &app, &mut tip_now, false);
@@ -790,15 +848,18 @@ fn main() {
         let inbox: Arc<Mutex<Vec<mcp::Msg>>> = Arc::new(Mutex::new(vec![]));
         let hw = hwnd.0 as isize;
         let worker = mcp::spawn_worker(st.clone(), app.cache.clone(), inbox.clone(), move || { let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_SYNC, WPARAM(0), LPARAM(0)); });
+        if reconciled { let _ = worker.send(mcp::Cmd::Settings(Box::new(app.st.clone()))); }
         // v1.3 scheduling: quick 8-day sync first, a 42-day one only when the last is stale
         let mut startup_sync = true;
         let mut queued: Option<bool> = None;
         request_sync(&mut app, &worker, mcp::Trigger::Startup, &mut queued);
 
         if !o.background { show(&mut win, &mut app, !offscreen, offscreen); }
-        if !hk_ok { let m = if app.tr.fr { "Raccourci déjà pris par une autre app" } else { "Shortcut already used by another app" }; app.toast(m); }
+        // started: a later launch toggles the flyout (one before this only opens it)
+        if _instance.is_some() { let _ = SetPropW(hwnd, READY_PROP, Some(HANDLE(1 as *mut _))); }
+        if !hk_ok { let m = app.tr.s.shortcut_conflict; app.toast(m); }
         model::log(&format!("[ui] first frame {:.0}ms after process start (data {:.0}ms, gfx {:.0}ms)", since_process_start_ms(), t_data, t_gfx));
-        let mut down: Option<(f32, f32)> = None;
+        let mut down: Option<Option<Act>> = None;
         let mut notified: std::collections::HashSet<String> = std::collections::HashSet::new();
         // v1.3 start: the AUMID key and the start-with-Windows entry follow the settings. The
         // sandboxed packaging test does it too (its registry writes are redirected)
@@ -834,36 +895,40 @@ fn main() {
                             let _ = ReleaseCapture();
                             let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
                             if let Some((l, t)) = window_pos(hwnd) { app.st.detached_left = Some(l); app.st.detached_top = Some(t); settings_changed(&mut app, &worker); }
-                        } else { down = Some(p); }
+                        } else { down = Some(win_hit(&win, p)); }
                     }
                     Ev::Up(x, y) => {
                         let k = win.dpi as f32 / 96.0;
                         let p = (x / k, y / k);
-                        if down.take().is_some() {
-                            let act = win.hits.iter().rev().find(|(r, _)| r.has(p.0, p.1)).map(|(_, a)| a.clone());
-                            if let Some(a) = act { handle(a, &mut app, &mut win, &worker); }
+                        // the action pressed is the action done, and only if the release still
+                        // lands on the same one: a redraw in between (a sync) cannot swap it
+                        if let Some(pressed) = down.take() {
+                            if let Some(a) = released(pressed, win_hit(&win, p)) { handle(a, &mut app, &mut win, &worker); }
                             if let Some(t) = app.want_sync.take() { request_sync(&mut app, &worker, t, &mut queued); }
                         }
                     }
-                    Ev::Wheel(d) => { if app.detail.is_none() && !app.slots_open { app.scroll_target -= d / 120.0 * 100.0; } }
+                    Ev::Wheel(d) => {
+                        if app.pop == ui::Pop::Ics { ics_wheel(&mut app, d); }
+                        else if app.detail.is_none() && !app.slots_open { app.scroll_target -= d / 120.0 * 100.0; }
+                    }
                     Ev::Char(c) => {
                         if app.capturing_hotkey { }
                         else if let (cap, Some(fs)) = (field_cap(app.focus), field_mut(&mut app)) { if c >= 32 { if let Some(ch) = char::from_u32(c as u32) { if fs.chars().count() < cap { fs.push(ch); } } } }
                         else if app.search_focus && c >= 32 { if let Some(ch) = char::from_u32(c as u32) { app.query.push(ch); app.scroll = 0.0; app.scroll_target = 0.0; } }
                     }
-                    Ev::Key(vk) => {
-                        let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    Ev::Key(vk, mods) => {
+                        let ctrl = mods & 2 != 0;
                         if app.capturing_hotkey {
                             if vk == VK_ESCAPE.0 as u32 { app.capturing_hotkey = false; continue; }
-                            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
-                            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                            let is_key = (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk) || (0x70..=0x87).contains(&vk);
-                            if is_key && (ctrl || alt) {
-                                let name = if (0x70..=0x87).contains(&vk) { format!("F{}", vk - 0x6F) } else { (vk as u8 as char).to_string() };
-                                let combo = [(ctrl, "Ctrl"), (alt, "Alt"), (shift, "Shift")].iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join("+") + "+" + &name;
-                                let ok = combo == app.st.rust_hotkey || rebind_hotkey(hwnd, &combo);
-                                if ok { app.st.rust_hotkey = combo.clone(); let _ = model::save_settings(&app.st); app.toast(&i18n::Tr::fill(app.tr.s.shortcut_saved, &combo)); }
-                                else { let m = app.tr.s.shortcut_conflict; app.toast(m); }
+                            if let Some(combo) = capture_chord(vk, mods) {
+                                match rebind_hotkey(hwnd, &mut owned, &combo) {
+                                    true => {
+                                        app.st.rust_hotkey = combo.clone();
+                                        if let Err(e) = model::save_settings(&app.st) { model::log(&format!("[ui] shortcut not saved: {:?}", e.kind())); }
+                                        app.toast(&i18n::Tr::fill(app.tr.s.shortcut_saved, &combo));
+                                    }
+                                    false => { let m = app.tr.s.shortcut_conflict; app.toast(m); }
+                                }
                                 app.capturing_hotkey = false;
                             }
                             continue;
@@ -871,7 +936,7 @@ fn main() {
                         if app.pop == ui::Pop::Ics && app.focus != ui::Field::None {
                             match VIRTUAL_KEY(vk as u16) {
                                 VK_BACK => { if let Some(fs) = field_mut(&mut app) { fs.pop(); } continue; }
-                                VK_TAB => { app.focus = if app.focus == ui::Field::IcsUrl { ui::Field::IcsName } else { ui::Field::IcsUrl }; continue; }
+                                VK_TAB => { ics_tab(&mut app); continue; }
                                 VK_RETURN => { handle(Act::IcsSubmit, &mut app, &mut win, &worker); continue; }
                                 _ if ctrl && vk == 'V' as u32 => { paste_into(&mut app, hwnd); continue; }
                                 _ => {}
@@ -894,7 +959,7 @@ fn main() {
                         match VIRTUAL_KEY(vk as u16) {
                             VK_ESCAPE => {
                                 if app.menu != 0 { app.menu = 0; }
-                                else if app.month_for_create { app.month_for_create = false; app.pop = ui::Pop::Create; }
+                                else if back_to_create_form(&mut app) {}
                                 else if app.pop != ui::Pop::None { app.pop = ui::Pop::None; app.focus = ui::Field::None; }
                                 else if app.detail.is_some() { app.detail = None; }
                                 else if app.slots_open { app.slots_open = false; }
@@ -911,10 +976,12 @@ fn main() {
                             _ => {}
                         }
                     }
-                    Ev::Deactivate => { if !offscreen && !app.pinned && win.visible && app.pop != ui::Pop::Create && app.pop != ui::Pop::Ics { app.detail = None; app.slots_open = false; app.pop = ui::Pop::None; app.menu = 0; app.search_focus = false; app.capturing_hotkey = false; hide_and_trim(&mut win); win.deact_hide = Some(Instant::now()); } }
+                    Ev::Deactivate => { down = None; if !offscreen && !app.pinned && win.visible && app.pop != ui::Pop::Create && app.pop != ui::Pop::Ics { app.detail = None; app.slots_open = false; app.pop = ui::Pop::None; app.menu = 0; app.search_focus = false; app.capturing_hotkey = false; hide_and_trim(&mut win); win.deact_hide = Some(Instant::now()); } }
                     Ev::Tray(m) => {
                         if m == WM_LBUTTONUP {
-                            if win.visible { hide_and_trim(&mut win); } else if win.hidden_at.elapsed().as_millis() > 300 {
+                            // the bounce guard of a click-away hide only, as for a pinned launch: a
+                            // first click right after start or a shortcut hide is not ignored
+                            if win.visible { hide_and_trim(&mut win); } else if !show_is_bounce(&win, true) {
                                 let mut pt = POINT::default(); let _ = GetCursorPos(&mut pt);
                                 win.anchor = Some((pt.x, pt.y));
                                 remember_anchor(&mut app, (pt.x, pt.y));
@@ -932,22 +999,25 @@ fn main() {
                             if cmd.0 == 1 { break 'outer; }
                         }
                     }
-                    Ev::ShowReq(at) => {
+                    Ev::ShowReq(at, toggle) => {
                         // v1.3 ToggleFlyout: a second click on the pinned icon closes it. Clicking the
                         // taskbar first deactivates (and hides) the flyout, then the new launch
                         // arrives: ignore it when it lands right after that hide (no bounce).
-                        if win.visible && !app.pinned { hide_and_trim(&mut win); }
-                        else if show_is_bounce(&win, at.is_some()) {}
-                        else {
-                            if let Some(a) = at { remember_anchor(&mut app, a); }
-                            win.anchor = at.or(app.st.last_anchor);
-                            show(&mut win, &mut app, true, false);
-                            taskbar::refresh_async();
+                        match show_req_action(win.visible, app.pinned, toggle, show_is_bounce(&win, at.is_some())) {
+                            ReqDo::Hide => hide_and_trim(&mut win),
+                            ReqDo::Nothing => {}
+                            ReqDo::Show => {
+                                if let Some(a) = at { remember_anchor(&mut app, a); }
+                                win.anchor = at.or(app.st.last_anchor);
+                                show(&mut win, &mut app, true, false);
+                                taskbar::refresh_async();
+                            }
                         }
                     }
                     // the shortcut opens above the pinned icon (read from the
                     // taskbar), else where an icon last opened it, else in the corner
-                    Ev::Hotkey => {
+                    Ev::Hotkey(id) if !hotkey_is_ours(owned.as_ref(), id) => {}
+                    Ev::Hotkey(_) => {
                         if win.visible { hide_and_trim(&mut win); }
                         else {
                             win.anchor = taskbar::cached().or(app.st.last_anchor);
@@ -957,6 +1027,9 @@ fn main() {
                     }
                     Ev::Timer(id) => {
                         if id == 4 && quit_at.map(|q| Instant::now() > q).unwrap_or(false) { break 'outer; }
+                        // a lost wake: the answers waiting in the inbox are read anyway
+                        if id == 4 && !inbox.lock().unwrap().is_empty() { push(Ev::Sync); }
+                        if id == 4 && app.busy_watchdog(Instant::now()) { let m = app.tr.x.workiq_failed; app.toast(m); }
                         if id == 4 && !tray_ok { nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; tray_ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool(); if tray_ok { model::log("[ui] tray icon added"); } }
                         if id == 4 && !win.visible && win.gpu.is_some() && win.hidden_at.elapsed().as_secs() >= RELEASE_AFTER_S { win.release_gpu(); model::log("[ui] hidden 60 s: graphics released"); }
                         if id == 2 { request_sync(&mut app, &worker, mcp::Trigger::Timer, &mut queued); }
@@ -966,6 +1039,8 @@ fn main() {
                     }
                     Ev::Sync => {
                         let msgs: Vec<mcp::Msg> = std::mem::take(&mut *inbox.lock().unwrap());
+                        // the tooltip follows every answer, a failed sync included
+                        let any = !msgs.is_empty();
                         for m in msgs {
                             match m {
                                 mcp::Msg::Synced(c, ms, full) => {
@@ -978,12 +1053,8 @@ fn main() {
                                     for full in next_syncs(after, queued.take()) { send_sync(&mut app, &worker, full); }
                                     set_tip(&mut nid, &app, &mut tip_now, !offscreen);
                                 }
-                                mcp::Msg::IcsAdded(r) => {
-                                    app.ics.busy = false;
-                                    match r {
-                                        Ok(b) => { let n = b.1.len(); ics_added(&mut app, *b); settings_changed(&mut app, &worker); let m = if n > 0 { i18n::Tr::fill(app.tr.s.ics_added, n) } else { app.tr.s.ics_added_zero.to_string() }; app.toast(&m); set_tip(&mut nid, &app, &mut tip_now, !offscreen); }
-                                        Err(code) => { app.ics.error = Some(app.ics_error_text(&code)); }
-                                    }
+                                mcp::Msg::IcsAdded(r, session) => {
+                                    if on_ics_added(&mut app, r, session, &worker) { set_tip(&mut nid, &app, &mut tip_now, !offscreen); }
                                 }
                                 mcp::Msg::Update(r) => {
                                     app.update_busy = false;
@@ -993,7 +1064,8 @@ fn main() {
                                 mcp::Msg::Failed(e) if e == "no-source" => {
                                     app.syncing = false;
                                     app.sync_failed = true;
-                                    app.cache.last_error = Some(app.tr.s.no_source_notice.to_string());
+                                    // a code, shown in the language of the moment (error_bar_text)
+                                    app.cache.last_error = Some("no-source".into());
                                     startup_sync = false;
                                     queued = None;
                                 }
@@ -1004,20 +1076,8 @@ fn main() {
                                     startup_sync = false;
                                     if let Some(full) = queued.take() { send_sync(&mut app, &worker, full); }
                                 }
-                                mcp::Msg::Created(r) => {
-                                    app.form.busy = false;
-                                    match r {
-                                        Ok(ev) => {
-                                            app.cache.events.push(*ev);
-                                            app.cache.finalize();
-                                            app.refresh_visible();
-                                            app.pop = ui::Pop::None;
-                                            app.focus = ui::Field::None;
-                                            let m = app.tr.s.created_ok; app.toast(m);
-                                            request_sync(&mut app, &worker, mcp::Trigger::Manual, &mut queued);
-                                        }
-                                        Err(_) => { app.form.error = Some(app.tr.x.workiq_failed.into()); }
-                                    }
+                                mcp::Msg::Created(r, session) => {
+                                    if on_created(&mut app, r, session) { request_sync(&mut app, &worker, mcp::Trigger::Manual, &mut queued); }
                                 }
                                 mcp::Msg::Links(found, asked) => {
                                     if !found.is_empty() {
@@ -1026,25 +1086,34 @@ fn main() {
                                     }
                                     if asked.is_some() && app.link_pending == asked { app.link_pending = None; }
                                 }
-                                mcp::Msg::RsvpDone(id, verb, r) => {
-                                    if r.is_ok() {
-                                        if let Some(e) = app.cache.events.iter_mut().find(|e| e.id == id) {
-                                            e.response_status = Some(match verb.as_str() { "accept" => "accepted", "decline" => "declined", _ => "tentativelyAccepted" }.into());
-                                        }
-                                        app.refresh_visible();
-                                        let msg = app.tr.rsvp_sent; app.toast(msg);
-                                    } else { let m = app.tr.x.workiq_failed; app.toast(m); }
-                                }
+                                mcp::Msg::RsvpDone(id, verb, r) => on_rsvp_done(&mut app, &worker, &mut queued, &id, &verb, r),
                             }
                         }
+                        if any { set_tip(&mut nid, &app, &mut tip_now, !offscreen); }
                     }
-                    Ev::Dpi(d) => {
-                        if let Some(r) = DPI_RECT.with(|c| c.take()) {
-                            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                        }
+                    Ev::Dpi(d, rect) => {
                         win.dpi = d;
                         let k = d as f32 / 96.0;
-                        if let Some(gp) = win.gpu.as_mut() { gp.g.unbind(); let _ = gp.g.resize(&mut gp.t, (app.w * k).round() as u32, (app.h * k).round() as u32); }
+                        // Windows' suggestion, cut to the work area of the monitor it lands on; the
+                        // layout and the swap chain follow the size actually given
+                        if let Some(r) = rect {
+                            let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+                            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                            let _ = GetMonitorInfoW(mon, &mut mi);
+                            let wk = mi.rcWork;
+                            let want = (app.st.window_width.unwrap_or(460) as f32, app.st.window_height.unwrap_or(760) as f32);
+                            let ((x, y, w, h), (lw, lh)) = dpi_geometry((r.left, r.top, r.right, r.bottom), d, want, (wk.left, wk.top, wk.right, wk.bottom));
+                            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                            app.w = lw; app.h = lh;
+                            if app.pinned { app.st.detached_left = Some(x); app.st.detached_top = Some(y); settings_changed(&mut app, &worker); }
+                        }
+                        let mut cr = RECT::default();
+                        let (pw, ph) = if GetClientRect(hwnd, &mut cr).is_ok() && cr.right > 0 && cr.bottom > 0 {
+                            // the layout follows the client area the window really got
+                            app.w = layout_len(cr.right, k, app.w); app.h = layout_len(cr.bottom, k, app.h);
+                            (cr.right as u32, cr.bottom as u32)
+                        } else { ((app.w * k).round() as u32, (app.h * k).round() as u32) };
+                        if let Some(gp) = win.gpu.as_mut() { gp.g.unbind(); win.resize_pending = Some((pw, ph)); }
                         win.base_key = 0; win.content_key = 0;
                     }
                     Ev::Theme => { if follows_system(&app.st.theme) { let d = system_dark(); if d != app.dark { app.dark = d; apply_backdrop(hwnd, d, app.mica); } } }
@@ -1066,18 +1135,76 @@ fn main() {
             if win.visible && (win.dirty || win.animating) { render(&mut win, &mut app); }
             else if QUEUE.with(|q| q.borrow().is_empty()) { let _ = WaitMessage(); }
         }
-        let _ = worker.send(mcp::Cmd::Quit);
+        // the shortcut is released explicitly (window teardown would too, but a failure is logged)
+        if let Some(o) = owned.take() { release_all(&o, &mut |id| UnregisterHotKey(Some(hwnd), id).is_ok()); }
         if !offscreen { let _ = Shell_NotifyIconW(NIM_DELETE, &nid); }
+        // the worker gets the last settings (sent at each change, in order) and saves; a sync in
+        // flight is not waited for beyond 1 s: the next start brings the cache in line
+        let (atx, arx) = std::sync::mpsc::channel();
+        let _ = worker.send(mcp::Cmd::Quit(Some(atx)));
+        if arx.recv_timeout(std::time::Duration::from_secs(1)).is_err() { model::log("[ui] exit without the sync thread's ack (busy): next start reconciles"); }
         if !nid.hIcon.is_invalid() { let _ = DestroyIcon(nid.hIcon); }
         let (pm, _) = mem_mb();
         model::log(&format!("[ui] exit, private {:.1} MB", pm));
+        let _ = RemovePropW(hwnd, READY_PROP);
         let _ = DestroyWindow(hwnd);
     }
 }
 
+/// `f` until it gives something, at most `tries` times with a pause in between
+fn find_retry<T>(mut f: impl FnMut() -> Option<T>, tries: u32, pause: std::time::Duration) -> Option<T> {
+    for k in 0..tries.max(1) {
+        if let Some(x) = f() { return Some(x); }
+        if k + 1 < tries { std::thread::sleep(pause); }
+    }
+    None
+}
+
+/// Does a show start a fresh visit (today, the current hour, no search)? The first show and a
+/// reopen after a real absence do; a flyout shown again while visible (a launch moving it, a
+/// pinned one) keeps everything
+fn fresh_on_show(was_visible: bool, hidden: Option<chrono::DateTime<Local>>, now: chrono::DateTime<Local>) -> bool {
+    !was_visible && (hidden.is_none() || ui::reopen_is_fresh(hidden, now))
+}
+
+/// The window of the first instance and the request a second launch sends it: a toggle (a
+/// second click closes the flyout) only when the first instance was ready when this launch
+/// first looked; else it was still starting and may show its flyout now, so the request only
+/// opens. Ready = its window says so (READY_PROP, set once started), never how many looks the
+/// window took. A first instance that never says ready still gets the open request.
+fn launch_request<T: Copy>(mut find: impl FnMut() -> Option<T>, mut ready: impl FnMut(T) -> bool, tries: u32, pause: std::time::Duration) -> Option<(T, u32)> {
+    let mut first = true;
+    let mut found_first = false;
+    let w = find_retry(|| { let r = find(); found_first = first && r.is_some(); first = false; r }, tries, pause)?;
+    let ready_now = found_first && ready(w);
+    if !ready_now { let _ = find_retry(|| ready(w).then_some(()), tries, pause); }
+    Some((w, if ready_now { WM_SHOWREQ_AT } else { WM_SHOWREQ_OPEN }))
+}
+
+/// What a show request does. `toggle`: a launch or tray click on a running flyout (a second
+/// click closes it). A launch that had to wait for the first instance to start only opens:
+/// the first instance may already show its flyout, and must not hide it, only move it to the
+/// launch point.
+#[derive(Debug, PartialEq)]
+enum ReqDo { Hide, Show, Nothing }
+fn show_req_action(visible: bool, pinned: bool, toggle: bool, bounce: bool) -> ReqDo {
+    // open only, on a visible flyout: shown again at this launch's point (moved, never hidden)
+    if visible && !pinned { if toggle { ReqDo::Hide } else { ReqDo::Show } } else if bounce { ReqDo::Nothing } else { ReqDo::Show }
+}
+
+/// The action under a point of the window: a layered frame maps the point into its content
+/// like the hover does; an immediate frame tests its hits
+fn win_hit(w: &Win, p: (f32, f32)) -> Option<Act> { match &w.layered_hits { Some(l) => layered_hit(l, p), None => hit_at(&w.hits, p) } }
+
+/// The action under a point (the topmost hit)
+fn hit_at(hits: &[(ui::R, Act)], p: (f32, f32)) -> Option<Act> { hits.iter().rev().find(|(r, _)| r.has(p.0, p.1)).map(|(_, a)| a.clone()) }
+/// The action to run on release: the one pressed, if the release lands on the same one
+fn released(pressed: Option<Act>, now: Option<Act>) -> Option<Act> { match (pressed, now) { (Some(a), Some(b)) if a == b => Some(a), _ => None } }
+
 /// Tray tooltip, refreshed every 30 s and after each sync (v1.3 TrayTooltipFormatter)
 unsafe fn set_tip(nid: &mut NOTIFYICONDATAW, app: &App, cur: &mut String, live: bool) {
     let t = tip::format(&app.cache.events, &layout::enabled_ids(&app.st, &app.cache.calendars), chrono::Utc::now().timestamp(), &Local, &app.tr.lang);
+    let t = tip::with_trust(t, &app.tr.lang, (!app.tip_trusted()).then_some(app.tr.x.sync_incomplete));
     if t == *cur { return; }
     *cur = t;
     let w = wide(cur);
@@ -1092,13 +1219,15 @@ fn sync_state(app: &App) -> mcp::SyncState {
     mcp::SyncState { last_full: app.cache.last_full_ts(), has_calendars: !app.cache.calendars.is_empty(), full_interval_min: app.st.full_sync_interval_minutes }
 }
 fn send_sync(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>, full: bool) {
-    app.syncing = true;
-    let _ = worker.send(mcp::Cmd::Sync(full));
+    // a sync thread that stopped can never answer: nothing waits for it (2.0.5)
+    if worker.send(mcp::Cmd::Sync(full)).is_ok() { app.syncing = true; app.sent(0); }
+    else { app.syncing = false; app.sync_failed = true; app.cache.last_error = Some("workiq:stopped".into()); model::log("[ui] sync thread gone: sync not started"); }
 }
 /// Starts the sync the trigger calls for; while one runs, a full request waits its turn
 fn request_sync(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>, t: mcp::Trigger, queued: &mut Option<bool>) {
     let Some(full) = mcp::plan(t, &sync_state(app), chrono::Utc::now().timestamp()) else { return };
-    if app.syncing { if full || t == mcp::Trigger::CalendarsChanged { *queued = Some(queued.unwrap_or(false) || full); } return; }
+    // a sync that started before an answer was sent may not show it: one more waits its turn
+    if app.syncing { if full || t == mcp::Trigger::CalendarsChanged || t == mcp::Trigger::Rsvp { *queued = Some(queued.unwrap_or(false) || full); } return; }
     send_sync(app, worker, full);
 }
 
@@ -1122,8 +1251,8 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
             if app.month_for_create { app.form.date = d; app.month_for_create = false; app.pop = ui::Pop::Create; }
             else { app.view = View::Day; app.select(d); app.pop = ui::Pop::None; }
         }
-        Act::ToggleCal(i) => {
-            if let Some(id) = app.cache.calendars.get(i).map(|c| c.id.clone()) {
+        Act::ToggleCal(id) => {
+            if app.cache.calendars.iter().any(|c| c.id == id) {
                 let mut ids = layout::enabled_ids(&app.st, &app.cache.calendars);
                 ids.retain(|x| x != "default");
                 if let Some(p) = ids.iter().position(|x| *x == id) { ids.remove(p); } else { ids.push(id); }
@@ -1135,8 +1264,8 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
         Act::ToggleDeclined => { app.st.show_declined = !app.st.show_declined; settings_changed(app, worker); }
         Act::AddIcs => open_ics(app),
         Act::IcsColor(k) => { app.ics.color = ics::COLORS[k % ics::COLORS.len()].to_string(); }
-        Act::IcsCycle(i) => {
-            if let Some(fd) = app.st.ics_feeds.get_mut(i) {
+        Act::IcsCycle(fid) => {
+            if let Some(fd) = app.st.ics_feeds.iter_mut().find(|f| f.id == fid) {
                 let k = ics::COLORS.iter().position(|c| *c == fd.color_preset).map(|k| k + 1).unwrap_or(0) % ics::COLORS.len();
                 fd.color_preset = ics::COLORS[k].into();
                 let (id, col) = (fd.id.clone(), fd.color_preset.clone());
@@ -1145,15 +1274,21 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
                 settings_changed(app, worker);
             }
         }
-        Act::IcsDelete(i) => {
-            if i < app.st.ics_feeds.len() {
-                let fd = app.st.ics_feeds.remove(i);
-                app.st.enabled_calendar_ids.retain(|x| *x != fd.id);
+        Act::IcsDelete(fid) => {
+            if let Some(i) = app.st.ics_feeds.iter().position(|f| f.id == fid) {
+                let mut next = app.st.clone();
+                let fd = next.ics_feeds.remove(i);
+                next.enabled_calendar_ids.retain(|x| *x != fd.id);
+                // saved first: a feed the file still has would come back at the next start, so
+                // nothing is removed when the save fails
+                if let Err(e) = model::save_settings(&next) { model::log(&format!("[ui] feed not removed, settings not saved: {:?}", e.kind())); let m = app.tr.x.save_failed; app.toast(m); return; }
+                app.st = next;
                 app.cache.calendars.retain(|c| c.id != fd.id);
                 app.cache.events.retain(|e| e.calendar_id.as_deref() != Some(fd.id.as_str()));
                 app.cache.feed_errors.remove(&fd.id);
-                feeds::forget(&fd.id);
-                // the worker drops them from its cache and saves it when it gets the settings
+                app.cache.coverage.remove(&fd.id);
+                // the worker drops them from its cache, saves it and removes the stored copy
+                // when it gets the settings (one writer of the ICS folder)
                 settings_changed(app, worker);
                 app.ics.hosts.retain(|(id, _)| *id != fd.id);
                 let m = app.tr.s.ics_removed; app.toast(m);
@@ -1162,11 +1297,16 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
         Act::IcsSubmit => {
             if app.ics.busy || app.ics.url.trim().is_empty() { return; }
             if ics::normalize_feed_url(&app.ics.url).is_none() { app.ics.error = Some(app.tr.x.ics_bad_url.into()); return; }
-            app.ics.busy = true;
             app.ics.error = None;
-            let _ = worker.send(mcp::Cmd::AddIcs(app.ics.url.trim().to_string(), app.ics.name.trim().to_string(), app.ics.color.clone()));
+            app.ics.busy = worker.send(mcp::Cmd::AddIcs(app.ics.url.trim().to_string(), app.ics.name.trim().to_string(), app.ics.color.clone(), app.ics.session)).is_ok();
+            if app.ics.busy { app.sent(2); } else { app.ics.error = Some(app.ics_error_text("net")); }
         }
-        Act::CheckUpdate => { if !app.update_busy { app.update_busy = true; let _ = worker.send(mcp::Cmd::CheckUpdate); } }
+        Act::CheckUpdate => {
+            if !app.update_busy {
+                app.update_busy = worker.send(mcp::Cmd::CheckUpdate).is_ok();
+                if app.update_busy { app.sent(3); } else { let m = app.tr.s.update_check_failed; app.toast(m); }
+            }
+        }
         Act::OpenRelease => { if let Some(Ok(u)) = &app.update { if let Some(url) = u.url.as_deref().and_then(update::sanitize_release_url) { let _ = open_url(&url); } } }
         Act::SetTheme(k) => {
             app.st.theme = ["auto", "dark", "light"][k as usize].into();
@@ -1182,9 +1322,8 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
             let on = !notify::autostart_enabled();
             if notify::set_autostart(on) { app.st.auto_start = on; settings_changed(app, worker); }
         }
-        Act::ToggleMica => { app.mica = !app.mica; app.st.mica = app.mica; apply_backdrop(win.hwnd, app.dark, app.mica); settings_changed(app, worker); }
         Act::Quit => { app.quit = true; }
-        Act::Focus(fl) => { app.focus = fl; app.search_focus = false; }
+        Act::Focus(fl) => { app.focus = fl; app.search_focus = false; app.ics_reveal_focus(); }
         Act::Dur(m) => {
             if let Some(s0) = parse_hm(&app.form.start) { let e = (s0 + m as u32).min(23 * 60 + 59); app.form.end = format!("{:02}:{:02}", e / 60, e % 60); }
             app.form.all_day = false;
@@ -1218,36 +1357,41 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
             // no link from Outlook: the worker reads the invitation (once, then from links.json)
             let e = &app.cache.events[i];
             if app.has_workiq && e.join_url.is_none() && !e.id.is_empty() && !e.is_cancelled && !e.calendar_id.as_deref().unwrap_or("").starts_with(ics::ID_PREFIX) {
-                app.link_pending = Some(e.id.clone());
-                let _ = worker.send(mcp::Cmd::FindLink(e.id.clone()));
+                let id = e.id.clone();
+                app.link_pending = worker.send(mcp::Cmd::FindLink(id.clone())).is_ok().then_some(id);
             }
         }
         Act::Join(k) => {
-            let Some(i) = app.find(&k) else { return };
+            let Some(i) = app.find_exact(&k) else { return };
             let ok = links::join_target(&app.cache.events[i]).map(|u| open_url(&u)).unwrap_or(false);
             if !ok { let m = app.tr.x.open_failed; app.toast(m); }
             else if !app.pinned { app.detail = None; hide(win); }
         }
         Act::CloseOverlay => {
             if app.menu != 0 { app.menu = 0; }
-            else if app.month_for_create { app.month_for_create = false; app.pop = ui::Pop::Create; }
+            else if back_to_create_form(app) {}
             else { app.detail = None; app.slots_open = false; app.pop = ui::Pop::None; app.focus = ui::Field::None; app.capturing_hotkey = false; }
         }
         Act::Chat(k) => {
-            let Some(i) = app.find(&k) else { return };
+            let Some(i) = app.find_exact(&k) else { return };
             let ok = app.cache.events[i].join_url.as_deref().and_then(ics::teams_chat_link).map(|u| open_url(&u)).unwrap_or(false);
             if !ok { let m = app.tr.x.open_failed; app.toast(m); }
             else if !app.pinned { app.detail = None; hide(win); }
         }
         Act::CopyLink(k) => {
             let Some(i) = app.find(&k) else { return };
-            if let Some(u) = app.cache.events[i].join_url.clone() { let m = if copy_text(win.hwnd, &u) { app.tr.link_copied } else { app.tr.x.copy_failed }; app.toast(m); }
+            // the link the Join button would open (checked), never a raw cached one
+            if let Some(u) = links::join_target(&app.cache.events[i]) { let m = if copy_text(win.hwnd, &u) { app.tr.link_copied } else { app.tr.x.copy_failed }; app.toast(m); }
         }
         Act::OpenWeb(k) => {
             let Some(i) = app.find(&k) else { return };
             if let Some(u) = app.cache.events[i].web_link.clone() { if !open_url(&u) { let m = app.tr.x.open_failed; app.toast(m); } }
         }
-        Act::Rsvp(k, verb) => { let Some(i) = app.find(&k) else { return }; let id = app.cache.events[i].id.clone(); let _ = worker.send(mcp::Cmd::Rsvp(id, verb.to_string())); }
+        Act::Rsvp(k, verb) => {
+            let Some(i) = app.find_exact(&k).filter(|&i| ui::can_rsvp(&app.cache.events[i])) else { return };
+            let id = app.cache.events[i].id.clone();
+            if worker.send(mcp::Cmd::Rsvp(id, verb.to_string())).is_err() { let m = app.tr.x.workiq_failed; app.toast(m); }
+        }
         Act::WorkStart => { app.st.workday_start_hour = if app.st.workday_start_hour >= 10 { 7 } else { app.st.workday_start_hour + 1 }; }
         Act::WorkEnd => { app.st.workday_end_hour = if app.st.workday_end_hour >= 20 { 16 } else { app.st.workday_end_hour + 1 }; }
         Act::SlotDay => app.slot_week = false,
@@ -1269,14 +1413,92 @@ fn open_ics(app: &mut App) {
     let used: Vec<&str> = app.st.ics_feeds.iter().map(|f| f.color_preset.as_str()).collect();
     let color = ics::COLORS.iter().find(|c| !used.contains(c)).copied().unwrap_or(ics::COLORS[app.st.ics_feeds.len() % ics::COLORS.len()]);
     let hosts = app.st.ics_feeds.iter().map(|f| (f.id.clone(), feeds::feed_url(f).map(|u| ics::host_hint(&u)).unwrap_or_else(|| "ICS".into()))).collect();
-    app.ics = ui::IcsForm { url: String::new(), name: String::new(), color: color.into(), busy: false, error: None, hosts };
+    app.form_seq += 1;
+    app.ics = ui::IcsForm { url: String::new(), name: String::new(), color: color.into(), busy: false, error: None, hosts, scroll: 0.0, session: app.form_seq };
     toggle_pop(app, ui::Pop::Ics);
     app.pop = ui::Pop::Ics;
     app.focus = ui::Field::IcsUrl;
+    app.ics_reveal_focus();
+}
+
+/// Tab in the feeds sheet: the URL and the name take turns
+fn ics_tab(app: &mut App) {
+    app.focus = if app.focus == ui::Field::IcsUrl { ui::Field::IcsName } else { ui::Field::IcsUrl };
+    app.ics_reveal_focus();
+}
+
+/// Escape or a click outside the Create form's own date picker goes back to the form
+fn back_to_create_form(app: &mut App) -> bool {
+    if !app.month_for_create || app.pop != ui::Pop::Month { return false; }
+    app.month_for_create = false;
+    app.pop = ui::Pop::Create;
+    true
+}
+
+/// The answer to a create request: the event joins the calendar whatever happened to the form
+/// since; the form (busy, error, closing) is touched only when it is still the one that asked.
+/// Returns true when an event was created.
+fn on_created(app: &mut App, r: Result<Box<model::Event>, String>, session: u64) -> bool {
+    // the form's own date picker is part of the form
+    let current = app.form.session == session && (app.pop == ui::Pop::Create || (app.pop == ui::Pop::Month && app.month_for_create));
+    // answered: its picker, even hidden by a lost focus, never brings the form back
+    if app.form.session == session { app.form.busy = false; app.month_for_create = false; }
+    match r {
+        Ok(ev) => {
+            app.cache.events.push(*ev);
+            app.cache.finalize();
+            app.refresh_visible();
+            if current { app.pop = ui::Pop::None; app.month_for_create = false; app.focus = ui::Field::None; }
+            let m = app.tr.s.created_ok; app.toast(m);
+            true
+        }
+        Err(_) => {
+            if current { app.pop = ui::Pop::Create; app.month_for_create = false; app.form.error = Some(app.tr.x.workiq_failed.into()); } else { let m = app.tr.x.workiq_failed; app.toast(m); }
+            false
+        }
+    }
+}
+
+/// The answer to an RSVP: the meeting shows the answer at once, and one fast sync brings what
+/// Outlook changed with it (queued behind a sync that is running)
+fn on_rsvp_done(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>, queued: &mut Option<bool>, id: &str, verb: &str, r: Result<(), String>) {
+    if r.is_ok() {
+        if let Some(e) = app.cache.events.iter_mut().find(|e| e.id == id) {
+            e.response_status = Some(match verb { "accept" => "accepted", "decline" => "declined", _ => "tentativelyAccepted" }.into());
+        }
+        app.refresh_visible();
+        let msg = app.tr.rsvp_sent; app.toast(msg);
+        request_sync(app, worker, mcp::Trigger::Rsvp, queued);
+    } else { let m = app.tr.x.workiq_failed; app.toast(m); }
+}
+
+/// The answer to an add-feed request: a validated feed joins the settings and the cache in any
+/// case; the form fields are reset only when the form is still the one that asked
+fn on_ics_added(app: &mut App, r: Result<Box<mcp::IcsAdded>, String>, session: u64, worker: &std::sync::mpsc::Sender<mcp::Cmd>) -> bool {
+    let current = app.ics.session == session;
+    if current { app.ics.busy = false; }
+    match r {
+        Ok(b) => {
+            let n = b.1.len();
+            ics_added(app, *b);
+            if current {
+                app.ics.url.clear();
+                app.ics.name.clear();
+                app.ics.error = None;
+                let used: Vec<String> = app.st.ics_feeds.iter().map(|f| f.color_preset.clone()).collect();
+                app.ics.color = ics::COLORS.iter().find(|c| !used.iter().any(|u| u == *c)).copied().unwrap_or("preset4").into();
+            }
+            let saved = settings_changed(app, worker);
+            let m = if !saved { app.tr.x.save_failed.to_string() } else if n > 0 { i18n::Tr::fill(app.tr.s.ics_added, n) } else { app.tr.s.ics_added_zero.to_string() };
+            app.toast(&m);
+            true
+        }
+        Err(code) => { if current { app.ics.error = Some(app.ics_error_text(&code)); app.ics_reveal_focus(); } false }
+    }
 }
 
 /// a validated feed joins the settings (enabled), the calendar list and the cache
-fn ics_added(app: &mut App, (cfg, evs, cal): mcp::IcsAdded) {
+fn ics_added(app: &mut App, (cfg, evs, cal, days): mcp::IcsAdded) {
     if app.st.enabled_calendar_ids.is_empty() {
         // an empty list means "default calendar only": keep it and add the feed
         app.st.enabled_calendar_ids = layout::enabled_ids(&app.st, &app.cache.calendars).into_iter().filter(|x| x != "default").collect();
@@ -1285,14 +1507,12 @@ fn ics_added(app: &mut App, (cfg, evs, cal): mcp::IcsAdded) {
     app.ics.hosts.push((cfg.id.clone(), feeds::feed_url(&cfg).map(|u| ics::host_hint(&u)).unwrap_or_default()));
     app.st.ics_feeds.push(cfg);
     app.cache.calendars.retain(|c| c.id != cal.id);
+    // the feed was just read: the dates it vouches for are known, and a "no source" state is over
+    feeds::note_added(&mut app.cache, &cal.id, days);
     app.cache.calendars.push(cal);
     app.cache.events.extend(evs);
     app.cache.finalize();
-    app.ics.url.clear();
-    app.ics.name.clear();
-    app.ics.error = None;
-    let used: Vec<String> = app.st.ics_feeds.iter().map(|f| f.color_preset.clone()).collect();
-    app.ics.color = ics::COLORS.iter().find(|c| !used.iter().any(|u| u == *c)).copied().unwrap_or("preset4").into();
+    if app.cache.last_error.as_deref() == Some("no-source") { app.cache.last_error = None; app.sync_failed = false; }
 }
 
 fn toggle_pop(app: &mut App, p: ui::Pop) {
@@ -1319,7 +1539,8 @@ fn parse_hm(s: &str) -> Option<u32> {
 fn open_create(app: &mut App) {
     use chrono::Timelike;
     let h = (app.now().hour() + 1).min(22);
-    app.form = ui::CreateForm { title: String::new(), date: app.sel, start: format!("{:02}:00", h), end: format!("{:02}:30", h.min(23)), all_day: false, teams: true, attendees: String::new(), location: String::new(), error: None, busy: false };
+    app.form_seq += 1;
+    app.form = ui::CreateForm { title: String::new(), date: app.sel, start: format!("{:02}:00", h), end: format!("{:02}:30", h.min(23)), all_day: false, teams: true, attendees: String::new(), location: String::new(), error: None, busy: false, session: app.form_seq };
     toggle_pop(app, ui::Pop::Create);
     app.pop = ui::Pop::Create;
     app.focus = ui::Field::Title;
@@ -1351,14 +1572,68 @@ fn submit_create(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>) {
     if !att.is_empty() { body["attendees"] = att.into(); }
     let cal = app.cache.calendars.iter().find(|c| c.is_default).map(|c| c.id.clone()).unwrap_or_else(|| "default".into());
     app.form.error = None;
-    app.form.busy = true;
-    let _ = worker.send(mcp::Cmd::Create("/me/events".into(), body, cal));
+    app.form.busy = worker.send(mcp::Cmd::Create("/me/events".into(), body, cal, app.form.session)).is_ok();
+    if app.form.busy { app.sent(1); } else { app.form.error = Some(app.tr.x.workiq_failed.into()); }
 }
 
-fn settings_changed(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>) {
+/// The wheel over the feeds sheet scrolls its list, one row per notch
+fn ics_wheel(app: &mut App, d: f32) {
+    let m = app.ics_scroll_max();
+    app.ics.scroll = (app.ics.scroll.min(m) - d / 120.0 * 46.0).clamp(0.0, m);
+}
+
+/// The content layer's targets where DirectComposition shows them (see Gfx::set_layers)
+fn layered_content_hits(content: &[(ui::R, Act)], dpi: f32, top: f32, view_h: f32, rel: f32, w: f32) -> Vec<(ui::R, Act)> {
+    let k = dpi / 96.0;
+    let (tp, hp, op) = gfx::layer_px(dpi, top, view_h, rel);
+    let vp = ui::R { x: 0.0, y: tp / k, w, h: hp / k };
+    content_hits_on_screen(content, (tp - op) / k, &vp)
+}
+
+/// The mouse in the content layer's coordinates (None outside the viewport)
+fn content_mouse(m: (f32, f32), dpi: f32, top: f32, view_h: f32, rel: f32) -> Option<(f32, f32)> {
+    let k = dpi / 96.0;
+    let (tp, hp, op) = gfx::layer_px(dpi, top, view_h, rel);
+    if m.1 >= tp / k && m.1 < (tp + hp) / k { Some((m.0, m.1 - (tp - op) / k)) } else { None }
+}
+
+/// What a layered frame's clicks are tested against: the content targets shown whole (in the
+/// content layer's coordinates) and the layer geometry of that frame, so a click is mapped
+/// into the content exactly like the hover highlight is (content_mouse), never the reverse
+#[derive(Clone, Default)]
+struct LayeredHits { content: Vec<(ui::R, Act)>, base: Vec<(ui::R, Act)>, dpi: f32, top: f32, view_h: f32, rel: f32, w: f32 }
+
+/// The action a layered frame has under the screen point `p`
+fn layered_hit(l: &LayeredHits, p: (f32, f32)) -> Option<Act> {
+    if let Some(cm) = content_mouse(p, l.dpi, l.top, l.view_h, l.rel) {
+        // only the targets the screen shows whole (the same rule as the projected hits)
+        let k = l.dpi / 96.0;
+        let (tp, hp, op) = gfx::layer_px(l.dpi, l.top, l.view_h, l.rel);
+        let vp = ui::R { x: 0.0, y: tp / k, w: l.w, h: hp / k };
+        let dy = (tp - op) / k;
+        let shown = |r: &ui::R, a: &Act| { let s = ui::R { x: r.x, y: r.y + dy, w: r.w, h: r.h }; let c = s.clip_to(&vp); c.w > 0.0 && c.h > 0.0 && !ui::cut_off_button(a, &s, &c) };
+        if let Some((_, a)) = l.content.iter().rev().find(|(r, a)| r.has(cm.0, cm.1) && shown(r, a)) { return Some(a.clone()); }
+    }
+    hit_at(&l.base, p)
+}
+
+/// The content layer's targets moved to the screen and clipped to the viewport
+fn content_hits_on_screen(content: &[(ui::R, Act)], dy: f32, vp: &ui::R) -> Vec<(ui::R, Act)> {
+    let mut hits = vec![];
+    for (r, a) in content {
+        let s = ui::R { x: r.x, y: r.y + dy, w: r.w, h: r.h };
+        let c = s.clip_to(vp);
+        if c.w > 0.0 && c.h > 0.0 && !ui::cut_off_button(a, &s, &c) { hits.push((c, a.clone())); }
+    }
+    hits
+}
+
+/// Returns whether settings.json was written (the worker gets the settings in any case)
+fn settings_changed(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>) -> bool {
     app.refresh_visible();
-    let _ = model::save_settings(&app.st);
+    let saved = model::save_settings(&app.st).map_err(|e| model::log(&format!("[ui] settings not saved: {:?}", e.kind()))).is_ok();
     let _ = worker.send(mcp::Cmd::Settings(Box::new(app.st.clone())));
+    saved
 }
 
 /// v1.3 ToastReminderService: every 30 s, events starting within the lead time, once each
@@ -1619,27 +1894,56 @@ fn field_mut(app: &mut App) -> Option<&mut String> {
     }
 }
 
-/// id of the registered global shortcut (1 or 2: a new one is registered beside the old one)
-static HOTKEY_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+/// id of the registered global shortcut (1 or 2 in turn: a new one is registered beside the old
+/// one; a higher one while an old release failed)
+/// The shortcut this window owns: its RegisterHotKey id and its chord
+#[derive(Clone, Debug, PartialEq, Default)]
+struct Owned { id: i32, chord: String, /** ids whose release failed: retried, never reused */ stale: Vec<i32> }
 
-fn rebind_hotkey(hwnd: HWND, combo: &str) -> bool {
+fn rebind_hotkey(hwnd: HWND, owned: &mut Option<Owned>, combo: &str) -> bool {
     let Some((m, vk)) = parse_hotkey(combo) else { return false };
-    let active = HOTKEY_ID.load(std::sync::atomic::Ordering::SeqCst);
-    let r = rebind_ids(active, &mut |id| unsafe { RegisterHotKey(Some(hwnd), id, m, vk).is_ok() }, &mut |id| unsafe { let _ = UnregisterHotKey(Some(hwnd), id); });
-    if let Some(id) = r { HOTKEY_ID.store(id, std::sync::atomic::Ordering::SeqCst); }
+    let r = rebind(owned.as_ref(), combo, &mut |id| unsafe { RegisterHotKey(Some(hwnd), id, m, vk).is_ok() }, &mut |id| unsafe { UnregisterHotKey(Some(hwnd), id).is_ok() });
     model::log(&format!("[ui] hotkey {combo} {}", if r.is_some() { "registered" } else { "FAILED (the previous one stays)" }));
-    r.is_some()
+    if let Some(o) = r { *owned = Some(o); true } else { false }
 }
 
-/// The new combination is registered under the spare id while the old one still works; the
-/// old one goes only once the new one is in. Returns the id now active, None when refused
-/// (the old shortcut is untouched).
-fn rebind_ids(active: i32, register: &mut dyn FnMut(i32) -> bool, unregister: &mut dyn FnMut(i32)) -> Option<i32> {
-    let spare = if active == 1 { 2 } else { 1 };
+/// Make `chord` the active shortcut. The new one is registered under the spare id while the
+/// old one still works, and the old one goes only once the new one is in; the same chord is
+/// skipped only when this window really owns it (a failed start registration is retried).
+/// Some(binding now owned), None when refused (the old binding is untouched).
+fn rebind(owned: Option<&Owned>, chord: &str, register: &mut dyn FnMut(i32) -> bool, unregister: &mut dyn FnMut(i32) -> bool) -> Option<Owned> {
+    let canon = model::parse_chord(chord)?.2;
+    if let Some(o) = owned { if o.chord == canon { return Some(o.clone()); } }
+    // never an id that may still hold a chord: one whose release failed keeps its old chord
+    // registered, and RegisterHotKey on that id would add to it
+    let taken = |id: i32| owned.map(|o| o.id == id || o.stale.contains(&id)).unwrap_or(false);
+    let spare = (1..).find(|id| !taken(*id)).unwrap_or(1);
     if !register(spare) { return None; }
-    unregister(active);
-    Some(spare)
+    // the old shortcut and any stuck before: released now, or kept tracked for the next try
+    let mut stale = vec![];
+    if let Some(o) = owned { for id in std::iter::once(o.id).chain(o.stale.iter().copied()) { if !unregister(id) { stale.push(id); } } }
+    if !stale.is_empty() { model::log("[ui] previous hotkey not released"); }
+    Some(Owned { id: spare, chord: canon, stale })
 }
+
+/// The shortcut typed in the shortcut field: `vk` and the modifiers held when it was pressed
+/// (bits as in model::parse_chord: Alt 1, Ctrl 2, Shift 4, Win 8), read by the same strict
+/// parser as the settings file (Ctrl or Alt and one key)
+fn capture_chord(vk: u32, mods: u32) -> Option<String> {
+    let is_key = (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk) || (0x70..=0x87).contains(&vk);
+    if !is_key { return None; }
+    let name = if (0x70..=0x87).contains(&vk) { format!("F{}", vk - 0x6F) } else { (vk as u8 as char).to_string() };
+    let typed = [(2, "Ctrl"), (1, "Alt"), (4, "Shift"), (8, "Win")].iter().filter(|x| mods & x.0 != 0).map(|x| x.1).collect::<Vec<_>>().join("+") + "+" + &name;
+    model::parse_chord(&typed).map(|x| x.2)
+}
+
+/// Quitting: the owned shortcut and every one whose release failed before
+fn release_all(o: &Owned, unregister: &mut dyn FnMut(i32) -> bool) {
+    for id in std::iter::once(o.id).chain(o.stale.iter().copied()) { if !unregister(id) { model::log("[ui] hotkey release failed"); } }
+}
+
+/// A WM_HOTKEY of an id this window does not own (any more) is ignored
+fn hotkey_is_ours(owned: Option<&Owned>, id: i32) -> bool { owned.map(|o| o.id == id).unwrap_or(false) }
 
 fn paste_text(hwnd: HWND) -> Option<String> {
     use windows::Win32::System::DataExchange::*;
@@ -1710,8 +2014,9 @@ fn run_selftest(win: &mut Win, app: &mut App, out: &str) {
         let qs: &[&str] = if std::env::var("FCR_ST_ASCII").is_ok() { &["copilot", "a", "zzzz", ""] } else { &["copilot", "a", "🎄", "שלום", "zzzz", ""] };
         for q in qs.iter().copied().filter(|_| on("queries")) { app.query = q.into(); frame(win, app, 2, &mut renders, &mut empty_hit_frames); }
         // popovers, menus, every setting (restored below)
+        let cal1 = app.cache.calendars.get(1).map(|c| c.id.clone()).unwrap_or_default();
         if on("pops") { for a in [Act::FreeSlots, Act::SlotWeek, Act::WorkStart, Act::WorkEnd, Act::SlotDay, Act::CloseOverlay,
-                  Act::Calendars, Act::ToggleCal(1), Act::ToggleCal(1), Act::ToggleDeclined, Act::ToggleDeclined, Act::CloseOverlay,
+                  Act::Calendars, Act::ToggleCal(cal1.clone()), Act::ToggleCal(cal1.clone()), Act::ToggleDeclined, Act::ToggleDeclined, Act::CloseOverlay,
                   Act::Settings, Act::SetTheme(2), Act::SetTheme(1), Act::OpenMenu(1), Act::OpenMenu(2), Act::SetReminder(15), Act::SetReminder(0), Act::CaptureHotkey, Act::CloseOverlay,
                   Act::DatePicker, Act::MonthNext, Act::MonthNext, Act::MonthPrev, Act::PickDate(today), Act::DatePicker, Act::CloseOverlay,
                   Act::ToggleBackdrop, Act::ViewAgenda, Act::ViewDay, Act::SetTheme(2), Act::SetTheme(1), Act::ToggleBackdrop] {
@@ -1884,7 +2189,8 @@ fn switch(takeover: bool, dry: bool) {
     ];
     let own_l = own.to_string_lossy().to_lowercase();
     let points_to_us = |v: &str| v.to_lowercase().contains(&own_l);
-    let v13_run = notify::run_value("FlashCal").filter(|v| !points_to_us(v));
+    let v13_read = notify::run_value_checked("FlashCal");
+    let v13_run = v13_read.clone().ok().flatten().filter(|v| !points_to_us(v));
     let mut plan: Vec<String> = vec![];
     if takeover {
         plan.push(format!("save v1.3 start-with-Windows entry ({}) to handback.json", if v13_run.is_some() { "present" } else if hb.exists() { "already saved" } else { "absent" }));
@@ -1912,63 +2218,85 @@ fn switch(takeover: bool, dry: bool) {
         let left = own_app_pids();
         if !left.is_empty() { model::log(&format!("[switch] {} FlashCal 2 process(es) still running after 5 s: stopped", left.len())); kill_pids_and_workiq(&left); std::thread::sleep(std::time::Duration::from_millis(300)); }
     };
-    let mut st = model::load_settings();
     // stops before any change, with a message and exit code 1
     let stop = |why: String| -> ! { model::log(&format!("[switch] {} stopped: {why}", if takeover { "takeover" } else { "handback" })); eprintln!("{} stopped: {why}", if takeover { "takeover" } else { "handback" }); std::process::exit(1) };
     if takeover {
         if let Err(e) = std::fs::create_dir_all(&app_dir).and_then(|_| std::fs::create_dir_all(&hb_dir)) { stop(format!("cannot create the app folder ({})", e.kind())); }
         // the recovery record first: a second takeover must not lose the v1.3 entry saved by
         // the first one; the v1.3 exe is kept too (a 1.3 without autostart is restarted as well)
-        if v13_run.is_some() || !hb.exists() {
-            let v13_exe = links.iter().find_map(|(l, _)| lnk_target(l)).filter(|t| !points_to_us(t));
-            if let Err(e) = std::fs::write(&hb, serde_json::to_vec_pretty(&serde_json::json!({ "v13Run": v13_run, "v13Exe": v13_exe })).unwrap()) { stop(format!("cannot save handback.json ({})", e.kind())); }
+        // a start entry that cannot be read is not "absent": nothing changes
+        if let Err(e) = &v13_read { stop(e.clone()); }
+        let own_run = match notify::run_value_checked(notify::OWN_RUN_VALUE) { Ok(v) => v.map(|v| points_to_us(&v)).unwrap_or(false), Err(e) => stop(e) };
+        if !hb.exists() && v13_run.is_none() && own_run { stop("FlashCal 2 is installed but its handback.json is missing: nothing changed".into()); }
+        if may_write_record(v13_run.is_some(), hb.exists(), own_run) {
+            let v13_exe = legacy_exe(links.iter().map(|(l, _)| lnk_target(l)), |t| points_to_us(t));
+            let record = serde_json::to_vec_pretty(&serde_json::json!({ "v13Run": v13_run, "v13Exe": v13_exe })).unwrap();
+            // never a record a handback cannot use (no 1.3 exe to restart): nothing changes
+            if let Err(e) = takeover_record_check(Some(record.clone())) { stop(format!("{e}: no FlashCal 1.3 start entry or shortcut found")); }
+            if let Err(e) = std::fs::write(&hb, record) { stop(format!("cannot save handback.json ({})", e.kind())); }
         }
-        if read_handback(std::fs::read(&hb).ok()).is_err() { stop("handback.json is not readable after writing it".into()); }
+        if let Err(e) = takeover_record_check(std::fs::read(&hb).ok()) { stop(format!("handback.json cannot undo this takeover ({e})")); }
         for (l, bk) in &links {
             if l.exists() && !bk.exists() && !lnk_target(l).map(|t| points_to_us(&t)).unwrap_or(false) {
                 if let Err(e) = std::fs::copy(l, bk) { stop(format!("cannot save the {} shortcut ({})", l.file_name().unwrap().to_string_lossy(), e.kind())); }
             }
         }
+        let me = std::env::current_exe().unwrap_or_else(|e| stop(format!("cannot locate this exe ({})", e.kind())));
         quit_own();
-        if let Ok(me) = std::env::current_exe() {
-            if me != installed {
-                let want = std::fs::metadata(&me).map(|m| m.len()).unwrap_or(0);
-                match std::fs::copy(&me, &installed) {
-                    Ok(n) if n == want && want > 0 => {}
-                    r => {
-                        // nothing else changes: v1.3 keeps running, the installed FlashCal 2 and its entries stay as they were
-                        let why = match r { Err(e) => format!("{}", e.kind()), Ok(n) => format!("copied {n} of {want} bytes") };
-                        if !sandboxed && installed.exists() { let _ = std::process::Command::new(&installed).arg("--background").spawn(); }
-                        stop(format!("could not install the exe to {} ({why})", installed.display()));
-                    }
-                }
+        if me != installed {
+            // staged next to the target and swapped in by rename: a failed copy leaves the
+            // installed exe as it was
+            let want = std::fs::metadata(&me).map(|m| m.len()).unwrap_or(0);
+            let staged = staging_path(&installed, std::process::id());
+            let r = std::fs::copy(&me, &staged).map_err(|e| format!("{}", e.kind())).and_then(|n| if n == want && want > 0 { Ok(()) } else { Err(format!("copied {n} of {want} bytes")) }).and_then(|_| std::fs::rename(&staged, &installed).map_err(|e| format!("{}", e.kind())));
+            if let Err(why) = r {
+                // nothing else changes: v1.3 keeps running, the installed FlashCal 2 and its entries stay as they were
+                let _ = std::fs::remove_file(&staged);
+                if !sandboxed && installed.exists() { let _ = std::process::Command::new(&installed).arg("--background").spawn(); }
+                stop(format!("could not install the exe to {} ({why})", installed.display()));
             }
         }
-        // only now, with FlashCal 2 in place, does v1.3 stop
-        if sandboxed { model::log("[switch] sandbox: v1.3 process left alone"); } else { kill_by_name("FlashCal.exe"); }
+        // only now, with FlashCal 2 in place, does v1.3 stop (and is waited for: the new one
+        // shares its single-instance name)
+        if sandboxed { model::log("[switch] sandbox: v1.3 process left alone"); }
+        else if let Err(e) = kill_by_name("FlashCal.exe") { stop(format!("FlashCal 1.3 could not be stopped ({e}): start entries and shortcuts unchanged")); }
+        let mut st = model::load_settings();
+        let mut failed: Vec<String> = vec![];
         let legacy: serde_json::Value = std::fs::read(model::legacy_dir().join("settings.json")).ok().and_then(|b| serde_json::from_slice(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).ok()).unwrap_or_default();
         let from13 = model::import_v13(&legacy);
         st.rust_hotkey = from13.rust_hotkey;
         st.reminder_lead_minutes = legacy.get("reminderLeadMinutes").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
         st.auto_start = true;
-        let _ = model::save_settings(&st);
-        notify::set_run_value(notify::PREVIEW_RUN_VALUE, None);
-        notify::set_run_value(notify::OWN_RUN_VALUE, Some(&format!("\"{}\" --background", installed.display())));
-        for (l, _) in &links { if l.exists() { let ok = set_lnk(l, &installed); model::log(&format!("[switch] shortcut {} -> FlashCal 2: {}", l.file_name().unwrap().to_string_lossy(), if ok { "ok" } else { "failed" })); } }
-        if !sandboxed { let _ = std::process::Command::new(&installed).arg("--background").spawn(); }
+        if model::save_settings(&st).is_err() { failed.push("settings".into()); }
+        if !notify::set_run_value(notify::PREVIEW_RUN_VALUE, None) { failed.push("preview start entry".into()); }
+        if !notify::set_run_value(notify::OWN_RUN_VALUE, Some(&format!("\"{}\" --background", installed.display()))) { failed.push("start-with-Windows entry".into()); }
+        for (l, _) in &links { if l.exists() { let ok = set_lnk(l, &installed); model::log(&format!("[switch] shortcut {} -> FlashCal 2: {}", l.file_name().unwrap().to_string_lossy(), if ok { "ok" } else { "failed" })); if !ok { failed.push(format!("shortcut {}", l.file_name().unwrap().to_string_lossy())); } } }
+        if !sandboxed && std::process::Command::new(&installed).arg("--background").spawn().is_err() { failed.push("start of FlashCal 2".into()); }
+        if !failed.is_empty() {
+            model::log(&format!("[switch] takeover incomplete: {}", failed.join(", ")));
+            eprintln!("takeover incomplete: {}", failed.join(", "));
+            std::process::exit(1);
+        }
         model::log("[switch] takeover done");
     } else {
         // no valid recovery record: nothing is changed (no entry deleted, nothing stopped)
-        let v13 = match read_handback(std::fs::read(&hb).ok()) { Ok(v) => v, Err(e) => stop(e) };
-        let v13_exe: Option<String> = std::fs::read(&hb).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v.get("v13Exe").and_then(|x| x.as_str()).map(String::from));
+        // checked before anything changes (settings included): a usable record, an exe that
+        // exists, and a saved copy of every shortcut that now points to FlashCal 2
+        let h = match read_handback(std::fs::read(&hb).ok()) { Ok(v) => v, Err(e) => stop(e) };
+        let exe = match handback_exe(&h) { Ok(x) => x, Err(e) => stop(e) };
+        if !sandboxed && !std::path::Path::new(&exe).is_file() { stop(format!("FlashCal 1.3 not found at {exe}")); }
+        for (l, bk) in &links {
+            if l.exists() && !bk.exists() && lnk_target(l).map(|t| points_to_us(&t)).unwrap_or(false) { stop(format!("no saved v1.3 copy of the {} shortcut", l.file_name().unwrap().to_string_lossy())); }
+        }
+        let mut st = model::load_settings();
         let mut failed: Vec<String> = vec![];
         st.rust_hotkey = "Ctrl+Alt+Shift+C".into();
         st.reminder_lead_minutes = 0;
         st.auto_start = false;
-        let _ = model::save_settings(&st);
+        if model::save_settings(&st).is_err() { failed.push("settings".into()); }
         quit_own();
-        notify::set_run_value(notify::PREVIEW_RUN_VALUE, None);
-        notify::set_run_value(notify::OWN_RUN_VALUE, v13.as_deref());
+        if !notify::set_run_value(notify::PREVIEW_RUN_VALUE, None) { failed.push("preview start entry".into()); }
+        if !notify::set_run_value(notify::OWN_RUN_VALUE, h.run.as_deref()) { failed.push("start-with-Windows entry".into()); }
         for (l, bk) in &links {
             if bk.exists() {
                 let ok = std::fs::copy(bk, l).is_ok();
@@ -1976,11 +2304,8 @@ fn switch(takeover: bool, dry: bool) {
                 if !ok { failed.push(format!("shortcut {}", l.file_name().unwrap().to_string_lossy())); }
             }
         }
-        // v1.3 restarts from its autostart command, else from its saved exe
-        let exe = v13.as_deref().map(|v| v.split('"').nth(1).map(|s| s.to_string()).unwrap_or(v.to_string())).or(v13_exe);
-        if let (Some(exe), false) = (exe, sandboxed) {
-            if std::process::Command::new(&exe).arg("--background").spawn().is_err() { failed.push("start of FlashCal 1.3".into()); }
-        }
+        // v1.3 restarts from its autostart command's exe, else from its saved exe
+        if !sandboxed && std::process::Command::new(&exe).arg("--background").spawn().is_err() { failed.push("start of FlashCal 1.3".into()); }
         if !failed.is_empty() {
             model::log(&format!("[switch] handback incomplete: {}", failed.join(", ")));
             eprintln!("handback incomplete: {}", failed.join(", "));
@@ -1990,16 +2315,54 @@ fn switch(takeover: bool, dry: bool) {
     }
 }
 
-/// handback.json -> the v1.3 start-with-Windows command (None: it had none)
-fn read_handback(bytes: Option<Vec<u8>>) -> Result<Option<String>, String> {
+/// The recovery record of a takeover: v1.3's start-with-Windows command (None: it had none) and
+/// the exe that restarts it (from that command, else the saved `v13Exe`)
+#[derive(Debug)]
+struct Handback { run: Option<String>, exe: Option<String> }
+
+/// handback.json, parsed once (with or without a BOM) and checked field by field: a wrong type
+/// is a broken record, never "absent"
+fn read_handback(bytes: Option<Vec<u8>>) -> Result<Handback, String> {
     let b = bytes.ok_or("handback.json missing (no takeover to undo)")?;
     let saved: serde_json::Value = serde_json::from_slice(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).map_err(|_| "handback.json unreadable".to_string())?;
-    match saved.get("v13Run") {
-        Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
-        _ => Err("handback.json has no valid v13Run entry".into()),
-    }
+    let run = match saved.get("v13Run") {
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => return Err("handback.json has no valid v13Run entry".into()),
+    };
+    let saved_exe = match saved.get("v13Exe") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => return Err("handback.json has an invalid v13Exe entry".into()),
+    };
+    Ok(Handback { exe: run.as_deref().and_then(command_exe).or(saved_exe), run })
 }
+
+/// The program of a command line (CommandLineToArgvW's rule for the first argument): inside
+/// quotes when it starts with one, else up to the first space or tab. A quoted argument after
+/// an unquoted exe is not the exe.
+fn command_exe(cmd: &str) -> Option<String> {
+    let c = cmd.trim_start();
+    let exe = match c.strip_prefix('"') { Some(q) => q.split('"').next().unwrap_or(q), None => c.split([' ', '\t']).next().unwrap_or(c) };
+    Some(exe.to_string()).filter(|e| !e.trim().is_empty())
+}
+
+/// Where a takeover copies the new exe before the rename: one file per run (process id), so a
+/// second takeover at the same time never swaps in or deletes this one's copy
+fn staging_path(installed: &std::path::Path, pid: u32) -> std::path::PathBuf { installed.with_extension(format!("exe.new-{pid}")) }
+
+/// Before a takeover changes anything: its recovery record must be one a handback can use
+fn takeover_record_check(bytes: Option<Vec<u8>>) -> Result<(), String> { read_handback(bytes).and_then(|h| handback_exe(&h)).map(|_| ()) }
+
+/// The exe a handback restarts; without one the handback changes nothing
+fn handback_exe(h: &Handback) -> Result<String, String> {
+    h.exe.clone().ok_or_else(|| "handback.json names no FlashCal 1.3 exe to restart".to_string())
+}
+
+/// A takeover writes the recovery record when v1.3's autostart entry is there to save, or on a
+/// first takeover (no record, and no start entry of ours). A record lost after a takeover is not
+/// replaced by an empty one: the takeover stops.
+fn may_write_record(v13_run: bool, hb_exists: bool, own_run: bool) -> bool { v13_run || (!hb_exists && !own_run) }
 
 /// target of a .lnk (IShellLinkW)
 fn lnk_target(path: &std::path::Path) -> Option<String> {
@@ -2029,51 +2392,112 @@ fn set_lnk(path: &std::path::Path, exe: &std::path::Path) -> bool {
         if pf.Load(PCWSTR(p.as_ptr()), STGM_READWRITE).is_err() { return false; }
         let e = wz(&exe.to_string_lossy());
         let d = wz(&exe.parent().map(|x| x.to_string_lossy().to_string()).unwrap_or_default());
-        let _ = l.SetPath(PCWSTR(e.as_ptr()));
-        let _ = l.SetWorkingDirectory(PCWSTR(d.as_ptr()));
-        let _ = l.SetIconLocation(PCWSTR(e.as_ptr()), 0);
+        // every setter checked: a shortcut half pointed at FlashCal 2 is not saved as done
+        if l.SetPath(PCWSTR(e.as_ptr())).is_err() || l.SetWorkingDirectory(PCWSTR(d.as_ptr())).is_err() || l.SetIconLocation(PCWSTR(e.as_ptr()), 0).is_err() { return false; }
         pf.Save(PCWSTR(p.as_ptr()), true).is_ok()
     }
 }
 
+/// Whether a process path is in our own folder (a whole folder of the path, case ignored);
+/// None when the path could not be read
+fn path_is_ours(path: Option<&str>, own: &str) -> Option<bool> {
+    let own = own.trim_end_matches(['\\', '/']).to_lowercase() + "\\";
+    path.map(|p| p.replace('/', "\\").to_lowercase().starts_with(&own))
+}
+
 /// FlashCal 2 is also named FlashCal.exe: never kill a process running from our own folder
-fn is_ours(pid: u32) -> bool {
+/// None when the process path cannot be read (then it is neither stopped as 1.3 nor as ours)
+fn is_ours(pid: u32) -> Option<bool> {
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
-        let mut buf = [0u16; 1024];
-        let mut n = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
-        let _ = windows::Win32::Foundation::CloseHandle(h);
-        if !ok { return false; }
-        let p = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
-        p.starts_with(&model::own_dir().to_string_lossy().to_lowercase())
+    let path = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().and_then(|h| {
+            let mut buf = [0u16; 1024];
+            let mut n = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+            ok.then(|| String::from_utf16_lossy(&buf[..n as usize]))
+        })
+    };
+    path_is_ours(path.as_deref(), &model::own_dir().to_string_lossy())
+}
+
+/// A process to stop: a pid that no longer exists is gone (ERROR_INVALID_PARAMETER); a child's
+/// handle must still be its `image` (a reused pid is someone else's process: left alone)
+fn open_to_stop(pid: u32, image: Option<&str>) -> Opened<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+    match unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) if image.is_none_or(|n| image_is(h, n)) => Opened::Handle(h),
+        Ok(h) => { let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) }; Opened::Gone }
+        Err(e) if e.code() == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() => Opened::Gone,
+        Err(_) => Opened::Denied,
     }
 }
 
-fn kill_by_name(name: &str) {
+/// Is the process behind `h` the image `name` (file name, any case)?
+fn image_is(h: windows::Win32::Foundation::HANDLE, name: &str) -> bool {
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok() };
+    ok && String::from_utf16_lossy(&buf[..n as usize]).rsplit('\\').next().is_some_and(|f| f.eq_ignore_ascii_case(name))
+}
+
+/// Stop every `name` process that is not ours (v1.3) and its workiq child, each one waited for.
+/// Err when one could not be identified, opened or seen to exit: the switch then stops.
+fn kill_by_name(name: &str) -> Result<(), String> {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return };
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|_| "process list not readable".to_string())?;
         let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut targets = vec![];
         let mut all = vec![];
+        let mut unknown = 0;
         if Process32FirstW(snap, &mut pe).is_ok() {
             loop {
                 let n = String::from_utf16_lossy(&pe.szExeFile[..pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]);
                 all.push((pe.th32ProcessID, pe.th32ParentProcessID, n.to_ascii_lowercase()));
-                if n.eq_ignore_ascii_case(name) && pe.th32ProcessID != std::process::id() && !is_ours(pe.th32ProcessID) { targets.push(pe.th32ProcessID); }
+                if n.eq_ignore_ascii_case(name) && pe.th32ProcessID != std::process::id() {
+                    match is_ours(pe.th32ProcessID) { Some(false) => targets.push(pe.th32ProcessID), Some(true) => {}, None => unknown += 1 }
+                }
                 if Process32NextW(snap, &mut pe).is_err() { break; }
             }
         }
         let _ = windows::Win32::Foundation::CloseHandle(snap);
+        if unknown > 0 { return Err(format!("{unknown} {name} process(es) of unknown origin")); }
         // the v1.3 workiq child goes with it
         let kids: Vec<u32> = all.iter().filter(|(_, ppid, n)| targets.contains(ppid) && n == "workiq.exe").map(|x| x.0).collect();
-        for pid in targets.iter().chain(kids.iter()) {
-            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, *pid) { let _ = TerminateProcess(h, 0); let _ = windows::Win32::Foundation::CloseHandle(h); }
+        let mut open = |pid: u32| open_to_stop(pid, kids.contains(&pid).then_some("workiq.exe"));
+        // stopped and waited for (5 s at most): the replacement shares its single-instance name
+        stop_all(&targets, &kids, &mut open, &mut |h| { let _ = TerminateProcess(h, 0); WaitForSingleObject(h, 5000) == windows::Win32::Foundation::WAIT_OBJECT_0 }, &mut |h| { let _ = windows::Win32::Foundation::CloseHandle(h); })
+    }
+}
+
+/// The FlashCal 1.3 exe a handback restarts: the first shortcut target that is not ours (the
+/// Start menu one may already point to FlashCal 2 while the pinned one is still 1.3)
+fn legacy_exe(mut targets: impl Iterator<Item = Option<String>>, ours: impl Fn(&str) -> bool) -> Option<String> {
+    targets.find_map(|x| x.filter(|t| !ours(t)))
+}
+
+/// a process opened to be stopped: its handle, gone (exited), or not openable
+#[derive(Clone, Copy, Debug)]
+enum Opened<H> { Handle(H), Gone, Denied }
+/// Stop `targets` (v1.3), then their `kids` (workiq). The children are opened first: once its
+/// parent is stopped a child may exit by itself, and its handle still shows that exit. A
+/// process gone before it was opened is stopped; one that cannot be opened (access denied) or
+/// is not seen to exit in time is not, and the switch stops (fail closed).
+fn stop_all<H: Copy>(targets: &[u32], kids: &[u32], open: &mut dyn FnMut(u32) -> Opened<H>, stop_wait: &mut dyn FnMut(H) -> bool, close: &mut dyn FnMut(H)) -> Result<(), String> {
+    let mut left = 0;
+    let kid_h: Vec<Opened<H>> = kids.iter().map(|p| open(*p)).collect();
+    for o in targets.iter().map(|p| open(*p)).collect::<Vec<_>>().into_iter().chain(kid_h) {
+        match o {
+            Opened::Handle(h) => { if !stop_wait(h) { left += 1; } close(h); }
+            Opened::Gone => {}
+            Opened::Denied => left += 1,
         }
     }
+    if left > 0 { return Err(format!("{left} process(es) still running")); }
+    Ok(())
 }
 
 /// FlashCal 2 processes started from our own app folder, this one excluded
@@ -2086,7 +2510,7 @@ fn own_app_pids() -> Vec<u32> {
         if Process32FirstW(snap, &mut pe).is_ok() {
             loop {
                 let n = String::from_utf16_lossy(&pe.szExeFile[..pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]);
-                if n.eq_ignore_ascii_case("FlashCal.exe") && pe.th32ProcessID != std::process::id() && is_ours(pe.th32ProcessID) { out.push(pe.th32ProcessID); }
+                if n.eq_ignore_ascii_case("FlashCal.exe") && pe.th32ProcessID != std::process::id() && is_ours(pe.th32ProcessID) == Some(true) { out.push(pe.th32ProcessID); }
                 if Process32NextW(snap, &mut pe).is_err() { break; }
             }
         }
@@ -2148,7 +2572,7 @@ fn test_recovery(out: &str) {
     let _ = worker.send(mcp::Cmd::Sync(false));
     let second = wait(&inbox);
     let pid2 = mcp::LAST_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
-    let _ = worker.send(mcp::Cmd::Quit);
+    let _ = worker.send(mcp::Cmd::Quit(None));
     let res = serde_json::json!({
         "firstSync": first.0, "firstMs": first.1, "killedPid": pid1,
         "afterKill": second.0, "afterKillMs": second.1, "newPid": pid2,
@@ -2285,6 +2709,8 @@ mod fixes_204 {
     #[test]
     fn bug21_a_sync_between_draw_and_click_never_hits_another_meeting() {
         let mut app = app_with(&[("A", "2026-12-16T10:00:00Z"), ("B", "2026-12-16T10:00:00Z")]);
+        // invitations (the answer buttons are only drawn for those, 2.0.5 list)
+        for e in app.cache.events.iter_mut() { e.response_status = Some("notResponded".into()); }
         let mut win = Win::new(HWND::default(), 96, false);
         let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
         // the RSVP button was drawn for A (index 0); then a sync reorders the cache
@@ -2317,13 +2743,15 @@ mod fixes_204 {
 
     #[test]
     fn hotkey_rebind_keeps_the_old_shortcut_until_the_new_one_works() {
+        let old = Owned { id: 1, chord: "Ctrl+Alt+C".into(), ..Default::default() };
         let mut registered = vec![1];
-        let r = rebind_ids(1, &mut |_id| false, &mut |id| registered.retain(|x| *x != id));
+        let r = rebind(Some(&old), "Ctrl+Alt+K", &mut |_id| false, &mut |id| { registered.retain(|x| *x != id); true });
         assert_eq!(r, None);
         assert_eq!(registered, vec![1], "a refused combination never loses the working one");
-        let mut registered = vec![1];
-        let r = rebind_ids(1, &mut |_id| true, &mut |id| registered.retain(|x| *x != id));
-        assert!(r.is_some());
+        let registered = std::cell::RefCell::new(vec![1]);
+        let r = rebind(Some(&old), "Ctrl+Alt+K", &mut |id| { registered.borrow_mut().push(id); true }, &mut |id| { registered.borrow_mut().retain(|x| *x != id); true });
+        assert_eq!(r, Some(Owned { id: 2, chord: "Ctrl+Alt+K".into(), ..Default::default() }));
+        assert_eq!(*registered.borrow(), vec![2]);
     }
 
     #[test]
@@ -2347,7 +2775,8 @@ mod fixes_204 {
         QUEUE.with(|q| q.borrow_mut().clear());
         let r = RECT { left: 10, top: 20, right: 700, bottom: 1160 };
         let _ = wndproc(HWND::default(), WM_DPICHANGED, WPARAM(144 | (144 << 16)), LPARAM(&r as *const RECT as isize));
-        assert_eq!(DPI_RECT.with(|c| c.get()).map(|r| (r.left, r.top, r.right, r.bottom)), Some((10, 20, 700, 1160)), "the suggested rect is kept");
+        let got = QUEUE.with(|q| q.borrow().iter().find_map(|e| if let Ev::Dpi(_, Some(r)) = e { Some((r.left, r.top, r.right, r.bottom)) } else { None }));
+        assert_eq!(got, Some((10, 20, 700, 1160)), "the suggested rect is kept");
     }
 
     #[test]
@@ -2363,8 +2792,28 @@ mod fixes_204 {
         assert!(read_handback(None).is_err(), "missing");
         assert!(read_handback(Some(b"{ not json".to_vec())).is_err(), "corrupt");
         assert!(read_handback(Some(b"{}".to_vec())).is_err(), "no v13Run key");
-        assert_eq!(read_handback(Some(br#"{"v13Run": null}"#.to_vec())), Ok(None));
-        assert_eq!(read_handback(Some(br#"{"v13Run": "\"C:\\x\\FlashCal.exe\""}"#.to_vec())).unwrap().as_deref(), Some("\"C:\\x\\FlashCal.exe\""));
+        let h = read_handback(Some(br#"{"v13Run": "\"C:\\x\\FlashCal.exe\" --background"}"#.to_vec())).unwrap();
+        assert_eq!((h.run.as_deref(), h.exe.as_deref()), (Some("\"C:\\x\\FlashCal.exe\" --background"), Some("C:\\x\\FlashCal.exe")));
+    }
+
+    #[test]
+    fn tek2_the_recovery_record_is_read_once_and_must_name_an_exe() {
+        // a 1.3 without autostart: its exe comes from the record, BOM or not
+        let mut b = vec![0xEF, 0xBB, 0xBF];
+        b.extend_from_slice(br#"{"v13Run": null, "v13Exe": "C:\\x\\FlashCal.exe"}"#);
+        let h = read_handback(Some(b)).unwrap();
+        assert_eq!((h.run, h.exe.as_deref()), (None, Some("C:\\x\\FlashCal.exe")));
+        // a wrong-typed exe is a broken record, not "no exe"
+        assert!(read_handback(Some(br#"{"v13Run": null, "v13Exe": 42}"#.to_vec())).is_err());
+        // nothing to restart: the record is valid, the handback must refuse it (handback_exe)
+        let h = read_handback(Some(br#"{"v13Run": null}"#.to_vec())).unwrap();
+        assert!(handback_exe(&h).is_err());
+        // a takeover may write a record only when 1.3's entry is there, or when no 2.0 install
+        // exists yet; an install whose record was lost is not a first takeover
+        assert!(may_write_record(true, true, true));
+        assert!(may_write_record(false, false, false));
+        assert!(!may_write_record(false, false, true), "a lost record is never replaced by an empty one");
+        assert!(!may_write_record(false, true, false), "an existing record is kept");
     }
 
     #[test]
@@ -2395,6 +2844,1107 @@ mod fixes_204 {
         }
         for u in ["https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/0", "msteams:/l/meetup-join/19%3ameeting_x%40thread.v2/0?context=%7b%7d", "msteams:/l/chat/19:meeting_x@thread.v2/conversations", "https://outlook.office.com/calendar/view/day", "https://aka.ms/EventJoin"] {
             assert!(safe_to_open(u), "{u}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fixes_205 {
+    use super::*;
+
+    #[test]
+    fn tek2_the_same_chord_is_skipped_only_when_we_own_it() {
+        // startup registration failed (another app had it): retrying the same chord registers it
+        let mut calls = 0;
+        let r = rebind(None, "Ctrl+Alt+C", &mut |_| { calls += 1; false }, &mut |_| true);
+        assert_eq!((r, calls), (None, 1), "no 'Shortcut updated' without owning it");
+        let mut calls = 0;
+        let r = rebind(None, "Ctrl+Alt+C", &mut |_| { calls += 1; true }, &mut |_| true);
+        assert_eq!((r, calls), (Some(Owned { id: 1, chord: "Ctrl+Alt+C".into(), ..Default::default() }), 1));
+        // owned: nothing to do
+        let o = Owned { id: 2, chord: "Ctrl+Alt+C".into(), ..Default::default() };
+        let r = rebind(Some(&o), "Ctrl+Alt+C", &mut |_| panic!("no registration"), &mut |_| panic!("no release"));
+        assert_eq!(r, Some(o.clone()));
+        // a WM_HOTKEY of another id is not ours
+        assert!(hotkey_is_ours(Some(&o), 2) && !hotkey_is_ours(Some(&o), 1) && !hotkey_is_ours(None, 1));
+        // a bare key never reaches RegisterHotKey
+        let r = rebind(None, "A", &mut |_| panic!("bare key registered"), &mut |_| true);
+        assert_eq!(r, None);
+    }
+
+    #[test]
+    fn tek2_each_dpi_change_keeps_its_own_rect_and_fits_the_work_area() {
+        // two WM_DPICHANGED before the loop runs: each event carries its own suggestion
+        let r1 = RECT { left: 10, top: 0, right: 700, bottom: 1140 };
+        let r2 = RECT { left: 30, top: 0, right: 950, bottom: 1520 };
+        let _ = QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        wndproc(HWND::default(), WM_DPICHANGED, WPARAM(144 | (144 << 16)), LPARAM(&r1 as *const RECT as isize));
+        wndproc(HWND::default(), WM_DPICHANGED, WPARAM(192 | (192 << 16)), LPARAM(&r2 as *const RECT as isize));
+        let evs = QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        let got: Vec<(u32, i32)> = evs.iter().filter_map(|e| if let Ev::Dpi(d, Some(r)) = e { Some((*d, r.left)) } else { None }).collect();
+        assert_eq!(got, vec![(144, 10), (192, 30)]);
+        // 460x760 DIP at 200 % is 920x1520 px: on a 1920x1040 work area it is cut to the work
+        // area, the layout gets the DIPs actually given, the position stays inside
+        let ((x, y, w, h), (lw, lh)) = dpi_geometry((30, 0, 950, 1520), 192, (460.0, 760.0), (0, 0, 1920, 1040));
+        assert_eq!((w, h), (920, 1040));
+        assert!((lw - 460.0).abs() < 0.01 && (lh - 520.0).abs() < 0.01, "{lw}x{lh}");
+        assert!(x >= 0 && y >= 0 && x + w <= 1920 && y + h <= 1040);
+        // a suggestion that fits is used as is
+        assert_eq!(dpi_geometry((100, 50, 790, 1190), 144, (460.0, 760.0), (0, 0, 2560, 1400)), ((100, 50, 690, 1140), (460.0, 760.0)));
+    }
+
+    pub(super) fn ev205(id: &str, start: &str) -> model::Event {
+        let mut e = model::Event { id: id.into(), title: format!("T {id}"), start_utc: start.into(), end_utc: start.replace("T10", "T11"), response_status: Some("none".into()), ..Default::default() };
+        e.finalize();
+        e
+    }
+    pub(super) fn app205(ids: &[(&str, &str)]) -> App {
+        let mut c = model::Cache::default();
+        c.events = ids.iter().map(|(i, s)| ev205(i, s)).collect();
+        let mut a = App::new(c, "test", model::Settings::default(), true);
+        a.no_anim = true;
+        a
+    }
+    pub(super) fn hits_of(app: &App) -> Vec<(ui::R, Act)> {
+        let g = Gfx::new(false).expect("gfx");
+        let mut hits = vec![];
+        let _ = g.render_offscreen(app.w as u32, app.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); app.draw(g, &mut f); hits = f.hits.clone(); });
+        hits
+    }
+
+    #[test]
+    fn tek2_a_cancelled_meeting_takes_no_action() {
+        let mut app = app205(&[("A", "2026-12-16T10:00:00Z")]);
+        let mut win = Win::new(HWND::default(), 96, false);
+        let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        app.detail = Some(0);
+        let act = Act::Rsvp(app.ek(0), "accept");
+        let mut c = app.cache.clone();
+        c.events[0].is_cancelled = true;
+        app.set_cache(c);
+        assert!(app.detail.is_none(), "the sheet of a meeting that was cancelled closes");
+        handle(act, &mut app, &mut win, &tx);
+        assert!(rx.try_recv().is_err(), "no answer is sent to a cancelled meeting");
+    }
+
+    #[test]
+    fn tek2_a_stopped_worker_never_leaves_the_ui_busy() {
+        let mut app = app205(&[]);
+        let mut win = Win::new(HWND::default(), 96, false);
+        let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        drop(rx);
+        send_sync(&mut app, &tx, false);
+        assert!(!app.syncing, "sync not started");
+        open_create(&mut app);
+        app.form.title = "x".into();
+        submit_create(&mut app, &tx);
+        assert!(!app.form.busy && app.form.error.is_some());
+        open_ics(&mut app);
+        app.ics.url = "https://calendar.example/x.ics".into();
+        handle(Act::IcsSubmit, &mut app, &mut win, &tx);
+        assert!(!app.ics.busy && app.ics.error.is_some());
+        handle(Act::CheckUpdate, &mut app, &mut win, &tx);
+        assert!(!app.update_busy);
+    }
+
+    #[test]
+    fn tek2_feeds_below_the_visible_list_cannot_be_deleted() {
+        let mut app = app205(&[]);
+        for k in 0..6 { app.st.ics_feeds.push(model::IcsFeed { id: format!("ics:f{k}"), name: format!("Feed {k}"), color_preset: "preset4".into(), enabled: true, ..Default::default() }); }
+        open_ics(&mut app);
+        let dels: Vec<ui::R> = hits_of(&app).into_iter().filter(|(_, a)| matches!(a, Act::IcsDelete(..))).map(|x| x.0).collect();
+        assert!(dels.len() <= 4, "only the rows the list shows have a delete button: {}", dels.len());
+        assert!(dels.iter().all(|r| r.h >= 20.0), "no sliver of a hidden row stays clickable");
+    }
+
+    #[test]
+    fn tek2_the_press_is_the_action_and_needs_the_same_release() {
+        let r = ui::R { x: 0.0, y: 0.0, w: 10.0, h: 10.0 };
+        let a = Act::Join(ui::EvKey("123".into(), 1));
+        let b = Act::Join(ui::EvKey("456".into(), 1));
+        // pressed on A's Join, a sync redrew B's Join under the same point: nothing happens
+        assert_eq!(released(hit_at(&[(r, a.clone())], (5.0, 5.0)), hit_at(&[(r, b)], (5.0, 5.0))), None);
+        assert_eq!(released(hit_at(&[(r, a.clone())], (5.0, 5.0)), hit_at(&[(r, a.clone())], (6.0, 6.0))), Some(a));
+        assert_eq!(released(None, None), None);
+    }
+
+    #[test]
+    fn tek2_calendar_toggles_and_feed_buttons_name_their_target() {
+        let mut app = app205(&[]);
+        let cal = |id: &str| model::Calendar { id: id.into(), name: id.to_uppercase(), ..Default::default() };
+        app.cache.calendars = vec![cal("a"), cal("b")];
+        app.st.enabled_calendar_ids = vec!["a".into()];
+        app.pop = ui::Pop::Calendars;
+        let tb = hits_of(&app).into_iter().map(|x| x.1).find(|a| *a == Act::ToggleCal("b".into())).expect("B's toggle drawn");
+        let mut win = Win::new(HWND::default(), 96, false);
+        let (tx, _rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        let mut c = app.cache.clone();
+        c.calendars.reverse();
+        app.set_cache(c);
+        handle(tb, &mut app, &mut win, &tx);
+        assert!(app.st.enabled_calendar_ids.contains(&"b".to_string()) && app.st.enabled_calendar_ids.contains(&"a".to_string()), "{:?}", app.st.enabled_calendar_ids);
+        // a calendar that left: nothing
+        handle(Act::ToggleCal("gone".into()), &mut app, &mut win, &tx);
+        assert_eq!(app.st.enabled_calendar_ids.len(), 2);
+    }
+
+    #[test]
+    fn tek2_a_late_answer_never_closes_a_newer_form() {
+        let mut app = app205(&[]);
+        let (tx, _rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        open_create(&mut app);
+        app.form.title = "first".into();
+        submit_create(&mut app, &tx);
+        let first = app.form.session;
+        // closed while busy, a new form opened and typed in
+        app.pop = ui::Pop::None;
+        open_create(&mut app);
+        app.form.title = "second draft".into();
+        let ev = Box::new(ev205("new", "2026-12-16T10:00:00Z"));
+        assert!(on_created(&mut app, Ok(ev), first));
+        assert!(app.pop == ui::Pop::Create && app.form.title == "second draft" && !app.form.busy, "the newer form stays open");
+        assert!(app.cache.events.iter().any(|e| e.id == "new"), "the event is in the calendar anyway");
+        // the ICS twin
+        open_ics(&mut app);
+        let old = app.ics.session;
+        open_ics(&mut app);
+        app.ics.url = "https://calendar.example/mine.ics".into();
+        assert!(!on_ics_added(&mut app, Err("net:a.example".into()), old, &tx));
+        assert!(app.ics.error.is_none() && app.ics.url == "https://calendar.example/mine.ics");
+    }
+
+    #[test]
+    fn tek2_a_failed_frame_publishes_no_clickable_target() {
+        let mut w = Win::new(HWND::default(), 96, false);
+        let r = ui::R { x: 0.0, y: 0.0, w: 50.0, h: 50.0 };
+        w.hits = vec![(r, Act::Today)]; w.base_hits = w.hits.clone(); w.content_hits = w.hits.clone();
+        w.base_key = 7; w.content_key = 9;
+        settle_frame(&mut w, false);
+        assert!(w.hits.is_empty() && w.base_hits.is_empty() && w.content_hits.is_empty() && w.base_key == 0 && w.dirty);
+        w.hits = vec![(r, Act::Today)];
+        settle_frame(&mut w, true);
+        assert_eq!(w.hits.len(), 1);
+        assert_eq!(w.fails, 0);
+    }
+
+    #[test]
+    fn tek2_the_no_events_message_stays_in_place() {
+        // an empty day: the content layer is redrawn when it scrolls (the message is drawn at the
+        // top of the visible part); a day with events is moved, not redrawn
+        let mut app = app205(&[]);
+        app.sel = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        app.refresh_visible();
+        app.scroll = 0.0;
+        let k0 = app.content_scroll_key();
+        app.scroll = 300.0;
+        assert_ne!(app.content_scroll_key(), k0);
+        let mut busy = app205(&[("A", "2026-12-20T10:00:00Z")]);
+        busy.sel = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        busy.refresh_visible();
+        busy.scroll = 0.0;
+        let k0 = busy.content_scroll_key();
+        busy.scroll = 300.0;
+        assert_eq!(busy.content_scroll_key(), k0);
+    }
+
+    #[test]
+    fn tek2_sheet_buttons_below_the_sheet_are_not_clickable() {
+        let mut e = ev205("A", "2026-12-16T10:00:00Z");
+        e.join_url = Some("https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0".into());
+        e.response_status = Some("notResponded".into());
+        e.location = Some("Room ".repeat(60));
+        e.attendees = (0..20).map(|k| model::Attendee { name: Some(format!("Person {k}")), ..Default::default() }).collect();
+        let mut app = app205(&[]);
+        app.cache.events = vec![e];
+        app.h = 330.0;
+        app.detail = Some(0);
+        app.detail_t0 = Instant::now() - std::time::Duration::from_secs(2);
+        let hits = hits_of(&app);
+        let sheet_bottom = app.h - 8.0;
+        // the sheet's own targets: everything drawn after its background
+        let from = hits.iter().rposition(|(_, a)| *a == Act::Swallow).expect("sheet drawn");
+        let bad: Vec<(f32, Act)> = hits[from..].iter().filter(|(r, a)| !matches!(a, Act::CloseOverlay | Act::Swallow) && r.y + r.h > sheet_bottom + 0.5).map(|(r, a)| (r.y + r.h, a.clone())).collect();
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn tek2_a_second_launch_waits_for_the_first_window() {
+        let mut n = 0;
+        assert_eq!(find_retry(|| { n += 1; (n >= 3).then_some(7) }, 60, std::time::Duration::from_millis(1)), Some(7), "found on the third look");
+        let mut m = 0;
+        assert_eq!(find_retry(|| { m += 1; None::<u8> }, 5, std::time::Duration::from_millis(1)), None);
+        assert_eq!(m, 5, "bounded");
+    }
+}
+
+#[cfg(test)]
+mod fixes_205_r3 {
+    use super::*;
+    #[allow(unused_imports)]
+    use super::fixes_205::{app205, ev205, hits_of};
+
+    fn feed(id: &str) -> model::IcsFeed { model::IcsFeed { id: id.into(), name: id.into(), color_preset: "preset4".into(), enabled: true, protected_url: Some("opaque".into()), ..Default::default() } }
+
+    #[test]
+    fn r3_an_added_feed_cut_by_a_work_limit_is_too_complex_and_unknown() {
+        let mut app = app205(&[]);
+        // a working morning, local time: after the working day, today has no free slot to offer
+        let t = chrono::Local.from_local_datetime(&chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap().and_hms_opt(8, 0, 0).unwrap()).earliest().unwrap();
+        app.now_override = Some(t);
+        app.sel = t.date_naive();
+        let (tx, _rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        open_ics(&mut app);
+        let session = app.ics.session;
+        let f = feed("ics:cut111112222");
+        let cal = feeds::calendar_of(&f);
+        assert!(on_ics_added(&mut app, Ok(Box::new((f, vec![], cal, None))), session, &tx));
+        let today = app.now().date_naive();
+        assert!(!app.cache.is_covered("ics:cut111112222", today), "no date known");
+        assert_eq!(app.cache.feed_errors.get("ics:cut111112222").map(String::as_str), Some("too-complex"));
+        assert!(app.uncovered_slot_date().is_some(), "free slots are not offered");
+    }
+
+    #[test]
+    fn r3_a_feed_is_removed_only_once_the_settings_are_saved() {
+        let mut app = app205(&[]);
+        let mut win = Win::new(HWND::default(), 96, false);
+        let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        let f = feed("ics:del111112222");
+        app.st.ics_feeds = vec![f.clone()];
+        app.cache.calendars.push(feeds::calendar_of(&f));
+        let failed = app.tr.x.save_failed;
+        model::TEST_READ_ONLY.with(|x| x.set(true));
+        handle(Act::IcsDelete(f.id.clone()), &mut app, &mut win, &tx);
+        model::TEST_READ_ONLY.with(|x| x.set(false));
+        assert_eq!(app.st.ics_feeds.len(), 1, "the file still has the feed: it stays");
+        assert!(app.cache.calendars.iter().any(|c| c.id == f.id));
+        assert!(rx.try_recv().is_err(), "the worker is told nothing");
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(failed));
+        // an added feed works now, but the toast says it was not saved
+        open_ics(&mut app);
+        let session = app.ics.session;
+        let g = feed("ics:add111112222");
+        let cal = feeds::calendar_of(&g);
+        model::TEST_READ_ONLY.with(|x| x.set(true));
+        assert!(on_ics_added(&mut app, Ok(Box::new((g, vec![], cal, None))), session, &tx));
+        model::TEST_READ_ONLY.with(|x| x.set(false));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(failed));
+    }
+
+    #[test]
+    fn r3_a_scrolled_feed_list_shows_only_whole_buttons() {
+        let mut app = app205(&[]);
+        app.st.ics_feeds = (0..6).map(|k| feed(&format!("ics:f{k}"))).collect();
+        open_ics(&mut app);
+        for step in 0..=60 {
+            // wheel steps of 40 (a third of a notch) land between rows
+            app.ics.scroll = step as f32 * 40.0 / 120.0 * 46.0;
+            for (r, a) in hits_of(&app) {
+                let whole = match a { Act::IcsDelete(_) => r.h > 27.99, Act::IcsCycle(_) => r.h > 19.99, _ => true };
+                assert!(whole, "scroll {}: {a:?} at {}..{}", app.ics.scroll, r.y, r.y + r.h);
+            }
+        }
+    }
+
+    #[test]
+    fn r3_a_short_sheet_shows_only_whole_answer_buttons() {
+        let mut e = ev205("A", "2026-12-16T10:00:00Z");
+        e.response_status = Some("notResponded".into());
+        e.location = Some("Room ".repeat(120));
+        let mut app = app205(&[]);
+        app.cache.events = vec![e];
+        app.detail = Some(0);
+        app.detail_t0 = Instant::now() - std::time::Duration::from_secs(2);
+        for h in (250..620).step_by(3) {
+            app.h = h as f32;
+            for (r, a) in hits_of(&app) {
+                if matches!(a, Act::Rsvp(..)) { assert!(r.h > 27.99, "height {h}: {a:?} {}..{}", r.y, r.y + r.h); }
+            }
+        }
+    }
+
+    #[test]
+    fn r3_a_create_answered_while_its_date_picker_is_open_closes_both() {
+        let mut app = app205(&[]);
+        let mut win = Win::new(HWND::default(), 96, false);
+        let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        open_create(&mut app);
+        app.form.title = "once".into();
+        submit_create(&mut app, &tx);
+        let s = app.form.session;
+        handle(Act::CreateDate, &mut app, &mut win, &tx);
+        assert!(app.month_for_create && app.pop == ui::Pop::Month);
+        assert!(on_created(&mut app, Ok(Box::new(ev205("created", "2026-12-16T10:00:00Z"))), s));
+        assert!(app.pop == ui::Pop::None && !app.month_for_create, "the form and its date picker close");
+        handle(Act::CloseOverlay, &mut app, &mut win, &tx);
+        assert!(app.pop == ui::Pop::None && !hits_of(&app).iter().any(|(_, a)| *a == Act::Create), "the sent form does not come back");
+        assert_eq!(rx.try_iter().filter(|c| matches!(c, mcp::Cmd::Create(..))).count(), 1, "never sent twice");
+        // an error while the picker is open: back on the form, with the error
+        open_create(&mut app);
+        app.form.title = "twice".into();
+        submit_create(&mut app, &tx);
+        let s = app.form.session;
+        handle(Act::CreateDate, &mut app, &mut win, &tx);
+        assert!(!on_created(&mut app, Err("workiq:x".into()), s));
+        assert!(app.pop == ui::Pop::Create && !app.month_for_create && app.form.error.is_some() && !app.form.busy);
+    }
+
+    #[test]
+    fn r3_a_selected_calendar_missing_from_the_list_is_still_waited_for() {
+        // A and B are shown; the calendar list came back without B: B's dates are unknown
+        let mut app = app205(&[]);
+        let t = chrono::DateTime::parse_from_rfc3339("2026-12-22T08:00:00Z").unwrap().with_timezone(&chrono::Local);
+        app.now_override = Some(t);
+        app.sel = t.date_naive();
+        app.cache.synced_at_utc = Some(t.to_rfc3339());
+        app.cache.calendars = vec![model::Calendar { id: "a".into(), is_default: true, ..Default::default() }];
+        app.cache.add_coverage("a", app.sel, app.sel + chrono::Duration::days(3));
+        app.st.enabled_calendar_ids = vec!["a".into(), "b".into()];
+        assert!(!app.today_known() && app.uncovered_slot_date().is_some() && app.slots().0 == 0, "B unknown: no free time claimed");
+        // a feed turned off is not waited for
+        app.st.enabled_calendar_ids = vec!["a".into(), "ics:off111112222".into()];
+        app.st.ics_feeds = vec![model::IcsFeed { enabled: false, ..feed("ics:off111112222") }];
+        assert!(app.today_known() && app.uncovered_slot_date().is_none());
+    }
+
+    #[test]
+    fn r3_a_join_button_half_scrolled_out_of_the_day_takes_no_click() {
+        // the layered path: the content surface is larger than the viewport, its targets are
+        // moved and clipped here. A sliver of Join is not a button; a card stays clickable.
+        let k = ui::EvKey("a".into(), 1);
+        let content = vec![(ui::R { x: 400.0, y: 100.0, w: 22.0, h: 20.0 }, Act::Join(k.clone())), (ui::R { x: 10.0, y: 95.0, w: 420.0, h: 60.0 }, Act::Open(k.clone()))];
+        let vp = ui::R { x: 0.0, y: 120.0, w: 460.0, h: 500.0 };
+        let hits = content_hits_on_screen(&content, 18.5, &vp);
+        assert!(!hits.iter().any(|(_, a)| matches!(a, Act::Join(_))), "a sliver of Join is not a button");
+        assert!(hits.iter().any(|(r, a)| matches!(a, Act::Open(_)) && r.y == 120.0));
+        assert_eq!(content_hits_on_screen(&content, 40.0, &vp).len(), 2, "shown whole: clickable");
+    }
+
+    #[test]
+    fn r3_unreadable_settings_never_strip_the_feeds_shown() {
+        // settings.json unreadable: the UI has defaults (no feed); a sync result keeps the feeds'
+        // calendars and events on screen, like the worker keeps them in cache.json
+        let mut app = app205(&[]);
+        let f = feed("ics:keep11112222");
+        let mut c = app.cache.clone();
+        c.calendars.push(feeds::calendar_of(&f));
+        c.events.push(model::Event { calendar_id: Some(f.id.clone()), ..ev205("i1", "2026-12-16T10:00:00Z") });
+        model::TEST_READ_ONLY.with(|x| x.set(true));
+        app.set_cache(c.clone());
+        model::TEST_READ_ONLY.with(|x| x.set(false));
+        assert!(app.cache.events.iter().any(|e| e.id == "i1") && app.cache.calendars.iter().any(|x| x.id == f.id));
+        // the worker's twin: a Work IQ calendar list replaced the list, the feeds' calendars come back
+        let mut synced = c.clone();
+        synced.calendars.retain(|x| x.id != f.id);
+        model::keep_feed_calendars(&mut synced, &c);
+        assert!(synced.calendars.iter().any(|x| x.id == f.id));
+        model::keep_feed_calendars(&mut synced, &c);
+        assert_eq!(synced.calendars.iter().filter(|x| x.id == f.id).count(), 1, "once");
+    }
+}
+
+#[cfg(test)]
+mod fixes_205_final {
+    use super::*;
+    use super::fixes_205::{app205, ev205, hits_of};
+
+    fn feed(id: &str) -> model::IcsFeed { model::IcsFeed { id: id.into(), name: id.into(), color_preset: "preset4".into(), enabled: true, protected_url: Some("opaque".into()), ..Default::default() } }
+    fn row_buttons(app: &App) -> Vec<(ui::R, Act)> { hits_of(app).into_iter().filter(|(_, a)| matches!(a, Act::IcsDelete(_) | Act::IcsCycle(_))).collect() }
+
+    #[test]
+    fn final_a_short_client_never_clicks_a_feed_button_it_does_not_show() {
+        // 1280x720 and 1366x768 at 175 %, six feeds: the client is shorter than the feeds sheet
+        let k = 168.0f32 / 96.0;
+        for (mw, mh) in [(1280, 720), (1366, 768)] {
+            for error in [false, true] {
+                let mut app = app205(&[]);
+                let (_, _, pw, ph) = place_rect(None, (0, 0, mw, mh - 84), (0, 0, mw, mh), ((app.w * k).round() as i32, (app.h * k).round() as i32), (10.0 * k).round() as i32);
+                app.w = pw as f32 / k;
+                app.h = ph as f32 / k;
+                app.st.ics_feeds = (0..6).map(|i| feed(&format!("ics:f{i}"))).collect();
+                open_ics(&mut app);
+                if error { app.ics.error = Some("not a feed".into()); }
+                let case = format!("{mw}x{mh} client h {} error {error}", app.h);
+                for (r, a) in row_buttons(&app) { assert!(r.y >= 0.0 && r.y + r.h <= app.h, "{case}: {a:?} at {}..{} is outside the client", r.y, r.y + r.h); }
+                assert!(row_buttons(&app).iter().any(|(_, a)| *a == Act::IcsDelete("ics:f0".into())), "{case}: the first row is reachable");
+                // the wheel reaches the last row
+                for _ in 0..12 { ics_wheel(&mut app, -120.0); }
+                let last = row_buttons(&app);
+                assert!(last.iter().any(|(_, a)| *a == Act::IcsDelete("ics:f5".into())), "{case}: the last row is reachable with the wheel");
+                for (r, a) in last { assert!(r.y >= 0.0 && r.y + r.h <= app.h, "{case} scrolled: {a:?} at {}..{}", r.y, r.y + r.h); }
+            }
+        }
+    }
+
+    #[test]
+    fn final_a_create_answered_after_its_hidden_picker_never_comes_back() {
+        let mut app = app205(&[]);
+        let mut win = Win::new(HWND::default(), 96, false);
+        let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        open_create(&mut app);
+        app.form.title = "once".into();
+        submit_create(&mut app, &tx);
+        let s = app.form.session;
+        handle(Act::CreateDate, &mut app, &mut win, &tx);
+        assert!(app.month_for_create && app.pop == ui::Pop::Month);
+        // the flyout loses focus: the loop's Deactivate closes every popover, the picker too
+        app.pop = ui::Pop::None;
+        assert!(on_created(&mut app, Ok(Box::new(ev205("created", "2026-12-16T10:00:00Z"))), s));
+        assert!(!app.month_for_create, "the answered form's picker is forgotten");
+        // later: another popover, then a click outside it or Escape
+        handle(Act::Calendars, &mut app, &mut win, &tx);
+        assert_eq!(app.pop, ui::Pop::Calendars);
+        handle(Act::CloseOverlay, &mut app, &mut win, &tx);
+        assert!(app.pop == ui::Pop::None && !hits_of(&app).iter().any(|(_, a)| *a == Act::Create), "the sent form does not come back");
+        assert_eq!(rx.try_iter().filter(|c| matches!(c, mcp::Cmd::Create(..))).count(), 1, "never sent twice");
+        // a stale flag alone never turns another surface into the form
+        app.month_for_create = true;
+        app.pop = ui::Pop::Settings;
+        assert!(!back_to_create_form(&mut app), "only the form's own picker goes back to the form");
+        app.pop = ui::Pop::Month;
+        assert!(back_to_create_form(&mut app) && app.pop == ui::Pop::Create && !app.month_for_create);
+    }
+
+    #[test]
+    fn final_a_join_shown_whole_at_the_viewport_top_joins() {
+        // DirectComposition shows the viewport at round(top) and the content at -round(scroll):
+        // a Join drawn whole from the viewport's first pixel row is a button
+        let k = ui::EvKey("a".into(), 1);
+        let join = Act::Join(k.clone());
+        for dpi in [96.0f32, 120.0, 144.0, 168.0, 192.0] {
+            let z = dpi / 96.0;
+            for (top, rel) in [(120.0f32, 18.4f32), (120.3, 18.2), (96.6, 40.45), (120.0, 57.3)] {
+                let (tp, op) = ((top * z).round(), (rel * z).round());
+                // the content row that lands on the viewport's first pixel row
+                let y = op / z;
+                let content = vec![(ui::R { x: 400.0, y, w: 22.0, h: 20.0 }, join.clone())];
+                let hits = layered_content_hits(&content, dpi, top, 500.0, rel, 460.0);
+                let p = (410.0, (tp + 2.0).round() / z);
+                assert!(hits.iter().any(|(r, a)| *a == join && r.has(p.0, p.1)), "dpi {dpi} top {top} scroll {rel}: {:?}", hits.iter().map(|(r, _)| (r.y, r.h)).collect::<Vec<_>>());
+            }
+        }
+        // a sliver is still not a button
+        let content = vec![(ui::R { x: 400.0, y: 10.0, w: 22.0, h: 20.0 }, join.clone())];
+        assert!(layered_content_hits(&content, 96.0, 120.0, 500.0, 18.0, 460.0).is_empty());
+    }
+    #[test]
+    fn final_the_wheel_moves_from_the_list_shown_after_it_shrank() {
+        // the limit shrinks (an error line goes, a feed is deleted, the window gets shorter):
+        // the first notch up moves the list shown, never a position beyond it
+        let mut app = app205(&[]);
+        app.st.ics_feeds = (0..6).map(|i| feed(&format!("ics:f{i}"))).collect();
+        open_ics(&mut app);
+        app.ics.scroll = 1000.0;
+        let m = app.ics_scroll_max();
+        ics_wheel(&mut app, 120.0);
+        assert_eq!(app.ics.scroll, (m - 46.0).max(0.0));
+    }
+
+    #[test]
+    fn final_hover_and_click_agree_at_the_viewport_edge() {
+        // the hover highlight uses the whole pixels of the layers, like the clicks
+        let join = Act::Join(ui::EvKey("a".into(), 1));
+        for dpi in [96.0f32, 120.0, 144.0, 168.0, 192.0] {
+            let z = dpi / 96.0;
+            for (top, rel) in [(120.3f32, 18.6f32), (120.0, 18.4), (96.6, 40.45)] {
+                let (tp, op) = ((top * z).round(), (rel * z).round());
+                let r = ui::R { x: 400.0, y: op / z, w: 22.0, h: 20.0 };
+                let p = (410.0, (tp + 0.5) / z);
+                let clicked = layered_content_hits(&[(r, join.clone())], dpi, top, 500.0, rel, 460.0).iter().any(|(h, a)| *a == join && h.has(p.0, p.1));
+                let hovered = content_mouse(p, dpi, top, 500.0, rel).map(|c| r.has(c.0, c.1)).unwrap_or(false);
+                assert!(clicked && hovered, "dpi {dpi} top {top} scroll {rel}: clicked {clicked} hovered {hovered}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fixes_205_list {
+    use super::*;
+    use super::fixes_205::{app205, hits_of};
+
+    #[test]
+    fn l205_every_changelog_version_links_to_its_release() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/CHANGELOG.md")).unwrap().replace('\r', "");
+        let heads: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("## [")).filter_map(|l| l.split(']').next()).collect();
+        assert!(heads.len() >= 10);
+        for v in heads {
+            let link = if v == "Unreleased" { "https://github.com/WissiW/FlashCal/compare/".to_string() } else { format!("https://github.com/WissiW/FlashCal/releases/tag/{v}") };
+            assert!(text.lines().any(|l| l.starts_with(&format!("[{v}]: {link}"))), "[{v}] has no link to {link}");
+        }
+    }
+
+    #[test]
+    fn l205_layered_hover_and_click_agree_on_every_pixel_row() {
+        // the case found: 168 DPI, top 231, scroll 589, mouse on physical row 444, Join at 612
+        let join = Act::Join(ui::EvKey("a".into(), 1));
+        let open = Act::Open(ui::EvKey("a".into(), 1));
+        let mut bad = vec![];
+        for dpi in [96.0f32, 120.0, 144.0, 168.0, 192.0] {
+            let z = dpi / 96.0;
+            for (top, rel) in [(231.0f32, 589.0f32), (120.3, 18.6), (96.6, 40.45), (231.0, 588.7)] {
+                for jy in [612.0f32, 611.5, 640.25] {
+                    let content = vec![(ui::R { x: 10.0, y: jy - 40.0, w: 420.0, h: 120.0 }, open.clone()), (ui::R { x: 400.0, y: jy, w: 22.0, h: 20.0 }, join.clone())];
+                    let l = LayeredHits { content: content.clone(), base: vec![], dpi, top, view_h: 500.0, rel, w: 460.0 };
+                    let (tp, _, op) = gfx::layer_px(dpi, top, 500.0, rel);
+                    // every physical row around the Join button's edges
+                    let edge = ((jy * z - op + tp).floor()) as i32;
+                    for py in edge - 3..edge + 3 + (20.0 * z) as i32 + 3 {
+                        let p = (410.0, py as f32 / z);
+                        let Some(cm) = content_mouse(p, dpi, top, 500.0, rel) else { continue };
+                        let hovered = content.iter().rev().find(|(r, _)| r.has(cm.0, cm.1)).map(|x| x.1.clone());
+                        let clicked = layered_hit(&l, p);
+                        if hovered != clicked { bad.push((dpi, top, rel, jy, py)); }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "hover and click disagree at {:?}", &bad[..bad.len().min(5)]);
+    }
+
+    #[test]
+    fn l205_a_short_window_keeps_a_feed_row_on_screen() {
+        // 260 px high: the sheet does not fit; its top (title and the feed list) stays on screen,
+        // so a feed can still be deleted (Enter in the address field still adds one)
+        for (h, err) in [(260.0, false), (290.0, true), (200.0, false)] {
+            let mut app = app205(&[]);
+            app.h = h;
+            app.st.ics_feeds.push(model::IcsFeed { id: "ics:short1112222".into(), name: "Home".into(), enabled: true, color_preset: "preset4".into(), ..Default::default() });
+            if err { app.ics.error = Some("x".into()); }
+            app.pop = ui::Pop::Ics;
+            let hits = hits_of(&app);
+            let del = hits.iter().find(|(_, a)| matches!(a, Act::IcsDelete(_))).map(|(r, _)| r.clone());
+            let r = del.unwrap_or_else(|| panic!("h {h}: no delete button on screen"));
+            assert!(r.y >= 0.0 && r.y + r.h <= h, "h {h}: {}..{}", r.y, r.y + r.h);
+        }
+    }
+
+    #[test]
+    fn l205_a_launch_during_start_opens_and_never_hides_the_flyout() {
+        // the first instance started in the foreground and shows its flyout; the launch that
+        // waited for it sends an opening request: the flyout stays
+        assert_eq!(show_req_action(true, false, false, false), ReqDo::Show, "shown (moved), never hidden");
+        assert_eq!(show_req_action(false, false, false, false), ReqDo::Show);
+        // a normal second launch or icon click still closes an open flyout
+        assert_eq!(show_req_action(true, false, true, false), ReqDo::Hide);
+        assert_eq!(show_req_action(false, false, true, true), ReqDo::Nothing, "no bounce right after a click-away");
+        assert_eq!(show_req_action(true, true, true, false), ReqDo::Show, "pinned: shown");
+    }
+
+    #[test]
+    fn l205_takeover_reads_and_stops_fail_closed() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+        // a start entry read: absent only when Windows says so; any other failure stops the switch
+        assert_eq!(notify::run_read(ERROR_SUCCESS), Ok(true));
+        assert_eq!(notify::run_read(ERROR_FILE_NOT_FOUND), Ok(false));
+        assert!(notify::run_read(ERROR_ACCESS_DENIED).is_err() && notify::run_read(ERROR_MORE_DATA).is_err());
+        // which FlashCal.exe is ours: a whole folder of the path, and unknown when unreadable
+        let own = r"C:\Users\<user>\AppData\Local\FlashCal-Rust";
+        assert_eq!(path_is_ours(Some(r"C:\Users\<user>\AppData\Local\FlashCal-Rust\app\FlashCal.exe"), own), Some(true));
+        assert_eq!(path_is_ours(Some(r"c:\users\<user>\appdata\local\flashcal-rust\app\FlashCal.exe"), own), Some(true));
+        assert_eq!(path_is_ours(Some(r"C:\Users\<user>\AppData\Local\FlashCal-Rust-old\FlashCal.exe"), own), Some(false), "a folder that only starts the same");
+        assert_eq!(path_is_ours(Some(r"C:\Users\<user>\AppData\Local\FlashCal\app\FlashCal.exe"), own), Some(false));
+        assert_eq!(path_is_ours(None, own), None, "unreadable: not known, never stopped as 1.3");
+    }
+
+    #[test]
+    fn l205_each_takeover_stages_into_its_own_file() {
+        let inst = std::path::Path::new(r"C:\x\FlashCal-Rust\app\FlashCal.exe");
+        let (a, b) = (staging_path(inst, 100), staging_path(inst, 200));
+        assert_ne!(a, b, "two takeovers at once never share a staging file");
+        assert_eq!((a.parent(), b.parent()), (inst.parent(), inst.parent()), "same folder: the swap is a rename");
+        assert!(a != inst && b != inst);
+    }
+
+    #[test]
+    fn l205_the_exe_of_a_run_value_follows_windows_command_line_rules() {
+        let exe = |run: &str| read_handback(Some(serde_json::to_vec(&serde_json::json!({ "v13Run": run })).unwrap())).unwrap().exe;
+        assert_eq!(exe(r#"C:\old\FlashCal.exe --profile "calendar""#).as_deref(), Some(r"C:\old\FlashCal.exe"), "an unquoted exe with a quoted argument");
+        assert_eq!(exe(r#""C:\Program Files\FlashCal\FlashCal.exe" --background"#).as_deref(), Some(r"C:\Program Files\FlashCal\FlashCal.exe"));
+        assert_eq!(exe(r#"  "C:\a b\FlashCal.exe""#).as_deref(), Some(r"C:\a b\FlashCal.exe"), "leading spaces");
+        assert_eq!(exe(r"C:\old\FlashCal.exe").as_deref(), Some(r"C:\old\FlashCal.exe"));
+    }
+
+    #[test]
+    fn l205_takeover_needs_a_record_that_can_restart_v13() {
+        // a first takeover with no autostart entry and no shortcut to read writes a record
+        // without an exe: handback could never restart 1.3, so the takeover changes nothing
+        assert!(takeover_record_check(Some(br#"{"v13Run":null,"v13Exe":null}"#.to_vec())).is_err());
+        assert!(takeover_record_check(Some(br#"{"v13Run":null,"v13Exe":"C:\\old\\FlashCal.exe"}"#.to_vec())).is_ok());
+        assert!(takeover_record_check(Some(br#"{"v13Run":"\"C:\\old\\FlashCal.exe\" --background"}"#.to_vec())).is_ok());
+    }
+
+    #[test]
+    fn l205_a_failed_resize_or_layer_hide_is_a_failed_frame() {
+        // resize: kept pending and retried before each frame; failed frames until it works
+        let mut pending = Some((920, 1520));
+        let mut tries = 0;
+        assert!(!resize_step(&mut pending, &mut |_, _| { tries += 1; false }), "a failed resize fails the frame");
+        assert_eq!(pending, Some((920, 1520)), "and is tried again");
+        assert!(resize_step(&mut pending, &mut |w, h| { tries += 1; (w, h) == (920, 1520) }));
+        assert_eq!((pending, tries), (None, 2));
+        assert!(resize_step(&mut pending, &mut |_, _| panic!("nothing pending")));
+        // hiding the layers for an immediate frame: a failure fails the frame and is retried
+        let mut last = false;
+        assert!(!hide_step(&mut last, &mut || false));
+        assert!(!last, "not marked hidden: the next immediate frame hides again");
+        assert!(hide_step(&mut last, &mut || true) && last);
+        assert!(hide_step(&mut last, &mut || panic!("already hidden")));
+    }
+
+    #[test]
+    fn l205_after_a_scale_change_the_layout_follows_the_window_height() {
+        // Windows suggests 460 x 520 px at 96 DPI (a window capped before): the layout is 520 high,
+        // not the 760 of the settings, so the footer is not drawn below the window
+        let ((_, _, w, h), (lw, lh)) = dpi_geometry((0, 0, 460, 520), 96, (460.0, 760.0), (0, 0, 1920, 1040));
+        assert_eq!((w, h), (460, 520));
+        assert_eq!((lw, lh), (460.0, 520.0));
+        // the suggestion is the setting at the new scale (rounded): the setting is kept exactly
+        assert_eq!(dpi_geometry((0, 0, 692, 1140), 144, (461.0, 760.0), (0, 0, 2560, 1400)).1, (461.0, 760.0));
+    }
+
+    #[test]
+    fn l205_the_shortcut_field_reads_every_modifier_held_win_included() {
+        assert_eq!(capture_chord('K' as u32, 2 | 1).as_deref(), Some("Ctrl+Alt+K"));
+        assert_eq!(capture_chord('K' as u32, 2 | 8).as_deref(), Some("Ctrl+Win+K"), "Win is part of the chord, never dropped");
+        assert_eq!(capture_chord(0x70 + 4, 1 | 4 | 8).as_deref(), Some("Alt+Shift+Win+F5"));
+        assert_eq!(capture_chord('K' as u32, 8), None, "Win alone is not enough (Ctrl or Alt)");
+        assert_eq!(capture_chord(0x10, 2), None, "a modifier is not the key");
+    }
+
+    #[test]
+    fn l205_a_shortcut_whose_release_failed_stays_tracked_and_is_released_again() {
+        use std::cell::RefCell;
+        let reg = RefCell::new(Vec::<i32>::new());
+        let rel = RefCell::new(Vec::<i32>::new());
+        let fail_release = std::cell::Cell::new(true);
+        let mut register = |id: i32| { reg.borrow_mut().push(id); true };
+        let mut unregister = |id: i32| { rel.borrow_mut().push(id); !fail_release.get() };
+        let a = Owned { id: 1, chord: "Ctrl+Alt+C".into(), ..Default::default() };
+        // the old shortcut (id 1) cannot be released: it stays tracked
+        let b = rebind(Some(&a), "Ctrl+Alt+K", &mut register, &mut unregister).unwrap();
+        assert_eq!((b.id, b.stale.clone()), (2, vec![1]));
+        // still stuck: id 1 is never reused for the next shortcut (it would keep the old chord)
+        let c = rebind(Some(&b), "Ctrl+Alt+J", &mut register, &mut unregister).unwrap();
+        assert!(c.id != 1 && c.id != 2 && c.stale.contains(&1) && c.stale.contains(&2), "{c:?}");
+        // the release works again: every stuck id is released at the next change
+        fail_release.set(false);
+        let d = rebind(Some(&c), "Ctrl+Alt+M", &mut register, &mut unregister).unwrap();
+        assert!(d.stale.is_empty(), "{d:?}");
+        assert!(rel.borrow().iter().filter(|x| **x == 1).count() >= 3, "id 1 released again: {:?}", rel.borrow());
+        // quitting releases the owned id and any stuck one
+        let e = Owned { id: 2, chord: "Ctrl+Alt+C".into(), stale: vec![1] };
+        rel.borrow_mut().clear();
+        release_all(&e, &mut unregister);
+        let mut r = rel.borrow().clone(); r.sort();
+        assert_eq!(r, vec![1, 2]);
+    }
+
+    #[test]
+    fn l205_a_meeting_action_rechecks_the_start_and_the_answer_rule() {
+        let mut win = Win::new(HWND::default(), 96, false);
+        let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        // an answer drawn for the 10:00 meeting; a sync moves it to 10:30: nothing is sent
+        let mut app = app205(&[("A", "2026-12-16T10:00:00Z")]);
+        app.cache.events[0].response_status = Some("notResponded".into());
+        let act = Act::Rsvp(app.ek(0), "accept");
+        let mut c = app.cache.clone();
+        c.events[0].start_utc = "2026-12-16T10:30:00Z".into();
+        c.events[0].finalize();
+        app.set_cache(c);
+        handle(act, &mut app, &mut win, &tx);
+        assert!(rx.try_recv().is_err(), "an answer drawn for 10:00 is not sent to the 10:30 meeting");
+        // same start, but you are now the organizer: no answer can be sent
+        let act = Act::Rsvp(app.ek(0), "accept");
+        let mut c = app.cache.clone();
+        c.events[0].response_status = Some("organizer".into());
+        app.set_cache(c);
+        handle(act, &mut app, &mut win, &tx);
+        assert!(rx.try_recv().is_err(), "no answer once the sheet would not offer one");
+        // still answerable: sent
+        let mut c = app.cache.clone();
+        c.events[0].response_status = Some("notResponded".into());
+        app.set_cache(c);
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert!(matches!(rx.try_recv(), Ok(mcp::Cmd::Rsvp(..))));
+        // a Join drawn for 10:00 after the meeting moved: no action at all (no failure toast)
+        let act = Act::Join(app.ek(0));
+        let mut c = app.cache.clone();
+        c.events[0].start_utc = "2026-12-16T11:00:00Z".into();
+        c.events[0].finalize();
+        app.set_cache(c);
+        app.toast = None;
+        handle(act, &mut app, &mut win, &tx);
+        assert!(app.toast.is_none(), "the Join of the 10:00 meeting does nothing at 11:00");
+    }
+}
+
+#[cfg(test)]
+mod fixes_last {
+    use super::*;
+    use super::fixes_205::{app205, hits_of};
+    use std::time::Duration as D;
+
+    #[test]
+    fn last_a_create_without_an_answer_is_never_sent_twice() {
+        // Graph has no idempotency key here: a delayed worker may still create the meeting, so
+        // the watchdog never frees the button of that form
+        let mut app = app205(&[]);
+        open_create(&mut app);
+        app.form.title = "Roadmap".into();
+        app.form.attendees = "a@example.com".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        submit_create(&mut app, &tx);
+        let s = app.form.session;
+        assert!(app.form.busy);
+        // the main loop ticks every second
+        assert!(!app.busy_watchdog(Instant::now()));
+        assert!(!app.busy_watchdog(Instant::now() + ui::BUSY_LIMIT + D::from_secs(60)), "nothing to free");
+        assert!(app.form.busy, "the form still waits for its answer");
+        submit_create(&mut app, &tx);
+        assert_eq!(rx.try_iter().count(), 1, "one Create for one form");
+        // the late answer is applied once and frees the form
+        let ev = app205(&[("id1", "2026-12-16T10:00:00Z")]).cache.events.remove(0);
+        assert!(on_created(&mut app, Ok(Box::new(ev)), s));
+        assert_eq!(app.cache.events.len(), 1);
+        assert!(!app.form.busy);
+    }
+
+    #[test]
+    fn last_a_create_waiting_for_its_answer_can_be_closed_and_a_new_one_sent() {
+        let mut app = app205(&[]);
+        open_create(&mut app);
+        app.form.title = "first".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        submit_create(&mut app, &tx);
+        let first = app.form.session;
+        // the user gives up on it: the form closes, a new form is a new request
+        app.pop = ui::Pop::None;
+        open_create(&mut app);
+        app.form.title = "second".into();
+        submit_create(&mut app, &tx);
+        let sent: Vec<u64> = rx.try_iter().map(|c| match c { mcp::Cmd::Create(_, _, _, s) => s, _ => panic!() }).collect();
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0], sent[1]);
+        // the first one's late answer joins the calendar without touching the new form
+        let ev = app205(&[("id1", "2026-12-16T10:00:00Z")]).cache.events.remove(0);
+        assert!(on_created(&mut app, Ok(Box::new(ev)), first));
+        assert!(app.form.busy && app.form.title == "second");
+    }
+
+    fn ago(secs: u64) -> Instant { Instant::now().checked_sub(D::from_secs(secs)).unwrap_or_else(Instant::now) }
+
+    #[test]
+    fn last_each_sync_request_gets_its_own_ten_minutes() {
+        let mut a = app205(&[]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        send_sync(&mut a, &tx, false);
+        assert!(!a.busy_watchdog(Instant::now()));
+        // that sync was sent 10 minutes ago and its answer came back between two ticks
+        a.busy_t[0] = Some(ago(600));
+        a.syncing = false;
+        send_sync(&mut a, &tx, true);
+        assert_eq!(rx.try_iter().count(), 2);
+        assert!(!a.busy_watchdog(Instant::now() + D::from_secs(5)), "the new sync was just sent");
+        assert!(a.syncing && !a.sync_failed);
+        assert!(a.busy_watchdog(Instant::now() + ui::BUSY_LIMIT + D::from_secs(5)), "it has its own 10 minutes");
+    }
+
+    #[test]
+    fn last_a_new_feed_request_gets_its_own_ten_minutes() {
+        let mut a = app205(&[]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut win = Win::new(HWND::default(), 96, false);
+        open_ics(&mut a);
+        a.ics.url = "https://calendar.example/a.ics".into();
+        handle(Act::IcsSubmit, &mut a, &mut win, &tx);
+        assert!(a.ics.busy);
+        assert!(!a.busy_watchdog(Instant::now()));
+        a.busy_t[2] = Some(ago(600));
+        // a new sheet (a new session) sends a new request between two ticks
+        a.pop = ui::Pop::None;
+        open_ics(&mut a);
+        a.ics.url = "https://calendar.example/b.ics".into();
+        handle(Act::IcsSubmit, &mut a, &mut win, &tx);
+        assert_eq!(rx.try_iter().filter(|c| matches!(c, mcp::Cmd::AddIcs(..))).count(), 2);
+        assert!(!a.busy_watchdog(Instant::now() + D::from_secs(5)), "the new request was just sent");
+        assert!(a.ics.busy);
+    }
+
+    fn feed(id: &str) -> model::IcsFeed { model::IcsFeed { id: id.into(), name: id.into(), color_preset: "preset4".into(), enabled: true, protected_url: Some("opaque".into()), ..Default::default() } }
+    fn inside(app: &App, r: &ui::R) -> bool { r.y >= 0.0 && r.y + r.h <= app.h }
+
+    #[test]
+    fn last_a_short_feeds_sheet_keeps_add_inside_the_client() {
+        // 1280x720 at 225 % and 250 %, 1366x768 at 250 %: the client is shorter than the sheet
+        for (mw, mh, k) in [(1280, 720, 2.25f32), (1280, 720, 2.5), (1366, 768, 2.5)] {
+            let (_, _, pw, ph) = place_rect(None, (0, 0, mw, mh - (48.0 * k).round() as i32), (0, 0, mw, mh), ((460.0 * k).round() as i32, (760.0 * k).round() as i32), (10.0 * k).round() as i32);
+            for feeds in [0, 3] {
+                for error in [false, true] {
+                    let mut app = app205(&[]);
+                    app.w = pw as f32 / k;
+                    app.h = ph as f32 / k;
+                    app.st.ics_feeds = (0..feeds).map(|i| feed(&format!("ics:f{i}"))).collect();
+                    open_ics(&mut app);
+                    app.ics.url = "https://calendar.example/new.ics".into();
+                    if error { app.ics.error = Some("not a feed".into()); }
+                    let case = format!("{mw}x{mh} at {k}, client h {}, {feeds} feeds, error {error}", app.h);
+                    for scrolled in [false, true] {
+                        if scrolled { for _ in 0..30 { ics_wheel(&mut app, -120.0); } }
+                        let hits = hits_of(&app);
+                        let add = hits.iter().find(|(_, a)| *a == Act::IcsSubmit).map(|(r, _)| r.clone()).unwrap_or_else(|| panic!("{case}: no Add"));
+                        assert!(inside(&app, &add), "{case} scrolled {scrolled}: Add at {}..{}", add.y, add.y + add.h);
+                        for (r, a) in hits.iter().filter(|(_, a)| !matches!(a, Act::CloseOverlay | Act::Swallow)) {
+                            assert!(inside(&app, r), "{case} scrolled {scrolled}: {a:?} at {}..{} is outside the client", r.y, r.y + r.h);
+                        }
+                        if scrolled {
+                            assert!(hits.iter().any(|(r, a)| *a == Act::IcsColor(0) && inside(&app, r)), "{case}: the wheel reaches the colours");
+                        } else if feeds > 0 {
+                            assert!(hits.iter().any(|(_, a)| matches!(a, Act::IcsDelete(_))), "{case}: a feed row is on screen");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn last_the_first_feed_is_added_on_a_short_client() {
+        // Calendars, Add ICS, a colour, Add: each click lands on what it shows, at 250 %
+        let mut a = app205(&[]);
+        a.h = 220.0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut win = Win::new(HWND::default(), 240, false);
+        let click = |a: &mut App, win: &mut Win, act: Act| {
+            let hits = hits_of(a);
+            let (r, _) = hits.iter().find(|(_, x)| *x == act).unwrap_or_else(|| panic!("{act:?} not on screen"));
+            assert!(r.y >= 0.0 && r.y + r.h <= a.h, "{act:?} at {}..{}", r.y, r.y + r.h);
+            let p = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+            let x = hit_at(&hits, p);
+            let got = released(x.clone(), x).unwrap();
+            assert_eq!(got, act);
+            handle(got, a, win, &tx);
+        };
+        click(&mut a, &mut win, Act::Calendars);
+        click(&mut a, &mut win, Act::AddIcs);
+        a.ics.url = "https://calendar.example/new.ics".into();
+        for _ in 0..30 { ics_wheel(&mut a, -120.0); }
+        click(&mut a, &mut win, Act::IcsColor(2));
+        click(&mut a, &mut win, Act::IcsSubmit);
+        assert!(matches!(rx.try_recv(), Ok(mcp::Cmd::AddIcs(..))), "the feed is sent");
+    }
+
+    #[test]
+    fn last_an_open_request_moves_a_visible_flyout_to_its_launch_point() {
+        // a launch that waited for the first instance: the flyout already shown at startup is
+        // placed at this launch's point (never hidden), a pinned one stays where it is pinned
+        assert_eq!(show_req_action(true, false, false, false), ReqDo::Show);
+        assert_eq!(show_req_action(true, false, true, false), ReqDo::Hide, "a normal second click closes it");
+        // shown again while visible: nothing of the visit is reset (search, day, sheet)
+        let now = Local::now();
+        assert!(!fresh_on_show(true, None, now));
+        assert!(fresh_on_show(false, None, now), "the first show is fresh");
+    }
+
+    #[test]
+    fn last_a_launch_during_start_waits_for_readiness_not_for_the_window() {
+        let z = std::time::Duration::ZERO;
+        // the window exists from the first look but the first instance is still starting
+        let mut looks = 0;
+        let r = launch_request(|| Some(1), |_| { looks += 1; looks > 2 }, 5, z);
+        assert_eq!(r, Some((1, WM_SHOWREQ_OPEN)), "not ready when this launch looked: open only");
+        // ready from the first look: a normal second launch (it toggles)
+        assert_eq!(launch_request(|| Some(1), |_| true, 5, z), Some((1, WM_SHOWREQ_AT)));
+        // the window came later, ready by then: it may have just shown its flyout
+        let mut n = 0;
+        assert_eq!(launch_request(|| { n += 1; (n > 1).then_some(1) }, |_| true, 5, z), Some((1, WM_SHOWREQ_OPEN)));
+        // never ready: the open request is still sent once the wait ends
+        assert_eq!(launch_request(|| Some(1), |_| false, 3, z), Some((1, WM_SHOWREQ_OPEN)));
+        assert_eq!(launch_request(|| None::<u8>, |_| true, 3, z), None);
+    }
+
+    #[test]
+    fn last_a_takeover_counts_a_child_already_gone_as_stopped() {
+        // v1.3 (pid 100) and its workiq child (pid 200)
+        let run = |child: Opened<u32>, parent: Opened<u32>, waits: bool| {
+            let log = RefCell::new(vec![]);
+            let r = stop_all(&[100], &[200], &mut |pid| { log.borrow_mut().push(format!("open {pid}")); if pid == 200 { child } else { parent } }, &mut |h| { log.borrow_mut().push(format!("stop {h}")); waits }, &mut |_| {});
+            (r, log.into_inner())
+        };
+        let (r, log) = run(Opened::Gone, Opened::Handle(100), true);
+        assert!(r.is_ok(), "a child that exited is stopped: {r:?}");
+        assert_eq!(log, ["open 200", "open 100", "stop 100"]);
+        // the child's handle is taken before its parent is stopped, then it is stopped too
+        let (r, log) = run(Opened::Handle(200), Opened::Handle(100), true);
+        assert!(r.is_ok());
+        assert_eq!(log, ["open 200", "open 100", "stop 100", "stop 200"]);
+        // still fail closed: access denied, or no exit seen in time
+        assert!(run(Opened::Denied, Opened::Handle(100), true).0.is_err());
+        assert!(run(Opened::Gone, Opened::Denied, true).0.is_err());
+        assert!(run(Opened::Gone, Opened::Handle(100), false).0.is_err());
+        assert!(run(Opened::Gone, Opened::Gone, true).0.is_ok(), "v1.3 exited on its own");
+    }
+
+    #[test]
+    fn last_opening_a_process_to_stop_tells_gone_from_denied() {
+        // a process that exited: gone
+        let mut c = std::process::Command::new("cmd.exe");
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x08000000);
+        let mut child = c.args(["/c", "exit"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        drop(child);
+        // gone, or still open-able (another handle keeps the exited process object): then its
+        // wait is signaled at once and it counts as stopped
+        match open_to_stop(pid, None) {
+            Opened::Gone => {}
+            Opened::Handle(h) => unsafe {
+                assert_eq!(windows::Win32::System::Threading::WaitForSingleObject(h, 0), WAIT_OBJECT_0, "an exited process is signaled");
+                let _ = CloseHandle(h);
+            },
+            Opened::Denied => panic!("an exited pid is never denied"),
+        }
+        // this test process: opened; as a "workiq.exe" child it is not one (a reused pid)
+        let me = std::process::id();
+        match open_to_stop(me, None) { Opened::Handle(h) => unsafe { let _ = CloseHandle(h); }, o => panic!("{o:?}") }
+        assert!(matches!(open_to_stop(me, Some("workiq.exe")), Opened::Gone));
+        // the System process cannot be opened to be stopped: denied, never gone
+        assert!(matches!(open_to_stop(4, None), Opened::Denied));
+    }
+
+    #[test]
+    fn last_takeover_keeps_the_first_shortcut_that_is_1_3() {
+        let ours = |t: &str| t.to_lowercase().contains("flashcal-rust");
+        // the Start menu shortcut already points to FlashCal 2, the pinned one still to 1.3
+        let targets = [Some(r"C:\Users\<user>\AppData\Local\FlashCal-Rust\app\FlashCal.exe".to_string()), Some(r"C:\Users\<user>\AppData\Local\FlashCal\FlashCal.exe".to_string())];
+        assert_eq!(legacy_exe(targets.iter().cloned(), ours).as_deref(), Some(r"C:\Users\<user>\AppData\Local\FlashCal\FlashCal.exe"));
+        assert_eq!(legacy_exe([None, Some(r"C:\Users\<user>\AppData\Local\FlashCal-Rust\app\FlashCal.exe".to_string())].into_iter(), ours), None);
+    }
+
+    #[test]
+    fn last_an_rsvp_sent_asks_for_one_fast_sync() {
+        // Outlook changes the meeting after an answer (title, free/busy): one fast sync shows it
+        let mut app = app205(&[("a", "2026-12-16T10:00:00Z")]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut queued = None;
+        on_rsvp_done(&mut app, &tx, &mut queued, "a", "accept", Ok(()));
+        let sent: Vec<bool> = rx.try_iter().map(|c| match c { mcp::Cmd::Sync(full) => full, _ => panic!() }).collect();
+        assert_eq!(sent, [false], "exactly one fast sync");
+        assert!(app.syncing && queued.is_none());
+        // answered while that sync runs: one fast sync waits its turn, never two
+        on_rsvp_done(&mut app, &tx, &mut queued, "a", "tentativelyAccept", Ok(()));
+        on_rsvp_done(&mut app, &tx, &mut queued, "a", "decline", Ok(()));
+        assert!(rx.try_recv().is_err(), "nothing sent while a sync runs");
+        assert_eq!(next_syncs(None, queued), [false], "one fast sync after it");
+        // a failed answer changed nothing: no sync
+        let mut app = app205(&[("a", "2026-12-16T10:00:00Z")]);
+        let mut queued = None;
+        on_rsvp_done(&mut app, &tx, &mut queued, "a", "accept", Err("workiq:x".into()));
+        assert!(rx.try_recv().is_err() && queued.is_none() && !app.syncing);
+    }
+}
+
+
+#[cfg(test)]
+mod fixes_polish {
+    use super::*;
+    use super::fixes_205::{app205, hits_of};
+
+    #[test]
+    fn polish_the_short_feeds_sheet_shows_the_field_that_gets_the_keyboard() {
+        // the reviewer's probe: 1280x720 at 250 %. Opening the sheet, Tab and a refused URL each
+        // move the keyboard to a field: that field is shown whole and typing in it changes pixels
+        let k = 2.5f32;
+        let (_, _, pw, ph) = place_rect(None, (0, 0, 1280, 720 - (48.0 * k).round() as i32), (0, 0, 1280, 720), ((460.0 * k).round() as i32, (760.0 * k).round() as i32), (10.0 * k).round() as i32);
+        let gfx = Gfx::new(false).unwrap();
+        let pixels = |a: &App| gfx.render_offscreen(pw as u32, ph as u32, k * 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); }).unwrap();
+        let changed = |a: Vec<u8>, b: Vec<u8>| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(x, y)| x != y).count();
+        let shown_whole = |a: &App| hits_of(a).iter().any(|(r, x)| *x == Act::Focus(a.focus) && r.h >= 31.9 && r.y >= 0.0 && r.y + r.h <= a.h);
+        for (feeds, error) in [(0, false), (0, true), (3, false), (3, true)] {
+            let case = format!("{feeds} feeds, error {error}");
+            let mut app = app205(&[]);
+            app.now_override = Some(app.now());
+            app.mica = false;
+            app.w = pw as f32 / k;
+            app.h = ph as f32 / k;
+            app.st.ics_feeds = (0..feeds).map(|i| model::IcsFeed { id: format!("ics:sample{i}"), name: "example".into(), enabled: true, color_preset: "preset4".into(), ..Default::default() }).collect();
+            let mut win = Win::new(HWND::default(), 240, false);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            open_ics(&mut app);
+            assert!(app.ics_short(), "{case}: a short sheet");
+            assert!(app.focus == ui::Field::IcsUrl && shown_whole(&app), "{case}: the URL field is shown when the sheet opens");
+            if error {
+                app.ics.url = "bad".into();
+                handle(Act::IcsSubmit, &mut app, &mut win, &tx);
+                assert!(app.ics.error.is_some());
+                // the error takes room from the fields: a click on what is left of the URL
+                let hits = hits_of(&app);
+                let (r, _) = hits.iter().find(|(_, x)| *x == Act::Focus(ui::Field::IcsUrl)).unwrap_or_else(|| panic!("{case}: the URL field is off screen"));
+                let p = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                let x = hit_at(&hits, p);
+                handle(released(x.clone(), x).unwrap(), &mut app, &mut win, &tx);
+                assert!(app.focus == ui::Field::IcsUrl && shown_whole(&app), "{case}: the URL field clicked under the error is shown whole");
+                app.ics.url.clear();
+            }
+            let before = pixels(&app);
+            field_mut(&mut app).unwrap().push_str("https://calendar.example/new.ics");
+            assert!(changed(before, pixels(&app)) > 0, "{case}: typing the URL shows");
+            ics_tab(&mut app);
+            assert!(app.focus == ui::Field::IcsName && shown_whole(&app), "{case}: Tab shows the name field");
+            let before = pixels(&app);
+            field_mut(&mut app).unwrap().push_str("My New Calendar");
+            assert!(changed(before, pixels(&app)) > 0, "{case}: typing the name shows");
+            ics_tab(&mut app);
+            assert!(app.focus == ui::Field::IcsUrl && shown_whole(&app), "{case}: Tab back shows the URL field");
+        }
+    }
+
+    #[test]
+    fn polish_the_short_feeds_sheet_keeps_a_wheel_scroll_while_typing() {
+        // the keyboard moves the sheet just enough: a field already shown keeps the scroll, and
+        // typing never brings back a sheet scrolled by the wheel
+        let mut app = app205(&[]);
+        app.h = 220.0;
+        app.st.ics_feeds = (0..3).map(|i| model::IcsFeed { id: format!("ics:f{i}"), name: "f".into(), enabled: true, color_preset: "preset4".into(), ..Default::default() }).collect();
+        open_ics(&mut app);
+        let at_url = app.ics.scroll;
+        ics_tab(&mut app);
+        let at_name = app.ics.scroll;
+        assert!(at_name >= at_url && at_name - at_url <= 42.0 + 0.5, "Tab scrolls one field at most: {at_url} then {at_name}");
+        for _ in 0..30 { ics_wheel(&mut app, 120.0); }
+        assert_eq!(app.ics.scroll, 0.0, "the wheel goes back to the top");
+        field_mut(&mut app).unwrap().push_str("x");
+        assert_eq!(app.ics.scroll, 0.0, "typing keeps the wheel's scroll");
+    }
+
+    #[test]
+    fn polish_a_field_shown_by_the_keyboard_keeps_clear_of_the_scroll_lines() {
+        // the lines that say the sheet scrolls on (above, below) are drawn on the edges of the
+        // scrolled part: a field moved into view stops short of them
+        for h in [175.0f32, 176.0, 180.0, 200.0, 220.0, 240.0, 260.0] {
+            for feeds in 0..5 {
+                for error in [false, true] {
+                    let mut app = app205(&[]);
+                    app.h = h;
+                    app.st.ics_feeds = (0..feeds).map(|i| model::IcsFeed { id: format!("ics:f{i}"), name: "f".into(), enabled: true, color_preset: "preset4".into(), ..Default::default() }).collect();
+                    open_ics(&mut app);
+                    if error { app.ics.error = Some("not a feed".into()); app.ics_reveal_focus(); }
+                    if !app.ics_short() { continue; }
+                    let (top, bot) = (8.0 + 54.0, h - 8.0 - if error { 23.0 } else { 0.0 } - 50.0);
+                    for step in 0..2 {
+                        if step == 1 { ics_tab(&mut app); }
+                        let (sc, max) = (app.ics.scroll, app.ics_scroll_max());
+                        let case = format!("h {h}, {feeds} feeds, error {error}, {:?}, scroll {sc} of {max}", app.focus);
+                        let hits = hits_of(&app);
+                        let (r, _) = hits.iter().find(|(_, x)| *x == Act::Focus(app.focus)).unwrap_or_else(|| panic!("{case}: off screen"));
+                        if bot - top < 32.0 { continue; }
+                        assert!(r.h >= 31.9, "{case}: cut");
+                        if bot - top < 36.0 { continue; }
+                        assert!(sc < 0.5 || r.y >= top + 1.0, "{case}: under the top line ({} < {})", r.y, top + 1.0);
+                        assert!(sc > max - 0.5 || r.y + r.h <= bot - 1.0, "{case}: under the bottom line ({} > {})", r.y + r.h, bot - 1.0);
+                    }
+                }
+            }
         }
     }
 }

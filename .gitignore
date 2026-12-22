@@ -3,3 +3,4 @@ dist/
 tools/webview2-baseline/bin/
 tools/webview2-baseline/obj/
 .private-terms
+docs/metrics/

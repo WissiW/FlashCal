@@ -4,20 +4,31 @@
 //! passes for free time (ics-calendar plugin rule).
 
 use crate::ics;
-use crate::model::{Cache, Calendar, Event, IcsFeed, log, own_dir};
+use crate::model::{Cache, Calendar, IcsFeed, log, own_dir};
 use crate::net::{Http, Resp};
 use chrono::{Duration, Utc};
 
 const MAX_REDIRECTS: usize = 5;
+/// a download (every hop) ends after this long
+const DOWNLOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, PartialEq)]
 pub enum Got { Fresh(String, Option<String>, Option<String>), NotModified }
 
 /// GET with up to 5 redirects, each one re-checked (https, public host), like v1.3
 pub fn download(h: &mut dyn Http, url: &str, etag: Option<&str>, last_mod: Option<&str>) -> Result<Got, String> {
+    // one deadline for the whole chain of redirects, not one per hop
+    h.set_deadline(Some(std::time::Instant::now() + DOWNLOAD_DEADLINE));
+    let r = download_hops(h, url, etag, last_mod);
+    h.set_deadline(None);
+    r
+}
+
+fn download_hops(h: &mut dyn Http, url: &str, etag: Option<&str>, last_mod: Option<&str>) -> Result<Got, String> {
     let mut cur = ics::normalize_feed_url(url).ok_or("bad-url")?;
-    let host = ics::host_hint(&cur);
     for hop in 0..=MAX_REDIRECTS {
+        // an error names the host that failed, not the first one of the chain
+        let host = ics::host_hint(&cur);
         let mut hd: Vec<(&str, String)> = vec![("Accept", "text/calendar, text/plain;q=0.9, */*;q=0.1".into())];
         if hop == 0 {
             if let Some(e) = etag { hd.push(("If-None-Match", e.to_string())); }
@@ -59,14 +70,16 @@ pub fn resolve_location(cur: &str, loc: &str) -> Option<String> {
     Some(format!("{origin}{dir}/{loc}"))
 }
 
-/// readable URL of a feed (ours DPAPI, v1.3 legacy plain `url`)
+/// readable URL of a feed (DPAPI, ours)
 pub fn feed_url(f: &IcsFeed) -> Option<String> {
-    f.protected_url.as_deref().and_then(|p| crate::util::unprotect(p, crate::util::OWN_ENTROPY)).or_else(|| f.url.clone()).and_then(|u| ics::normalize_feed_url(&u))
+    // DPAPI-protected only: a plain `url` in settings.json (v1.3's legacy field, converted by
+    // the import) is refused, so a URL written there by hand or by another program is not used
+    f.protected_url.as_deref().and_then(|p| crate::util::unprotect(p, crate::util::OWN_ENTROPY)).and_then(|u| ics::normalize_feed_url(&u))
 }
 
 fn store_dir() -> std::path::PathBuf { own_dir().join("ics") }
 /// file name from the feed id ("ics:3f2a..." -> "3f2a..."), never from the URL
-fn key(id: &str) -> String { id.trim_start_matches(ics::ID_PREFIX).chars().filter(|c| c.is_ascii_alphanumeric()).collect() }
+pub fn key(id: &str) -> String { id.trim_start_matches(ics::ID_PREFIX).chars().filter(|c| c.is_ascii_alphanumeric()).collect() }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -82,9 +95,25 @@ fn load_stored(id: &str, url: &str) -> (Option<String>, Option<Meta>) {
 fn save_stored(id: &str, url: &str, raw: &str, etag: Option<String>, lm: Option<String>) {
     let d = store_dir();
     let _ = std::fs::create_dir_all(&d);
-    let _ = std::fs::write(d.join(format!("{}.ics", key(id))), raw);
-    let _ = std::fs::write(d.join(format!("{}.json", key(id))), serde_json::to_vec(&Meta { url_hash: crate::util::hash16(url), etag, last_modified: lm }).unwrap_or_default());
+    // the copy first, then its meta, each whole (temp + rename): an exit mid-write never leaves
+    // an etag next to a cut file
+    if crate::model::write_atomic(&d.join(format!("{}.ics", key(id))), raw.as_bytes()).is_err() { return; }
+    let _ = crate::model::write_atomic(&d.join(format!("{}.json", key(id))), &serde_json::to_vec(&Meta { url_hash: crate::util::hash16(url), etag, last_modified: lm }).unwrap_or_default());
 }
+/// The ICS folder holds the stored copies of the feeds in the settings only (a feed deleted
+/// while its download ran, or before an exit, is removed here). Returns the files removed.
+pub fn sweep_store(dir: &std::path::Path, keep: &[IcsFeed]) -> usize {
+    let keys: Vec<String> = keep.iter().map(|f| key(&f.id)).collect();
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some((stem, rest)) = name.split_once('.') else { continue };
+        let ours = !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphanumeric()) && (rest.starts_with("ics") || rest.starts_with("json") || rest.starts_with("tmp-"));
+        if ours && !keys.iter().any(|k| k.eq_ignore_ascii_case(stem)) && std::fs::remove_file(e.path()).is_ok() { n += 1; }
+    }
+    n
+}
+
 pub fn forget(id: &str) {
     let d = store_dir();
     let _ = std::fs::remove_file(d.join(format!("{}.ics", key(id))));
@@ -95,6 +124,25 @@ pub fn forget(id: &str) {
 pub fn window() -> (i64, i64) {
     let d = Utc::now().date_naive();
     ((d - Duration::days(7)).and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(), (d + Duration::days(35)).and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp())
+}
+
+/// The local dates a feed read in full vouches for: its UTC window as whole local days, inward
+pub fn covered_days((a, b): (i64, i64)) -> (chrono::NaiveDate, chrono::NaiveDate) {
+    use chrono::TimeZone;
+    let la = chrono::Local.timestamp_opt(a, 0).single().unwrap_or_else(chrono::Local::now);
+    let from = if la.time() == chrono::NaiveTime::MIN { la.date_naive() } else { la.date_naive() + Duration::days(1) };
+    let to = chrono::Local.timestamp_opt(b, 0).single().map(|t| t.date_naive()).unwrap_or(from);
+    (from, to)
+}
+
+/// The local dates a parsed feed vouches for: none when a work limit cut it; up to the local
+/// date of the first occurrence the 1,000 cap dropped (a busy calendar is known that far)
+pub fn feed_days(win: (i64, i64), cut: bool, capped_at: Option<i64>) -> Option<(chrono::NaiveDate, chrono::NaiveDate)> {
+    use chrono::TimeZone;
+    if cut { return None; }
+    let (lo, hi) = covered_days(win);
+    let hi = capped_at.map(|t| chrono::Local.timestamp_opt(t, 0).single().map(|t| t.date_naive()).unwrap_or(lo).min(hi)).unwrap_or(hi);
+    Some((lo, hi))
 }
 
 pub fn calendar_of(f: &IcsFeed) -> Calendar {
@@ -112,6 +160,7 @@ pub fn sync_into(h: &mut dyn Http, feeds: &[IcsFeed], cache: &mut Cache) -> Vec<
     cache.events.retain(|e| !e.calendar_id.as_deref().unwrap_or("").starts_with(ics::ID_PREFIX) || on.iter().any(|f| Some(f.id.as_str()) == e.calendar_id.as_deref()));
     let mut errors = vec![];
     cache.feed_errors.clear();
+    cache.coverage.retain(|id, _| !id.starts_with(ics::ID_PREFIX) || on.iter().any(|f| f.id == *id));
     for f in on {
         let name = calendar_of(f).name;
         let Some(url) = feed_url(f) else {
@@ -133,10 +182,15 @@ pub fn sync_into(h: &mut dyn Http, feeds: &[IcsFeed], cache: &mut Cache) -> Vec<
                 // stored only once readable: a corrupt download never replaces a good copy
                 if let Some((et, lm)) = fresh_meta { save_stored(&f.id, &url, &text, et, lm); }
                 let preset = calendar_of(f).color_token.unwrap_or_default();
-                let fresh: Vec<Event> = ics::expand(&feed, &f.id, &preset, start, end);
-                log(&format!("[ics] feed {} ({host}): {} events", key(&f.id), fresh.len()));
+                let (fresh, cut, capped) = ics::expand_checked(&feed, &f.id, &preset, start, end);
+                log(&format!("[ics] feed {} ({host}): {} events{}", key(&f.id), fresh.len(), if cut { ", cut by a work limit" } else if capped.is_some() { ", 1000 kept" } else { "" }));
+                // a feed cut by a work limit is incomplete: reported, so its gaps never read as free
+                if cut { cache.feed_errors.insert(f.id.clone(), "too-complex".into()); errors.push(format!("{name} ({host}): too-complex")); }
                 cache.events.retain(|e| e.calendar_id.as_deref() != Some(f.id.as_str()));
                 cache.events.extend(fresh);
+                // read in full (a copy, or 304 with the stored one): its window is known
+                cache.coverage.remove(&f.id);
+                if let Some((a, b)) = feed_days((start, end), cut, capped) { cache.add_coverage(&f.id, a, b); }
             }
             Err(e) => { log(&format!("[ics] feed {} ({host}) unreadable: {e}", key(&f.id))); cache.feed_errors.insert(f.id.clone(), "not-cal".into()); errors.push(format!("{name} ({host}): not-cal")); }
         }
@@ -146,7 +200,7 @@ pub fn sync_into(h: &mut dyn Http, feeds: &[IcsFeed], cache: &mut Cache) -> Vec<
 
 /// v1.3 AddIcsFeedAsync: validate, name it, protect the URL. Errors are codes for the UI:
 /// bad-url, dup, not-cal, too-big, net:<host>, timeout:<host>, http:<code>, redirects, unsafe-redirect
-pub fn add(h: &mut dyn Http, raw: &str, name: &str, color: &str, existing: &[IcsFeed]) -> Result<(IcsFeed, Vec<Event>, Calendar), String> {
+pub fn add(h: &mut dyn Http, raw: &str, name: &str, color: &str, existing: &[IcsFeed]) -> Result<crate::mcp::IcsAdded, String> {
     let url = ics::normalize_feed_url(raw).ok_or("bad-url")?;
     if existing.iter().filter_map(feed_url).any(|u| u.eq_ignore_ascii_case(&url)) { return Err("dup".into()); }
     let host = ics::host_hint(&url);
@@ -158,10 +212,39 @@ pub fn add(h: &mut dyn Http, raw: &str, name: &str, color: &str, existing: &[Ics
     let cfg = IcsFeed { id: id.clone(), name: nm, protected_url: Some(crate::util::protect(&url).ok_or("dpapi")?), url: None, color_preset: if color.is_empty() { "preset4".into() } else { color.into() }, enabled: true };
     save_stored(&id, &url, &text, et, lm);
     let (start, end) = window();
-    let evs = ics::expand(&feed, &id, &cfg.color_preset, start, end);
-    log(&format!("[ics] added feed {} ({host}): {} events", key(&id), evs.len()));
+    // the same check as a refresh: a feed cut by a work limit is added, known for no date
+    let (evs, cut, capped) = ics::expand_checked(&feed, &id, &cfg.color_preset, start, end);
+    log(&format!("[ics] added feed {} ({host}): {} events{}", key(&id), evs.len(), if cut { ", cut by a work limit" } else if capped.is_some() { ", 1000 kept" } else { "" }));
     let cal = calendar_of(&cfg);
-    Ok((cfg, evs, cal))
+    Ok((cfg, evs, cal, feed_days((start, end), cut, capped)))
+}
+
+/// settings.json unreadable at start: the feed list holds only the feeds added in this session,
+/// so the older feeds' calendars, events, known dates and errors of `prev` are kept (sync_into
+/// drops every feed it was not given), except the feeds deleted in this session
+pub fn keep_other_feeds(c: &mut Cache, prev: &Cache, feeds: &[IcsFeed], deleted: &[String]) {
+    let other = |id: &str| id.starts_with(ics::ID_PREFIX) && !feeds.iter().any(|f| f.id == id) && !deleted.iter().any(|d| d == id);
+    for x in prev.calendars.iter().filter(|x| other(&x.id)) { if !c.calendars.iter().any(|y| y.id == x.id) { c.calendars.push(x.clone()); } }
+    let have: std::collections::HashSet<String> = c.events.iter().map(|e| e.id.clone()).collect();
+    c.events.extend(prev.events.iter().filter(|e| e.calendar_id.as_deref().map(other).unwrap_or(false) && !have.contains(&e.id)).cloned());
+    for (id, r) in prev.coverage.iter().filter(|(id, _)| other(id)) { c.coverage.entry(id.clone()).or_insert_with(|| r.clone()); }
+    for (id, e) in prev.feed_errors.iter().filter(|(id, _)| other(id)) { c.feed_errors.entry(id.clone()).or_insert_with(|| e.clone()); }
+}
+
+/// What an added feed's read vouches for, in both copies of the cache (worker and UI)
+pub fn note_added(cache: &mut Cache, id: &str, days: Option<(chrono::NaiveDate, chrono::NaiveDate)>) {
+    match days {
+        Some((a, b)) => {
+            // the first and only source (never synced, or no source before it): the data is
+            // from now, not "Data from -"; another source (a calendar in the cache, or one that
+            // failed) keeps its own time and state
+            let no_source = cache.last_error.as_deref() == Some("no-source");
+            let other = cache.calendars.iter().any(|c| c.id != id) || cache.last_error.as_deref().is_some_and(|e| !e.is_empty() && e != "no-source");
+            if no_source || (cache.synced_at_utc.is_none() && !other) { cache.synced_at_utc = Some(Utc::now().to_rfc3339()); }
+            cache.add_coverage(id, a, b)
+        }
+        None => { cache.feed_errors.insert(id.to_string(), "too-complex".into()); }
+    }
 }
 
 #[cfg(test)]
@@ -225,7 +308,7 @@ mod tests {
     #[test]
     fn bug9b_failed_feed_keeps_its_events_and_reports() {
         let mut cache = Cache::default();
-        let feed = IcsFeed { id: "ics:aaaa11112222".into(), name: "Home".into(), protected_url: None, url: Some("https://a.example/home.ics".into()), color_preset: "preset8".into(), enabled: true };
+        let feed = IcsFeed { id: "ics:aaaa11112222".into(), name: "Home".into(), protected_url: crate::util::protect("https://a.example/home.ics"), url: None, color_preset: "preset8".into(), enabled: true };
         let mut f = Fake { routes: HashMap::new(), seen: vec![] };
         f.routes.insert("https://a.example/home.ics".into(), ok(CAL, None));
         let errs = sync_into(&mut f, std::slice::from_ref(&feed), &mut cache);
@@ -261,5 +344,208 @@ mod tests {
         let meta = std::fs::read_to_string(store_dir().join("abcdef123456.json")).unwrap();
         assert!(!meta.contains("secret"), "{meta}");
         forget(id);
+    }
+
+    #[test]
+    fn tek2_only_a_feed_that_was_read_is_known() {
+        let mut cache = Cache::default();
+        let mk = |id: &str, url: &str| IcsFeed { id: id.into(), name: "F".into(), protected_url: crate::util::protect(url), url: None, color_preset: "preset4".into(), enabled: true };
+        let good = mk("ics:bbbb11112222", "https://b.example/good.ics");
+        let bad = mk("ics:cccc11112222", "https://c.example/bad.ics");
+        forget(&good.id); forget(&bad.id);
+        let mut f = Fake { routes: HashMap::new(), seen: vec![] };
+        f.routes.insert("https://b.example/good.ics".into(), ok(CAL, None));
+        f.routes.insert("https://c.example/bad.ics".into(), Resp { status: 503, ..Default::default() });
+        let errs = sync_into(&mut f, &[good.clone(), bad.clone()], &mut cache);
+        assert_eq!(errs.len(), 1);
+        let today = chrono::Local::now().date_naive();
+        assert!(cache.is_covered(&good.id, today) && cache.is_covered(&good.id, today + Duration::days(20)), "the feed that was read is known");
+        assert!(!cache.is_covered(&bad.id, today), "a feed that never came back is not");
+        forget(&good.id);
+    }
+
+    #[test]
+    fn tek2_the_store_keeps_only_the_feeds_of_the_settings() {
+        let dir = std::env::temp_dir().join(format!("fc-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["aaaa11112222.ics", "aaaa11112222.json", "dddd11112222.ics", "dddd11112222.json", "dddd11112222.ics.tmp-1-2-3", "notes.txt"] { std::fs::write(dir.join(n), "x").unwrap(); }
+        let keep = IcsFeed { id: "ics:aaaa11112222".into(), protected_url: Some("dpapi:x".into()), enabled: false, ..Default::default() };
+        let n = sweep_store(&dir, std::slice::from_ref(&keep));
+        let left: std::collections::BTreeSet<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(n, 3, "{left:?}");
+        assert!(left.contains("aaaa11112222.ics") && left.contains("aaaa11112222.json"), "a feed turned off keeps its copy: {left:?}");
+        assert!(!left.iter().any(|f| f.starts_with("dddd")), "a deleted feed's calendar does not stay on disk: {left:?}");
+        assert!(left.contains("notes.txt"), "only feed files are touched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn final_the_store_matches_file_names_whatever_their_case() {
+        // Windows disks ignore case: a feed's copy written under another case is still its own
+        let dir = std::env::temp_dir().join(format!("fc-sweep-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["dup111112222.ics", "dup111112222.json"] { std::fs::write(dir.join(n), "x").unwrap(); }
+        let keep = IcsFeed { id: "ics:Dup111112222".into(), protected_url: Some("dpapi:x".into()), enabled: false, ..Default::default() };
+        assert_eq!(sweep_store(&dir, std::slice::from_ref(&keep)), 0);
+        assert!(dir.join("dup111112222.ics").exists() && dir.join("dup111112222.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tek2_a_network_error_names_the_host_that_failed() {
+        let mut f = Fake { routes: HashMap::new(), seen: vec![] };
+        f.routes.insert("https://a.example/c.ics".into(), redirect("https://b.example/c.ics"));
+        assert_eq!(download(&mut f, "https://a.example/c.ics", None, None), Err("net:b.example".into()));
+    }
+
+    /// 1,100 one-off meetings over the 42-day window (26 a day): a busy team or room calendar
+    fn busy_feed() -> String {
+        let d0 = Utc::now().date_naive() - Duration::days(7);
+        let mut body = String::from("BEGIN:VCALENDAR\r\n");
+        for k in 0..1100 { let d = (d0 + Duration::days((k % 42) as i64)).format("%Y%m%d"); let h = 7 + (k / 42) % 14; body.push_str(&format!("BEGIN:VEVENT\r\nUID:m{k}\r\nDTSTART:{d}T{h:02}0000Z\r\nDTEND:{d}T{h:02}3000Z\r\nSUMMARY:m\r\nEND:VEVENT\r\n")); }
+        body + "END:VCALENDAR\r\n"
+    }
+
+    #[test]
+    fn r3_a_busy_feed_is_known_up_to_the_cap_not_too_complex() {
+        let feed = IcsFeed { id: "ics:ffff11112222".into(), name: "Busy".into(), protected_url: crate::util::protect("https://busy.example/c.ics"), url: None, color_preset: "preset4".into(), enabled: true };
+        forget(&feed.id);
+        let mut f = Fake { routes: HashMap::new(), seen: vec![] };
+        f.routes.insert("https://busy.example/c.ics".into(), ok(&busy_feed(), None));
+        let mut cache = Cache::default();
+        let errs = sync_into(&mut f, std::slice::from_ref(&feed), &mut cache);
+        forget(&feed.id);
+        assert!(errs.is_empty() && cache.feed_errors.is_empty(), "1,000 meetings kept is not a work limit: {errs:?}");
+        assert_eq!(cache.events.len(), ics::MAX_OCCURRENCES);
+        let today = chrono::Local::now().date_naive();
+        assert!(cache.is_covered(&feed.id, today) && cache.is_covered(&feed.id, today + Duration::days(29)), "known up to the cap");
+        assert!(!cache.is_covered(&feed.id, today + Duration::days(32)), "the days the cap dropped stay unknown");
+    }
+
+    #[test]
+    fn r3_known_dates_come_from_the_window_the_feed_was_read_for() {
+        use chrono::TimeZone;
+        let day = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let ts = |d: chrono::NaiveDate| chrono::Local.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).earliest().unwrap().timestamp();
+        let win = (ts(day(2026, 12, 15)), ts(day(2027, 1, 26)));
+        assert_eq!(feed_days(win, false, None), Some((day(2026, 12, 15), day(2027, 1, 26))));
+        assert_eq!(feed_days(win, false, Some(ts(day(2027, 1, 10)) + 3600)), Some((day(2026, 12, 15), day(2027, 1, 10))), "up to the cap's date");
+        assert_eq!(feed_days(win, true, None), None, "a work limit: nothing known");
+    }
+
+    #[test]
+    fn r3_an_added_feed_brings_its_cut_and_its_known_dates() {
+        let today = chrono::Local::now().date_naive();
+        let mut f = Fake { routes: HashMap::new(), seen: vec![] };
+        f.routes.insert("https://busy.example/c.ics".into(), ok(&busy_feed(), None));
+        let (cfg, evs, _, days) = add(&mut f, "https://busy.example/c.ics", "", "", &[]).unwrap();
+        forget(&cfg.id);
+        assert_eq!(evs.len(), ics::MAX_OCCURRENCES);
+        let (lo, hi) = days.expect("a busy feed is known up to its cap");
+        assert!(lo <= today && hi > today + Duration::days(29) && hi < today + Duration::days(32), "{lo}..{hi}");
+        // cut by a work limit (a rule stopped by its budget): added, no date known, too complex
+        let list = |n: u32| (0..n).map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        let mut body = String::from("BEGIN:VCALENDAR\r\n");
+        for k in 0..12 { body.push_str(&format!("BEGIN:VEVENT\r\nUID:c{k}\r\nDTSTART:19000101T000000Z\r\nDTEND:19000101T000001Z\r\nRRULE:FREQ=DAILY;COUNT=2000000000;BYHOUR={};BYMINUTE={};BYSECOND={}\r\nSUMMARY:x\r\nEND:VEVENT\r\n", list(24), list(60), list(60))); }
+        body.push_str("END:VCALENDAR\r\n");
+        f.routes.insert("https://cut.example/c.ics".into(), ok(&body, None));
+        let (cfg, _, cal, days) = add(&mut f, "https://cut.example/c.ics", "", "", &[]).unwrap();
+        forget(&cfg.id);
+        assert_eq!(days, None, "a feed cut by a work limit vouches for no date");
+        let mut cache = Cache::default();
+        note_added(&mut cache, &cal.id, days);
+        assert!(!cache.is_covered(&cal.id, today) && cache.feed_errors.get(&cal.id).map(String::as_str) == Some("too-complex"));
+    }
+
+    #[test]
+    fn tek2_a_plain_text_url_in_settings_is_refused() {
+        // 2.0 only stores feed URLs DPAPI-protected; a plain `url` (v1.3's legacy field) is read
+        // once by the v1.3 import, never used from settings.json
+        let f = IcsFeed { id: "ics:eeee11112222".into(), url: Some("https://a.example/home.ics".into()), enabled: true, ..Default::default() };
+        assert_eq!(feed_url(&f), None);
+        let p = IcsFeed { protected_url: crate::util::protect("https://a.example/home.ics"), ..f.clone() };
+        assert_eq!(feed_url(&p).as_deref(), Some("https://a.example/home.ics"));
+    }
+    #[test]
+    fn l205_the_first_feed_added_gives_the_data_its_time() {
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let days = Some((d, d + chrono::Duration::days(30)));
+        // the first and only source: its read is the data's time (not "Data from -")
+        let mut c = Cache::default();
+        note_added(&mut c, "ics:first1112222", days);
+        assert!(c.synced_local().is_some());
+        let mut c = Cache { synced_at_utc: Some("2026-12-20T08:00:00+00:00".into()), last_error: Some("no-source".into()), ..Default::default() };
+        note_added(&mut c, "ics:first1112222", days);
+        assert_ne!(c.synced_at_utc.as_deref(), Some("2026-12-20T08:00:00+00:00"), "after no source at all, the feed is the data");
+        // another source's time and state are its own
+        let mut c = Cache { synced_at_utc: Some("2026-12-20T08:00:00+00:00".into()), last_error: Some("workiq:pages:1".into()), ..Default::default() };
+        note_added(&mut c, "ics:second112222", days);
+        assert_eq!(c.synced_at_utc.as_deref(), Some("2026-12-20T08:00:00+00:00"));
+        // a feed cut by a work limit vouches for nothing
+        let mut c = Cache::default();
+        note_added(&mut c, "ics:cut011112222", None);
+        assert!(c.synced_at_utc.is_none());
+    }
+
+    #[test]
+    fn l205_a_feed_added_while_settings_are_unreadable_keeps_the_older_feeds() {
+        // settings.json unreadable: the feed list holds only the feed added in this session. Its
+        // sync keeps the older feed's calendar, meetings, known dates and error
+        let old = IcsFeed { id: "ics:old011112222".into(), name: "Old".into(), protected_url: None, url: None, color_preset: "preset4".into(), enabled: true };
+        let new = IcsFeed { id: "ics:new011112222".into(), name: "New".into(), protected_url: crate::util::protect("https://n.example/new.ics"), url: None, color_preset: "preset8".into(), enabled: true };
+        let mut cache = Cache::default();
+        cache.calendars.push(calendar_of(&old));
+        cache.events.push(crate::model::Event { id: "o1".into(), calendar_id: Some(old.id.clone()), start_utc: "2026-12-16T09:00:00Z".into(), end_utc: "2026-12-16T10:00:00Z".into(), ..Default::default() });
+        cache.add_coverage(&old.id, chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(), chrono::NaiveDate::from_ymd_opt(2027, 1, 20).unwrap());
+        cache.feed_errors.insert(old.id.clone(), "http:503".into());
+        let prev = cache.clone();
+        let mut f = Fake { routes: HashMap::new(), seen: vec![] };
+        f.routes.insert("https://n.example/new.ics".into(), ok(CAL, None));
+        sync_into(&mut f, std::slice::from_ref(&new), &mut cache);
+        keep_other_feeds(&mut cache, &prev, std::slice::from_ref(&new), &[]);
+        forget(&new.id);
+        assert!(cache.calendars.iter().any(|c| c.id == old.id) && cache.calendars.iter().any(|c| c.id == new.id));
+        assert_eq!(cache.events.iter().filter(|e| e.id == "o1").count(), 1, "the older feed's meeting, once");
+        assert!(cache.events.iter().any(|e| e.calendar_id.as_deref() == Some(new.id.as_str())));
+        assert!(cache.coverage.contains_key(&old.id) && cache.feed_errors.get(&old.id).map(|e| e.as_str()) == Some("http:503"));
+        keep_other_feeds(&mut cache, &prev, std::slice::from_ref(&new), &[]);
+        assert_eq!(cache.calendars.iter().filter(|c| c.id == old.id).count(), 1, "kept once");
+    }
+
+    #[test]
+    fn last_a_feed_deleted_this_session_is_not_kept_when_settings_are_unreadable() {
+        let old = IcsFeed { id: "ics:old011112222".into(), name: "Old".into(), enabled: true, ..Default::default() };
+        let gone = IcsFeed { id: "ics:gone11112222".into(), name: "Gone".into(), enabled: true, ..Default::default() };
+        let mut prev = Cache::default();
+        for f in [&old, &gone] {
+            prev.calendars.push(calendar_of(f));
+            prev.events.push(crate::model::Event { id: format!("{}::e", f.id), calendar_id: Some(f.id.clone()), ..Default::default() });
+        }
+        let mut c = Cache::default();
+        keep_other_feeds(&mut c, &prev, &[], std::slice::from_ref(&gone.id));
+        assert!(c.calendars.iter().any(|x| x.id == old.id), "an older feed is kept");
+        assert!(!c.calendars.iter().any(|x| x.id == gone.id) && !c.events.iter().any(|e| e.calendar_id.as_deref() == Some(gone.id.as_str())), "a deleted one stays deleted");
+    }
+
+    #[test]
+    fn last_an_added_feed_stamps_the_data_time_only_when_it_is_the_only_source() {
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let days = Some((d, d + chrono::Duration::days(30)));
+        // Work IQ never synced and failed: its state is its own, the feed does not hide it
+        let mut c = Cache { last_error: Some("workiq:stopped".into()), ..Default::default() };
+        note_added(&mut c, "ics:first1112222", days);
+        assert!(c.synced_at_utc.is_none(), "a failed source is not fresh data");
+        // a Work IQ calendar is in the cache, never synced in this file
+        let mut c = Cache::default();
+        c.calendars.push(crate::model::Calendar { id: "cal1".into(), ..Default::default() });
+        note_added(&mut c, "ics:first1112222", days);
+        assert!(c.synced_at_utc.is_none(), "another source keeps its own time");
+        // alone: the feed's read is the data's time
+        let mut c = Cache::default();
+        c.calendars.push(calendar_of(&IcsFeed { id: "ics:first1112222".into(), ..Default::default() }));
+        note_added(&mut c, "ics:first1112222", days);
+        assert!(c.synced_at_utc.is_some());
     }
 }

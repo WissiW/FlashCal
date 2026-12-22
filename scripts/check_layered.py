@@ -13,7 +13,7 @@ cases = {
     "day-light": ["--theme", "light", "--at", "2026-12-16 14:22"],
     "day-late": ["--theme", "dark", "--at", "2026-12-17 21:40"],
     "agenda": ["--theme", "dark", "--at", "2026-12-16 14:22", "--view", "agenda"],
-    "search": ["--theme", "dark", "--at", "2026-12-16 14:22", "--search", os.environ.get("FCR_SEARCH", "copilot")],
+    "search": ["--theme", "dark", "--at", "2026-12-16 14:22", "--search", os.environ.get("FCR_SEARCH", "Teams")],
 }
 bad = 0
 for name, args in cases.items():
@@ -22,7 +22,8 @@ for name, args in cases.items():
     subprocess.run([str(exe), "--snapshot", str(b), "--cache", cache, "--layered", *args], check=True, creationflags=0x08000000)
     ia, ib = Image.open(a).convert("RGBA"), Image.open(b).convert("RGBA")
     d = ImageChops.difference(ia, ib)
-    n = sum(1 for p in d.getdata() if max(p) > 2)
+    px = d.get_flattened_data() if hasattr(d, "get_flattened_data") else d.getdata()
+    n = sum(1 for p in px if max(p) > 2)
     print(f"{name:10s} {ia.size} differing pixels: {n} ({100 * n / (ia.size[0] * ia.size[1]):.3f} %), bbox {d.getbbox()}")
     bad += n
 sys.exit(1 if bad else 0)

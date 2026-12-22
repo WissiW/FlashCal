@@ -2,14 +2,31 @@
 
 All notable changes to FlashCal are documented in this file.
 
-## [Unreleased] - 2.0.5
+## [v2.0.5] - 2026-12-22
 
-- The "No events" message of an empty day stays in place when the day is scrolled (it scrolls with the grid today).
-- Event sheet buttons that sit below the visible part of a long sheet are not clickable through the list.
-- The pinned taskbar icon position is looked up per monitor.
-- A second launch during the first one's start-up is never dropped.
+Fixes from a second strict review (2.0.4).
+
+### Changed
+- After you answer an invitation, FlashCal runs one fast sync (after the one in progress, if any), so the changes Outlook makes to the meeting show within seconds.
+
+### Fixed
+- Free slots know, per calendar, which dates were fetched completely. A calendar you just turned on, a week that failed to load, a selected calendar the calendar list leaves out, or a cache from an older version says "Not synced yet" instead of a free day. A selected calendar the list leaves out stays in the list, so you can turn it off. The 3-workday view checks the 3 days it shows, and copied slots carry the UTC offset of their own dates across a clock change. After you change your default calendar in Outlook, its meetings and dates go to the new default at the next sync, and a saved choice that lists "default" or a calendar twice is read correctly.
+- A click acts on what was under the mouse when you pressed: if a sync redraws a different meeting under the pointer before you release, nothing happens. Calendar toggles and ICS feed buttons name their calendar, not a position in a list. Join, Chat and answer buttons act only on the meeting at the time they show, and an answer is sent only while you can still give one. In the scrolled list the highlight and the click agree on every pixel row.
+- An ICS feed below the visible part of the list can no longer be deleted by clicking under the list, and the list scrolls. A feed's delete and colour buttons and a meeting's Join, Chat and answer buttons work only when you can see all of them, and always when you can, at any scroll position and scale. On a short screen the feed list keeps the whole rows that fit and scrolls the others, and on a very short window the feeds sheet keeps its title and its Add button on screen while the part between them scrolls, and the field that gets the keyboard (on open, Tab or a click) scrolls into view.
+- A deleted ICS feed never comes back after quitting: the cache is brought in line with the settings at start, the sync thread removes stored copies, and exit waits up to 1 s for it. A feed is removed only once `settings.json` is saved, and FlashCal says so when it cannot save. When `settings.json` could not be read at start, nothing is removed. A change you make while a feed is being added no longer drops that feed. Two feeds saved with the same id, or with ids that differ only by case or punctuation, each get their own at start (the original file is kept aside). A feed saved with an empty id or without the `ics:` prefix gets one too, and a repaired feed keeps its cached meetings. A feed added while `settings.json` could not be read leaves the older feeds in place.
+- Adding the first ICS feed clears the "no calendar source" warning and, when it is the only source, gives the data its time. A cancelled meeting closes its sheet and takes no action. A sync thread that stopped can no longer leave a button busy, and a request that never gets an answer frees its button after 10 minutes, counted from that request. A new meeting is never sent twice: its form waits for the answer, and you can close it. A late answer to a form you closed never touches the form you opened since. A meeting created while its date picker was open closes the form, also when the flyout lost focus in between.
+- The global shortcut only accepts Ctrl or Alt combinations with one key, everywhere (settings, the 1.3 import, the shortcut field). A plain letter can never become a global shortcut. The shortcut FlashCal owns is the one it skips, checks and releases. The shortcut field records the keys held when you press it, Win included. A shortcut Windows could not release is released again later.
+- Moving to a monitor with another scale uses each move's own size, cut to the work area, and the layout follows the window's real size. A failed frame (a failed resize or layer change included) leaves nothing clickable. The pinned taskbar icon is looked up per monitor, and the shortcut opens above the icon of the monitor you are on, never at a position read before Explorer restarted.
+- The "No events" message of an empty day stays in place when the day is scrolled, without rebuilding the day on every frame. A second launch while the first one is still starting is no longer dropped: it opens the flyout where you clicked, without closing it. The first tray click after start is no longer taken for a bounce.
+- Error texts kept by older versions are shown as "Sync incomplete", never verbatim, also when they contain a colon. The warning that no source is active follows a language switch. The reminder "Off" label is translated. The tray tooltip says "Sync incomplete" instead of "Clear for today" when today is not known, the data is old or the last sync was partial, and it follows failed syncs too.
+- `--handback` reads its recovery record once and checks it before changing anything. `--takeover` and `--handback` report every registry, copy and start failure, and the new exe is swapped in only after a complete copy. `--takeover` stops before any change when its record could not restart 1.3, when a start entry cannot be read or when 1.3 cannot be stopped. It reads the 1.3 exe with Windows command-line rules, finds it behind any 1.3 shortcut, counts a Work IQ helper that already exited as stopped, and stages the new exe in a file of its own.
+
+### Security
+- ICS feeds: every text is capped (names, emails, links, long UIDs, time zone names), recurrence limits count each candidate date and each occurrence left in the days read once excluded and repeated dates are gone (20,000 per feed, past it the later series are skipped and the feed is known up to the first meeting they leave out, single meetings are still read), a feed cut by a limit shows an error instead of silent free time (when it is added too), and RDATE/EXDATE lists are capped while they are read and matched in constant time. A busy feed with more than 1,000 meetings in the window, or one busy series, is not an error: its dates are known up to the 1,000th meeting (a meeting sent twice counts once, an all-day event on its own date).
+- Feed hosts must be plain ASCII (international names in their xn-- form): full-width letters and ideographic dots are refused. A private address is accepted only when it is a proxy Windows is configured to use for that URL.
+- One 60 s deadline covers the whole download (name lookup, connection, headers, body, every redirect, every read). Network errors name the host that failed.
 - A feed URL stored in plain text in `settings.json` is refused instead of used.
-- Network errors name the host that failed, not the first one of the redirect chain.
+- Release builds no longer carry the build machine's folder paths.
 
 ## [v2.0.4] - 2026-12-21
 
@@ -118,6 +135,10 @@ Found by an audit of the 2.0 preview against the 1.3 fix history and RFC 5545 ed
 - Capped cached attendees to 25 per event while preserving the exact `TotalAttendeeCount` in the event detail sheet, cutting cache size by ~6x on large corporate calendars.
 - Hardened WebView2 navigation (`NavigationStarting` locked to `https://app.flashcal.local/`, `NewWindowRequested` blocked) and ICS redirect validation (SSRF / HTTP downgrade protection).
 
+## [v1.2.0] - 2026-12-12
+
+First release of the two-tier sync, Copy Free Slots, the theme setting, the update check, the modular UI and the security hardening described under v1.2.1. v1.2.1 added Spanish, its fixes, the tests and this changelog.
+
 ## [v1.1.0] - 2026-12-11
 
 ### Added
@@ -133,3 +154,15 @@ Found by an audit of the 2.0 preview against the 1.3 fix history and RFC 5545 ed
 ### Added
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
+
+[v2.0.5]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.5
+[v2.0.4]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.4
+[v2.0.3]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.3
+[v2.0.2]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.2
+[v2.0.1]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.1
+[v2.0.0]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.0
+[v1.3.0]: https://github.com/WissiW/FlashCal/releases/tag/v1.3.0
+[v1.2.1]: https://github.com/WissiW/FlashCal/releases/tag/v1.2.1
+[v1.2.0]: https://github.com/WissiW/FlashCal/releases/tag/v1.2.0
+[v1.1.0]: https://github.com/WissiW/FlashCal/releases/tag/v1.1.0
+[v1.0.0]: https://github.com/WissiW/FlashCal/releases/tag/v1.0.0

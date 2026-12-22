@@ -276,7 +276,7 @@ fn map_event(v: &Value, cal_id: &str, cats: &HashMap<String, String>) -> Option<
     // same rules as every other meeting link (links.rs): known meeting hosts and paths, https,
     // no credentials, SafeLinks unwrapped; the Outlook web link only on Outlook's own hosts
     let join = [s(v, "/onlineMeeting/joinUrl"), s(v, "/onlineMeetingUrl")].into_iter().flatten()
-        .find_map(|u| crate::links::classify(u).filter(|(_, k)| *k == crate::links::Kind::Meeting).map(|(l, _)| l));
+        .find_map(|u| crate::links::classify(u).filter(|(_, k)| *k == crate::links::Kind::Meeting).map(|(l, _)| l)).filter(|l| l.len() <= crate::model::MAX_LINK);
     let typ = s(v, "/type").unwrap_or("");
     let series = s(v, "/seriesMasterId").map(String::from);
     // v1.3 rule: count every named attendee, store the first 25 (807-person town halls made
@@ -288,7 +288,8 @@ fn map_event(v: &Value, cal_id: &str, cats: &HashMap<String, String>) -> Option<
         if name.is_none() && email.is_none() { continue; }
         total_att += 1;
         if attendees.len() >= crate::model::MAX_ATTENDEES { continue; }
-        attendees.push(Attendee { name: name.map(String::from), email: email.map(String::from), response: s(x, "/status/response").map(String::from), kind: s(x, "/type").map(String::from) });
+        let cap = |x: Option<&str>| x.map(|t| crate::model::cap_person(t.to_string()));
+        attendees.push(Attendee { name: cap(name), email: cap(email), response: s(x, "/status/response").map(String::from), kind: s(x, "/type").map(String::from) });
     }
     let mut e = Event {
         id,
@@ -303,8 +304,8 @@ fn map_event(v: &Value, cal_id: &str, cats: &HashMap<String, String>) -> Option<
         show_as: s(v, "/showAs").map(String::from),
         response_status: s(v, "/responseStatus/response").map(String::from),
         location: s(v, "/location/displayName").map(|l| crate::model::cap_text(l.to_string())),
-        organizer_name: s(v, "/organizer/emailAddress/name").map(String::from),
-        organizer_email: s(v, "/organizer/emailAddress/address").map(String::from),
+        organizer_name: s(v, "/organizer/emailAddress/name").map(|x| crate::model::cap_person(x.to_string())),
+        organizer_email: s(v, "/organizer/emailAddress/address").map(|x| crate::model::cap_person(x.to_string())),
         total_attendee_count: Some(total_att),
         attendees,
         categories,
@@ -312,7 +313,7 @@ fn map_event(v: &Value, cal_id: &str, cats: &HashMap<String, String>) -> Option<
         teams_deep_link: join.as_deref().and_then(crate::ics::teams_deep_link),
         is_online_meeting: v.get("isOnlineMeeting").and_then(|b| b.as_bool()).unwrap_or(false) || join.is_some(),
         join_url: join,
-        web_link: s(v, "/webLink").and_then(crate::ics::sanitize_https_url),
+        web_link: s(v, "/webLink").filter(|l| l.len() <= crate::model::MAX_LINK).and_then(crate::ics::sanitize_https_url),
         last_modified: s(v, "/lastModifiedDateTime").map(String::from),
         ..Default::default()
     };
@@ -342,12 +343,19 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
     ];
     let utc = |d: NaiveDate| Local.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).earliest().unwrap().with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let enabled = st.enabled_calendar_ids.clone();
-    let default_id = cur.calendars.iter().find(|c| c.is_default).map(|c| c.id.clone());
+    let asked_default = cur.calendars.iter().find(|c| c.is_default).map(|c| c.id.clone());
+    let default_id = asked_default.clone();
     // ICS calendars ("ics:...") are refreshed by feeds.rs, never asked to Work IQ
-    let wiq: Vec<String> = enabled.iter().filter(|c| !c.starts_with(crate::ics::ID_PREFIX)).cloned().collect();
+    // "default" (kept in a saved choice) is the default calendar: asked once, by its id
+    let mut wiq: Vec<String> = vec![];
+    for c in enabled.iter().filter(|c| !c.starts_with(crate::ics::ID_PREFIX)) {
+        let c = if c.eq_ignore_ascii_case("default") { default_id.clone().unwrap_or_default() } else { c.clone() };
+        if !wiq.contains(&c) { wiq.push(c); }
+    }
     let targets: Vec<String> = if wiq.is_empty() { vec![default_id.clone().unwrap_or_default()] } else { wiq };
     let mut slots: Vec<String> = vec![];
     let mut wins: Vec<(i64, i64)> = vec![];
+    let mut win_days: Vec<(NaiveDate, NaiveDate)> = vec![];
     let mut k = 0;
     while k < days {
         let a = from + Duration::days(k);
@@ -358,6 +366,7 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
             urls.push(path);
             slots.push(cal.clone());
             wins.push((crate::layout::day_start(a), crate::layout::day_start(b)));
+            win_days.push((a, b));
         }
         k += slice;
     }
@@ -377,6 +386,14 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
             })).collect();
         }
     }
+    // a calendar asked for that the list left out (past the first 50, deleted, or a gap) stays
+    // listed, never as the default: its dates are waited for and it can still be turned off
+    let left_out: Vec<Calendar> = targets.iter().filter(|id| !id.is_empty() && !calendars.iter().any(|x| x.id == **id)).map(|id| {
+        let mut c = cur.calendars.iter().find(|c| c.id == *id).cloned().unwrap_or_else(|| Calendar { id: id.clone(), name: "Calendar".into(), color_token: Some("auto".into()), provider_id: Some("workiq".into()), ..Default::default() });
+        c.is_default = false;
+        c
+    }).collect();
+    calendars.extend(left_out);
     let default_id = calendars.iter().find(|c| c.is_default).map(|c| c.id.clone()).or(default_id).unwrap_or_default();
     // categories
     let mut cats: HashMap<String, String> = HashMap::new();
@@ -402,7 +419,9 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
     let mut win_cal: Vec<String> = vec![String::new(); wins.len()];
     for (i, Item { code, data, .. }) in res.iter().enumerate().skip(2) {
         let w = i - 2;
-        let cal = { let c = &slots[w]; if c.is_empty() { default_id.clone() } else { c.clone() } };
+        // /me/calendarView answers with the calendar that is the default now: after a change in
+        // Outlook its meetings belong to the new default, not to the one the cache knew
+        let cal = { let c = &slots[w]; if c.is_empty() || Some(c) == asked_default.as_ref() { default_id.clone() } else { c.clone() } };
         win_cal[w] = cal.clone();
         let Some(values) = page_values(data).filter(|_| (200..=299).contains(code)) else { errors += 1; continue; };
         win_ok[w] = true;
@@ -427,7 +446,7 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
     }
     // pages still pending after 6 rounds: those windows are incomplete too
     for (_, w) in &pending { win_ok[*w] = false; errors += 1; }
-    if errors > 0 && fresh.is_empty() { return Err(format!("workiq:pages:{errors}")); }
+    if errors > 0 && !win_ok.iter().any(|x| *x) { return Err(format!("workiq:pages:{errors}")); }
     let ok_wins: Vec<(i64, i64, String)> = (0..wins.len()).filter(|&w| win_ok[w]).map(|w| (wins[w].0, wins[w].1, win_cal[w].clone())).collect();
     // merge: replace only the slices that came back, keep the rest of the 42-day cache
     // (events are attached to the slice where they start, like the calendarView window)
@@ -440,24 +459,27 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
     let keep_from = crate::layout::day_start(today - Duration::days(14));
     events.retain(|e| e.e >= keep_from);
     let now_s = Utc::now().to_rfc3339();
-    // the dates now known; a window that failed is not part of it
-    let to = from + Duration::days(days);
-    let covered = if errors == 0 { Some(crate::model::merge_coverage(cur.coverage(), from, to, full)) } else { cur.covered.clone() };
     let mut out = Cache {
         full_synced_at_utc: if full { Some(now_s.clone()) } else { cur.full_synced_at_utc.clone() },
         synced_at_utc: Some(now_s),
         calendars, categories, events,
         feed_errors: cur.feed_errors.clone(),
         last_error: if errors > 0 { Some(format!("workiq:pages:{errors}")) } else { None },
-        covered,
+        coverage: cur.coverage.clone(),
     };
+    // known dates: a Work IQ calendar this sync did not ask for stops being known (its events
+    // no longer refresh); each window that came back whole adds its dates to its calendar, a
+    // failed one adds nothing (ICS feeds keep theirs: feeds.rs)
+    out.coverage.retain(|id, _| id.starts_with(crate::ics::ID_PREFIX) || win_cal.contains(id));
+    for w in 0..wins.len() { if win_ok[w] { out.add_coverage(&win_cal[w], win_days[w].0, win_days[w].1); } }
+    out.prune_coverage(today - Duration::days(14));
     out.finalize();
     Ok(out)
 }
 
 /// What starts a sync, and what the scheduler knows
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Trigger { Startup, AfterStartupSync, Timer, Manual, CalendarsChanged }
+pub enum Trigger { Startup, AfterStartupSync, Timer, Manual, CalendarsChanged, Rsvp }
 pub struct SyncState { pub last_full: Option<i64>, pub has_calendars: bool, pub full_interval_min: u32 }
 
 /// Some(true) = full 42-day sync, Some(false) = fast 8-day sync, None = nothing to do.
@@ -474,6 +496,8 @@ pub fn plan(t: Trigger, s: &SyncState, now: i64) -> Option<bool> {
         Trigger::Timer => Some(stale),
         Trigger::Manual => Some(!s.has_calendars),
         Trigger::CalendarsChanged => Some(true),
+        // an answer sent: Outlook updates the meeting (title, free/busy), a fast sync shows it
+        Trigger::Rsvp => Some(false),
     }
 }
 
@@ -482,9 +506,14 @@ pub fn rsvp(m: &mut Mcp, event_id: &str, verb: &str) -> Result<(), String> {
     m.call("do_action", json!({"actionUrl": url, "jsonBody": {"sendResponse": true}})).map(|_| ())
 }
 
-pub enum Cmd { Sync(bool), FindLink(String), Rsvp(String, String), Create(String, Value, String), Settings(Box<Settings>), AddIcs(String, String, String), CheckUpdate, Quit }
-pub type IcsAdded = (crate::model::IcsFeed, Vec<Event>, Calendar);
-pub enum Msg { Synced(Box<Cache>, u128, bool), Failed(String), RsvpDone(String, String, Result<(), String>), Created(Result<Box<Event>, String>), IcsAdded(Result<Box<IcsAdded>, String>), Update(Result<crate::update::Update, String>),
+/// Create and AddIcs carry the session of the form that asked; the answer names it back
+pub enum Cmd { Sync(bool), FindLink(String), Rsvp(String, String), Create(String, Value, String, u64), Settings(Box<Settings>), AddIcs(String, String, String, u64), CheckUpdate,
+    /// stop; the sender (if any) is told once the cache is saved
+    Quit(Option<Sender<()>>) }
+/// a validated feed, its events, its calendar and the local dates it is known for (None: a
+/// work limit cut it, the feed shows as too complex)
+pub type IcsAdded = (crate::model::IcsFeed, Vec<Event>, Calendar, Option<(NaiveDate, NaiveDate)>);
+pub enum Msg { Synced(Box<Cache>, u128, bool), Failed(String), RsvpDone(String, String, Result<(), String>), Created(Result<Box<Event>, String>, u64), IcsAdded(Result<Box<IcsAdded>, String>, u64), Update(Result<crate::update::Update, String>),
     /// invitations read: (event id, link found), and the event id the detail sheet asked for
     Links(Vec<(String, Option<String>)>, Option<String>) }
 
@@ -526,9 +555,28 @@ fn links_done(cache: &mut Cache, links: &mut crate::links::LinkMap, res: Vec<(St
     if !res.is_empty() || asked.is_some() { out.lock().unwrap().push(Msg::Links(res, asked)); }
 }
 
+/// Feeds of `old` that `new` no longer has (their stored copies go)
+pub fn removed_feeds(old: &[crate::model::IcsFeed], new: &[crate::model::IcsFeed]) -> Vec<String> {
+    old.iter().filter(|f| !new.iter().any(|n| n.id == f.id)).map(|f| f.id.clone()).collect()
+}
+
+/// Settings sent by the UI, applied by the worker; returns the feeds they removed. A feed the
+/// worker added that the UI has not heard of yet (`pending`) stays: settings sent before the
+/// UI got the answer are not a deletion. The UI's first settings with the feed end the wait.
+pub fn apply_settings(st: &mut Settings, mut s: Settings, pending: &mut Vec<String>) -> Vec<String> {
+    pending.retain(|id| !s.ics_feeds.iter().any(|f| f.id == *id));
+    s.ics_feeds.extend(st.ics_feeds.iter().filter(|f| pending.contains(&f.id)).cloned());
+    let gone = removed_feeds(&st.ics_feeds, &s.ics_feeds);
+    *st = s;
+    gone
+}
+
 /// Background worker owning the MCP child. Results go to `out` and the UI is woken by `wake`.
 pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>>, wake: impl Fn() + Send + 'static) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
+    // settings.json unreadable at start: the settings here are defaults (no feed) and prove
+    // nothing, so the feeds' calendars, events and stored copies are never dropped against them
+    let settings_ok = !crate::model::settings_read_only();
     std::thread::spawn(move || {
         let mut client: Option<Mcp> = None;
         let mut http: Option<crate::net::WinHttp> = None;
@@ -536,6 +584,16 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
         let mut links = crate::links::load();
         // commands that arrived while invitations were being read: they run first
         let mut stash: std::collections::VecDeque<Cmd> = Default::default();
+        // feeds added here that the UI has not acknowledged yet (apply_settings)
+        let mut pending_adds: Vec<String> = vec![];
+        // feeds deleted in this session: never kept back from an older cache (keep_other_feeds)
+        let mut deleted: Vec<String> = vec![];
+        // the ICS folder holds the feeds of the settings only (never when settings.json could
+        // not be read: its defaults have no feed). Unit tests share one folder: not swept there.
+        if !cfg!(test) && settings_ok {
+            let n = crate::feeds::sweep_store(&crate::model::own_dir().join("ics"), &st.ics_feeds);
+            if n > 0 { log(&format!("[ics] {n} stored file(s) of deleted feeds removed")); }
+        }
         loop {
             let next = match stash.pop_front() { Some(c) => Ok(c), None => rx.recv_timeout(StdDuration::from_secs(60)) };
             let cmd = match next {
@@ -557,7 +615,14 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                 Ok(())
             };
             match cmd {
-                Cmd::Quit => break,
+                Cmd::Quit(ack) => {
+                    // the last settings are in (the channel keeps order): the file follows them
+                    let before = cache.events.len() + cache.calendars.len();
+                    if settings_ok { crate::model::reconcile_feeds(&mut cache, &st.ics_feeds); }
+                    if cache.events.len() + cache.calendars.len() != before { let _ = crate::model::save_cache(&cache); }
+                    if let Some(a) = ack { let _ = a.send(()); }
+                    break;
+                }
                 Cmd::Sync(full) => {
                     let t0 = Instant::now();
                     // sources: Work IQ when workiq.exe is there, ICS feeds when configured; ICS
@@ -572,31 +637,40 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                             client = None;
                             r = ensure(&mut client).and_then(|_| sync(client.as_mut().unwrap(), &cache, &st, full));
                         }
-                        match r { Err(e) if feeds_on => { warn.push(e); Ok(cache.clone()) } x => x }
+                        // the Work IQ error is in `warn`: the previous errors do not pile up
+                    match r { Err(e) if feeds_on => { warn.push(e); let mut c = cache.clone(); c.last_error = None; Ok(c) } x => x }
                     } else if feeds_on {
                         let mut c = cache.clone();
                         let now = Utc::now().to_rfc3339();
                         c.synced_at_utc = Some(now.clone());
                         c.full_synced_at_utc = Some(now);
                         c.last_error = None;
-                        let (a, b) = crate::feeds::window();
-                        let day = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|d| d.date_naive().format("%Y-%m-%d").to_string()).unwrap_or_default();
-                        c.covered = Some((day(a), day(b)));
+                        // known dates come from each feed that was read (feeds::sync_into)
+                        c.coverage.retain(|id, _| id.starts_with(crate::ics::ID_PREFIX));
                         Ok(c)
                     } else { Err("no-source".into()) };
                     if let Ok(c) = r.as_mut() {
-                        let ics_left = c.calendars.iter().any(|x| x.id.starts_with(crate::ics::ID_PREFIX));
+                        if !settings_ok { crate::model::keep_feed_calendars(c, &cache); }
+                        let ics_left = settings_ok && c.calendars.iter().any(|x| x.id.starts_with(crate::ics::ID_PREFIX));
                         if feeds_on || ics_left {
                             if http.is_none() { http = crate::net::WinHttp::new(); }
-                            match http.as_mut() { Some(h) => warn.extend(crate::feeds::sync_into(h, &st.ics_feeds, c)), None => warn.push("ICS: WinHTTP".into()) }
+                            match http.as_mut() { Some(h) => warn.extend(crate::feeds::sync_into(h, &st.ics_feeds, c)), None => warn.push("ics:winhttp".into()) }
+                            if !settings_ok { crate::feeds::keep_other_feeds(c, &cache, &st.ics_feeds, &deleted); }
                         }
                         if !warn.is_empty() {
                             let mut all: Vec<String> = c.last_error.iter().cloned().collect();
                             all.extend(warn);
                             c.last_error = Some(all.join(" | "));
                         }
-                        // a feed deleted while this sync ran stays deleted
-                        crate::model::reconcile_feeds(c, &st.ics_feeds);
+                        // settings sent while this sync ran apply before its result is kept: a feed
+                        // deleted meanwhile stays deleted, in the file too
+                        let mut gone: Vec<String> = vec![];
+                        while let Ok(x) = rx.try_recv() {
+                            match x { Cmd::Settings(s) => gone.extend(apply_settings(&mut st, *s, &mut pending_adds)), other => stash.push_back(other) }
+                        }
+                        deleted.extend(gone.iter().cloned());
+                        if settings_ok { crate::model::reconcile_feeds(c, &st.ics_feeds); }
+                        for id in &gone { crate::feeds::forget(id); }
                         // links found in locations and invitations survive Outlook's fresh copy
                         crate::links::apply(c, &links);
                         c.finalize();
@@ -643,23 +717,30 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                 Cmd::Settings(s) => {
                     // this worker owns cache.json (one writer): removed feeds and new colours
                     // land here, then the file is saved
-                    st = *s;
+                    let gone = apply_settings(&mut st, *s, &mut pending_adds);
+                    deleted.extend(gone.iter().cloned());
+                    if !settings_ok { continue; }
                     crate::model::reconcile_feeds(&mut cache, &st.ics_feeds);
                     cache.finalize();
                     let _ = crate::model::save_cache(&cache);
+                    // the stored copies go here, on the thread that writes them: a download that
+                    // was running has finished, so nothing writes them back
+                    for id in &gone { crate::feeds::forget(id); }
                 }
-                Cmd::AddIcs(url, name, color) => {
+                Cmd::AddIcs(url, name, color, session) => {
                     if http.is_none() { http = crate::net::WinHttp::new(); }
                     let r = match http.as_mut() { Some(h) => crate::feeds::add(h, &url, &name, &color, &st.ics_feeds), None => Err("net".into()) };
-                    if let Ok((f, evs, cal)) = &r {
+                    if let Ok((f, evs, cal, days)) = &r {
                         st.ics_feeds.push(f.clone());
+                        pending_adds.push(f.id.clone());
                         cache.calendars.retain(|c| c.id != cal.id);
                         cache.calendars.push(cal.clone());
                         cache.events.extend(evs.iter().cloned());
+                        crate::feeds::note_added(&mut cache, &cal.id, *days);
                         cache.finalize();
                         let _ = crate::model::save_cache(&cache);
                     }
-                    out.lock().unwrap().push(Msg::IcsAdded(r.map(Box::new)));
+                    out.lock().unwrap().push(Msg::IcsAdded(r.map(Box::new), session));
                     wake();
                 }
                 Cmd::CheckUpdate => {
@@ -670,11 +751,11 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     out.lock().unwrap().push(Msg::Update(r));
                     wake();
                 }
-                Cmd::Create(path, body, cal) => {
+                Cmd::Create(path, body, cal, session) => {
                     let r = ensure(&mut client).and_then(|_| create(client.as_mut().unwrap(), &path, body, &cal));
                     log(&format!("[mcp] create event: {}", match &r { Ok(_) => "ok", Err(e) => e.as_str() }));
                     if let Ok(ev) = &r { cache.events.push(ev.clone()); cache.finalize(); let _ = crate::model::save_cache(&cache); }
-                    out.lock().unwrap().push(Msg::Created(r.map(Box::new)));
+                    out.lock().unwrap().push(Msg::Created(r.map(Box::new), session));
                     wake();
                 }
                 Cmd::Rsvp(id, verb) => {
@@ -917,4 +998,165 @@ mod tests {
         v["webLink"] = json!("https://outlook.office365.com/owa/?itemid=AAMk&exvsurl=1&path=/calendar/item");
         assert!(map_event(&v, "cal", &HashMap::new()).unwrap().web_link.is_some(), "Outlook web link kept");
     }
+
+    // ---- 2.0.5 ----
+
+    fn win_start(d: NaiveDate) -> String { enc(&Local.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).earliest().unwrap().with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string()) }
+
+    #[test]
+    fn tek2_a_failed_week_stays_unknown_after_later_syncs() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let d = |m: u32, day: u32| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        let mut cur = Cache::default();
+        cur.calendars = vec![Calendar { id: "cal1".into(), name: "Calendar".into(), is_default: true, ..Default::default() }];
+        let st = Settings::default();
+        let bad = format!("startDateTime={}", win_start(d(12, 23)));
+        let mut f = Fake::new(move |u, _| {
+            if u.starts_with("/me/calendars?") { return ok(json!({"value": [{"id": "cal1", "name": "Calendar", "isDefaultCalendar": true}]})); }
+            if u.starts_with("/me/outlook/") { return ok(json!({"value": []})); }
+            if u.contains(&bad) { return json!({"statusCode": 500}); }
+            ok(json!({"value": []}))
+        });
+        // full sync, the week of 23 Dec fails
+        let out = sync_on(&mut f, &cur, &st, true, today).unwrap();
+        assert!(out.is_covered("cal1", d(12, 17)), "a good week is known");
+        assert!(!out.is_covered("cal1", d(12, 24)), "the failed week is not");
+        // a later fast sync (15 to 23 Dec) succeeds: 24 Dec is still unknown
+        let mut good = Fake::new(move |u, _| {
+            if u.starts_with("/me/calendars?") { return ok(json!({"value": [{"id": "cal1", "name": "Calendar", "isDefaultCalendar": true}]})); }
+            ok(json!({"value": []}))
+        });
+        let out2 = sync_on(&mut good, &out, &st, false, today).unwrap();
+        assert!(out2.is_covered("cal1", d(12, 22)) && !out2.is_covered("cal1", d(12, 24)) && out2.is_covered("cal1", d(12, 31)));
+    }
+
+    #[test]
+    fn tek2_a_calendar_no_longer_synced_loses_its_coverage() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let mut cur = Cache::default();
+        cur.calendars = vec![Calendar { id: "cal1".into(), name: "Calendar".into(), is_default: true, ..Default::default() }];
+        cur.add_coverage("old", today - Duration::days(7), today + Duration::days(35));
+        cur.add_coverage("ics:aaaa11112222", today - Duration::days(7), today + Duration::days(35));
+        let mut f = Fake::new(move |u, _| {
+            if u.starts_with("/me/calendars?") { return ok(json!({"value": [{"id": "cal1", "name": "Calendar", "isDefaultCalendar": true}]})); }
+            ok(json!({"value": []}))
+        });
+        let out = sync_on(&mut f, &cur, &Settings::default(), false, today).unwrap();
+        assert!(!out.is_covered("old", today), "turned off: its events stop refreshing");
+        assert!(out.is_covered("ics:aaaa11112222", today), "ICS coverage is the feeds' business");
+        assert!(out.is_covered("cal1", today));
+    }
+
+    #[test]
+    fn tek2_the_worker_forgets_removed_feeds_and_acknowledges_quit() {
+        let f = |id: &str| crate::model::IcsFeed { id: id.into(), ..Default::default() };
+        assert_eq!(removed_feeds(&[f("ics:a"), f("ics:b")], &[f("ics:b")]), vec!["ics:a".to_string()]);
+        assert!(removed_feeds(&[f("ics:a")], &[f("ics:a"), f("ics:c")]).is_empty());
+        let out = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let tx = spawn_worker(Settings::default(), Cache::default(), out, || {});
+        let (atx, arx) = std::sync::mpsc::channel();
+        tx.send(Cmd::Quit(Some(atx))).unwrap();
+        assert!(arx.recv_timeout(StdDuration::from_secs(2)).is_ok(), "the worker acknowledges quit");
+    }
+
+    #[test]
+    fn r3_unreadable_settings_never_strip_the_saved_cache() {
+        // settings.json could not be read: the worker has defaults (no feed). A settings change
+        // and quitting keep the feeds' data in cache.json (it is right again at the next start)
+        let mut c = Cache::default();
+        c.calendars.push(Calendar { id: "ics:keepr3r3r3r3".into(), provider_id: Some("ics".into()), ..Default::default() });
+        c.events.push(Event { id: "e1".into(), calendar_id: Some("ics:keepr3r3r3r3".into()), ..Default::default() });
+        crate::model::save_cache(&c).unwrap();
+        crate::model::TEST_READ_ONLY.with(|x| x.set(true));
+        let tx = spawn_worker(Settings::default(), c, Default::default(), || {});
+        crate::model::TEST_READ_ONLY.with(|x| x.set(false));
+        let s = Settings { show_declined: true, ..Default::default() };
+        tx.send(Cmd::Settings(Box::new(s))).unwrap();
+        let (atx, arx) = std::sync::mpsc::channel();
+        tx.send(Cmd::Quit(Some(atx))).unwrap();
+        arx.recv_timeout(StdDuration::from_secs(2)).unwrap();
+        let (saved, _) = crate::model::load_cache();
+        assert!(saved.calendars.iter().any(|x| x.id == "ics:keepr3r3r3r3") && saved.events.iter().any(|e| e.id == "e1"), "the feed's data stays in cache.json");
+    }
+
+    #[test]
+    fn r3_a_settings_snapshot_older_than_an_added_feed_keeps_it() {
+        let f = |id: &str| crate::model::IcsFeed { id: id.into(), ..Default::default() };
+        // the worker added "ics:new"; the UI sent a change before it heard of it
+        let mut st = Settings { ics_feeds: vec![f("ics:a"), f("ics:new")], ..Default::default() };
+        let mut pending = vec!["ics:new".to_string()];
+        let gone = apply_settings(&mut st, Settings { ics_feeds: vec![f("ics:a")], show_declined: true, ..Default::default() }, &mut pending);
+        assert!(gone.is_empty() && st.ics_feeds.iter().any(|x| x.id == "ics:new") && st.show_declined, "an older snapshot is not a deletion");
+        // the UI's settings with the feed: from now on, a deletion is a deletion
+        let _ = apply_settings(&mut st, Settings { ics_feeds: vec![f("ics:a"), f("ics:new")], ..Default::default() }, &mut pending);
+        assert!(pending.is_empty());
+        let gone = apply_settings(&mut st, Settings { ics_feeds: vec![f("ics:a")], ..Default::default() }, &mut pending);
+        assert_eq!(gone, vec!["ics:new".to_string()]);
+    }
+
+    #[test]
+    fn r3_a_selected_calendar_the_list_left_out_stays_listed() {
+        // the calendar list came back without B (more than 50 calendars, or a gap): B stays,
+        // so its dates are waited for and it can still be turned off
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let mut cur = Cache::default();
+        cur.calendars = vec![Calendar { id: "a".into(), is_default: true, ..Default::default() }, Calendar { id: "b".into(), name: "B".into(), ..Default::default() }, Calendar { id: "c".into(), ..Default::default() }];
+        let st = Settings { enabled_calendar_ids: vec!["a".into(), "b".into(), "d".into()], ..Default::default() };
+        let mut f = Fake::new(|u, _| {
+            if u.starts_with("/me/calendars?") { return ok(json!({"value": [{"id": "n", "name": "N", "isDefaultCalendar": true}]})); }
+            ok(json!({"value": []}))
+        });
+        let out = sync_on(&mut f, &cur, &st, false, today).unwrap();
+        assert!(out.calendars.iter().any(|c| c.id == "b" && c.name == "B"), "selected: kept");
+        assert!(out.calendars.iter().any(|c| c.id == "d"), "selected but never listed: shown, so it can be turned off");
+        assert!(!out.calendars.iter().any(|c| c.id == "c"), "not selected: the list decides");
+        assert_eq!(out.calendars.iter().filter(|c| c.is_default).map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["n"], "one default: the list's");
+    }
+
+    #[test]
+    fn l205_after_the_default_calendar_changes_its_meetings_are_filed_under_the_new_one() {
+        // the cache says "a" is the default; Outlook now says "n". /me/calendarView answers with
+        // the new default's meetings: they belong to "n", and only "n" is known for those dates
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let mut cur = Cache::default();
+        cur.calendars = vec![Calendar { id: "a".into(), is_default: true, ..Default::default() }];
+        let mut f = Fake::new(move |u, _| {
+            if u.starts_with("/me/calendars?") { return ok(json!({"value": [{"id": "n", "name": "N", "isDefaultCalendar": true}, {"id": "a", "name": "A"}]})); }
+            if u.starts_with("/me/outlook/") { return ok(json!({"value": []})); }
+            if u.starts_with("/me/calendarView?") && u.contains(&win_start(today - Duration::days(1))) { return ok(json!({"value": [ev_json("m1", today, 10, 0)]})); }
+            ok(json!({"value": []}))
+        });
+        let out = sync_on(&mut f, &cur, &Settings::default(), false, today).unwrap();
+        let m1 = out.events.iter().find(|e| e.id == "m1").expect("the meeting");
+        assert_eq!(m1.calendar_id.as_deref(), Some("n"), "filed under the new default");
+        assert!(out.is_covered("n", today) && !out.is_covered("a", today), "only the calendar that answered is known");
+    }
+
+
+    #[test]
+    fn l205_a_literal_default_in_the_calendar_choice_is_the_default_calendar() {
+        // "default" (the alias for "the default calendar" kept in a saved choice) is asked once
+        // through /me/calendarView and filed under the default's id, never /me/calendars/default
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let mut cur = Cache::default();
+        cur.calendars = vec![Calendar { id: "a".into(), is_default: true, ..Default::default() }];
+        let urls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let seen = urls.clone();
+        let mut f = Fake::new(move |u, _| {
+            seen.borrow_mut().push(u.to_string());
+            if u.starts_with("/me/calendars?") { return ok(json!({"value": [{"id": "a", "name": "A", "isDefaultCalendar": true}]})); }
+            if u.starts_with("/me/outlook/") { return ok(json!({"value": []})); }
+            if u.starts_with("/me/calendarView?") && u.contains(&win_start(today - Duration::days(1))) { return ok(json!({"value": [ev_json("m1", today, 10, 0)]})); }
+            if u.starts_with("/me/calendarView?") { return ok(json!({"value": []})); }
+            json!({"statusCode": 404})
+        });
+        let st = Settings { enabled_calendar_ids: vec!["a".into(), "default".into()], ..Default::default() };
+        let out = sync_on(&mut f, &cur, &st, false, today).unwrap();
+        let urls = urls.borrow();
+        assert!(!urls.iter().any(|u| u.contains("/me/calendars/default")), "{urls:?}");
+        assert_eq!(urls.iter().filter(|u| u.starts_with("/me/calendarView?")).count(), 2, "one request per window: {urls:?}");
+        assert_eq!(out.events.iter().find(|e| e.id == "m1").and_then(|e| e.calendar_id.as_deref()), Some("a"));
+        assert!(out.last_error.is_none() && out.is_covered("a", today));
+    }
+
 }

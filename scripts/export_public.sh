@@ -11,7 +11,7 @@ python - <<'EOF'
 import os, re, shutil, sys
 out = "dist/public"
 shutil.rmtree(out, ignore_errors=True)
-files = open("dist/.tracked.txt", encoding="utf-8").read().split()
+files = open("dist/.tracked.txt", encoding="utf-8").read().splitlines()
 def public(f):
     if f.startswith("docs/shots/"): return os.path.basename(f).startswith("readme-")  # fictional data only
     if f.startswith("docs/metrics/") or f.startswith("docs/arch"): return False
@@ -21,12 +21,19 @@ keep = [f for f in files if public(f)]
 for f in keep:
     os.makedirs(os.path.join(out, os.path.dirname(f)), exist_ok=True)
     shutil.copy2(f, os.path.join(out, f))
-# personal traces: this PC's user name and the folders above the repo, OneDrive paths, work mail
-# addresses, user folders, plus any terms listed in the untracked file .private-terms (one per line)
-terms = [os.environ.get("USERNAME", ""), *os.path.abspath("..").split(os.sep)[1:]]
-if os.path.exists(".private-terms"): terms += open(".private-terms", encoding="utf-8").read().split("\n")
-terms = [re.escape(t.strip()) for t in terms if len(t.strip()) >= 4 and t.strip().lower() not in ("users", "projects")]
-bad = re.compile("|".join(terms + [r"OneDrive - ", r"@microsoft\.com", r"[A-Za-z]:[\\/]+Users[\\/]+(?!<|Public)"]), re.I)
+# the proof scripts write docs/metrics/ (raw runs from this PC): tracked here, ignored in public
+gi = os.path.join(out, ".gitignore")
+if os.path.exists(gi) and "docs/metrics/" not in open(gi, encoding="utf-8").read().splitlines():
+    with open(gi, "a", encoding="utf-8", newline="\n") as fh: fh.write("docs/metrics/\n")
+# personal traces: this PC's user name, OneDrive paths, user folders, plus the terms listed in
+# the untracked file .private-terms (one per line: folder names, company words, mail domains
+# written with their @, since the bare domain is also a host in links).
+# Folder names above the repo are not guessed: a checkout under C:\src\FlashCal would flag
+# every "src/" path.
+terms = [os.environ.get("USERNAME", "")]
+if os.path.exists(".private-terms"): terms += open(".private-terms", encoding="utf-8").read().splitlines()
+terms = [re.escape(t.strip()) for t in terms if len(t.strip()) >= 4]
+bad = re.compile("|".join(terms + [r"OneDrive - ", r"[A-Za-z]:[\\/]+Users[\\/]+(?!<|Public)"]), re.I)
 hits = []
 for f in keep:
     if f == "scripts/export_public.sh": continue  # holds the patterns themselves, no personal term
@@ -40,5 +47,9 @@ for f in keep:
 print(f"{len(keep)} files in {out}")
 if hits:
     print("personal traces found:"); [print("  " + h) for h in hits]; sys.exit(1)
-print(f"no personal traces ({len(terms)} private terms, OneDrive, @microsoft.com, user folders)")
+print(f"no personal traces ({len(terms)} private terms, OneDrive, user folders)")
 EOF
+# the zips that go with this tree: no build-machine path in their exes
+for z in dist/FlashCal-win-arm64.zip dist/FlashCal-win-x64.zip; do
+  if [ -f "$z" ]; then python scripts/check_binary.py "$z"; else echo "no $z yet (run scripts/package.sh)"; fi
+done

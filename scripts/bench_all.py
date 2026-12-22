@@ -12,6 +12,7 @@ def bench(tag, env_extra=None, args=()):
     res = []
     for i in range(runs):
         out = mdir / f"{tag}-{i + 1}.json"
+        out.unlink(missing_ok=True)  # a run that writes nothing must not reuse an older file
         env = dict(os.environ, **(env_extra or {}))
         subprocess.run([str(exe), "--bench", str(out), *args], env=env, check=True, creationflags=0x08000000, timeout=120)
         res.append(json.load(open(out)))

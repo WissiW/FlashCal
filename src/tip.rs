@@ -12,7 +12,8 @@ pub fn format<Tz: TimeZone>(events: &[Event], enabled: &[String], now_utc: i64, 
     let today = local(now_utc).date_naive();
     let eligible: Vec<&Event> = events.iter().filter(|e| {
         !e.is_cancelled && !e.is_all_day && !e.is_declined()
-            && (enabled.is_empty() || enabled.iter().any(|c| Some(c.as_str()) == e.calendar_id.as_deref().or(Some(""))))
+            // the flyout's rule (layout::visible_in): an event without a calendar id is shown
+            && (enabled.is_empty() || e.calendar_id.is_none() || enabled.iter().any(|c| Some(c.as_str()) == e.calendar_id.as_deref()))
             && e.e > now_utc
     }).collect();
     // live: with a join link first, then the one ending first (stable like LINQ OrderBy)
@@ -34,6 +35,15 @@ pub fn format<Tz: TimeZone>(events: &[Event], enabled: &[String], now_utc: i64, 
         return clamp(&(p.to_string() + l.title.trim()), MAX_LEN);
     }
     match lang { "fr" => "FlashCal · Aucun autre RDV", "es" => "FlashCal · Sin más reuniones", "nl" => "FlashCal · Geen afspraken meer", "pt" => "FlashCal · Sem mais reuniões", _ => "FlashCal · Clear for today" }.to_string()
+}
+
+/// "Clear for today" is a claim: when today's data is not known for every calendar (never
+/// synced, a failed week, a failed sync), `unknown` is said instead (2.0.5)
+pub fn with_trust(t: String, lang: &str, unknown: Option<&str>) -> String {
+    match unknown {
+        Some(u) if t == format(&[], &[], 0, &Utc, lang) => clamp(&format!("FlashCal · {u}"), MAX_LEN),
+        _ => t,
+    }
 }
 
 /// v1.3 ClampWithEllipsis, counted in UTF-16 units like .NET string.Length
@@ -101,5 +111,14 @@ mod tests {
         // tomorrow does not count as "next today"
         let tomorrow = ev("t", "2026-12-12T09:00:00Z", "2026-12-12T09:30:00Z", "Tomorrow");
         assert_eq!(format(&[tomorrow], &cal, now, &tz, "en"), "FlashCal · Clear for today");
+    }
+
+    #[test]
+    fn tek2_the_tooltip_never_calls_an_unknown_day_clear() {
+        let tz = chrono::FixedOffset::east_opt(0).unwrap();
+        let clear = format(&[], &[], 0, &tz, "en");
+        assert_eq!(with_trust(clear.clone(), "en", Some("Sync incomplete")), "FlashCal · Sync incomplete");
+        assert_eq!(with_trust(clear.clone(), "en", None), clear);
+        assert_eq!(with_trust("FlashCal · 15:00 Next".into(), "en", Some("Sync incomplete")), "FlashCal · 15:00 Next", "a meeting it knows is still said");
     }
 }

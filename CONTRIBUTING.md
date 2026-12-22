@@ -1,8 +1,11 @@
 # Contributing to FlashCal
 
-Install stable Rust with rustup and put the `bin` directory from [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH`. Release builds need its target-specific `windres` to embed the icon, manifest and version info.
+You need Rust 1.85 or later with a `gnullvm` host toolchain, and the `ucrt` release of [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) with its `bin` folder on `PATH`. No Visual Studio. Release builds need the target-specific `windres` from llvm-mingw to embed the icon, manifest and version info.
 
 ```bash
+# on an ARM64 PC (on x64, use stable-x86_64-pc-windows-gnullvm)
+rustup toolchain install stable-aarch64-pc-windows-gnullvm
+rustup default stable-aarch64-pc-windows-gnullvm
 rustup target add aarch64-pc-windows-gnullvm x86_64-pc-windows-gnullvm
 cargo test --release --target aarch64-pc-windows-gnullvm
 ```
@@ -13,9 +16,11 @@ To render a sample day offscreen, run this in Git Bash. The temporary data folde
 
 ```bash
 cargo build --release --target aarch64-pc-windows-gnullvm
-LOCALAPPDATA="$(cygpath -w "$(mktemp -d)")" target/aarch64-pc-windows-gnullvm/release/FlashCalRs.exe --snapshot out.png --cache tests/fixtures/readme_demo.json --at "2026-12-16 14:22"
+D="$(mktemp -d)"
+LOCALAPPDATA="$(cygpath -w "$D")" target/aarch64-pc-windows-gnullvm/release/FlashCalRs.exe --snapshot "$(cygpath -w "$D/out.png")" --cache tests/fixtures/readme_demo.json --at "2026-12-16 14:22"
+echo "$(cygpath -w "$D/out.png")"   # open it, then: rm -rf "$D"
 ```
 
-For x64, replace `aarch64` with `x86_64` in both lines.
+For x64, replace `aarch64` with `x86_64` in the build and snapshot lines. The image and its data folder stay in the temporary folder printed by the last line.
 
 Keep each pull request to one change. For a bug fix, include a test that fails before the fix and passes after it.

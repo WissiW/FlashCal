@@ -22,8 +22,14 @@ impl Prop {
     pub fn param(&self, k: &str) -> Option<&str> { self.params.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str()) }
 }
 
+/// Only the properties the mapper reads are kept (2.0.5): 150,000 junk X- lines cost nothing
+/// per occurrence, and a VEVENT keeps at most MAX_PROPS of them (attendees past 1000 are
+/// only counted)
 #[derive(Clone, Debug, Default)]
-pub struct VEvent { pub props: Vec<Prop> }
+pub struct VEvent { pub props: Vec<Prop>, pub extra_attendees: u32 }
+const KEPT: [&str; 20] = ["ATTENDEE", "CATEGORIES", "DESCRIPTION", "DTEND", "DTSTART", "DURATION", "EXDATE", "LOCATION", "ORGANIZER", "RDATE", "RECURRENCE-ID", "RRULE", "STATUS", "SUMMARY", "TRANSP", "UID", "URL", "X-GOOGLE-CONFERENCE", "X-MICROSOFT-CDO-BUSYSTATUS", "X-MICROSOFT-SKYPETEAMSMEETINGURL"];
+const MAX_PROPS: usize = 2000;
+const MAX_ATTENDEE_PROPS: usize = 1000;
 impl VEvent {
     fn get(&self, n: &str) -> Option<&Prop> { self.props.iter().find(|p| p.name == n) }
     fn all<'a>(&'a self, n: &'a str) -> impl Iterator<Item = &'a Prop> + 'a { self.props.iter().filter(move |p| p.name == n) }
@@ -31,7 +37,7 @@ impl VEvent {
 }
 
 #[derive(Debug, Default)]
-pub struct Feed { pub name: Option<String>, pub events: Vec<VEvent> }
+pub struct Feed { pub name: Option<String>, pub events: Vec<VEvent>, /** a VEVENT had more properties than kept */ pub truncated: bool }
 
 fn unfold(text: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
@@ -134,7 +140,14 @@ pub fn parse(text: &str) -> Result<Feed, String> {
             }
             _ => {
                 match stack.last().map(|s| s.as_str()) {
-                    Some("VEVENT") => { if let Some(e) = cur.as_mut() { e.props.push(p); } }
+                    Some("VEVENT") => {
+                        if let Some(e) = cur.as_mut() {
+                            if !KEPT.contains(&p.name.as_str()) { continue; }
+                            if p.name == "ATTENDEE" && e.props.iter().filter(|x| x.name == "ATTENDEE").count() >= MAX_ATTENDEE_PROPS { e.extra_attendees = e.extra_attendees.saturating_add(1); continue; }
+                            if e.props.len() >= MAX_PROPS { feed.truncated = true; continue; }
+                            e.props.push(p);
+                        }
+                    }
                     Some("VCALENDAR") if stack.len() == 1 => {
                         if p.name == "X-WR-CALNAME" || (p.name == "NAME" && feed.name.is_none()) {
                             let v = unescape(&p.value);
@@ -166,8 +179,12 @@ pub fn calendar_name(f: &Feed) -> Option<String> {
 pub enum Dt { Date(NaiveDate), Utc(NaiveDateTime), Wall(NaiveDateTime, Option<String>) }
 
 fn parse_date(s: &str) -> Option<NaiveDate> { NaiveDate::parse_from_str(s.get(..8)?, "%Y%m%d").ok() }
+/// A TZID longer than this names no zone (IANA and Windows names are far shorter): it reads as
+/// local time, like any unknown TZID, and is not copied into every date of a series
+const MAX_TZID: usize = 128;
 fn parse_dt_str(v: &str, tz: Option<&str>, date_only: bool) -> Option<Dt> {
     let v = v.trim();
+    let tz = tz.filter(|t| t.len() <= MAX_TZID);
     if date_only || (v.len() == 8 && !v.contains('T')) { return parse_date(v).map(Dt::Date); }
     let (body, z) = match v.strip_suffix('Z').or_else(|| v.strip_suffix('z')) { Some(b) => (b, true), None => (v, false) };
     let n = NaiveDateTime::parse_from_str(body.get(..15)?, "%Y%m%dT%H%M%S").ok()?;
@@ -176,11 +193,12 @@ fn parse_dt_str(v: &str, tz: Option<&str>, date_only: bool) -> Option<Dt> {
 fn prop_dt(p: &Prop) -> Option<Dt> {
     parse_dt_str(&p.value, p.param("TZID"), p.param("VALUE").map(|v| v.eq_ignore_ascii_case("DATE")).unwrap_or(false))
 }
-/// EXDATE / RDATE: comma lists, possibly several lines
-fn prop_dts(p: &Prop) -> Vec<Dt> {
+/// EXDATE / RDATE: comma lists, possibly several lines; read lazily, so the per-event cap
+/// stops a 10 MB list after its first values
+fn prop_dts(p: &Prop) -> impl Iterator<Item = Dt> + '_ {
     let date_only = p.param("VALUE").map(|v| v.eq_ignore_ascii_case("DATE")).unwrap_or(false);
     let period = p.param("VALUE").map(|v| v.eq_ignore_ascii_case("PERIOD")).unwrap_or(false);
-    p.value.split(',').filter_map(|x| { let x = if period { x.split('/').next().unwrap_or(x) } else { x }; parse_dt_str(x, p.param("TZID"), date_only) }).collect()
+    p.value.split(',').filter_map(move |x| { let x = if period { x.split('/').next().unwrap_or(x) } else { x }; parse_dt_str(x, p.param("TZID"), date_only) })
 }
 
 impl Dt {
@@ -299,7 +317,7 @@ fn week_no(d: NaiveDate, wkst: Weekday) -> (i32, i32) {
 }
 
 /// candidate wall times of one period, sorted (RFC 5545 BYxxx expand/limit table)
-fn period_set(r: &Rule, start: &NaiveDateTime, p: i64) -> Vec<NaiveDateTime> {
+fn period_set(r: &Rule, start: &NaiveDateTime, p: i64, cut: &mut bool) -> Vec<NaiveDateTime> {
     let d0 = start.date();
     let (days, timed_freq): (Vec<NaiveDate>, bool) = match r.freq {
         Freq::Yearly => {
@@ -384,7 +402,7 @@ fn period_set(r: &Rule, start: &NaiveDateTime, p: i64) -> Vec<NaiveDateTime> {
     // a year is 31 million): a small hostile rule cannot stall the sync worker
     let mut set = vec![];
     'fill: for d in out_days { for &h in &hours { for &m in &mins { for &s in &secs {
-        if set.len() >= MAX_PERIOD_SET { break 'fill; }
+        if set.len() >= MAX_PERIOD_SET { *cut = true; break 'fill; }
         if let Some(t) = NaiveTime::from_hms_opt(h, m, s.min(59)) { set.push(d.and_time(t)); }
     } } } }
     set.sort();
@@ -420,14 +438,36 @@ fn skip_periods(r: &Rule, start: &NaiveDateTime, lo: &NaiveDateTime) -> i64 {
 
 /// Occurrence starts of a recurring VEVENT (wall times in its zone, DTSTART included like
 /// Ical.Net), from `lo_wall` (approximate, a day of margin is enough) until `hi_ts`.
-/// Work limits of a feed's expansion (2.0.4): candidates per period, periods per event, periods
-/// per feed. Real calendars stay far below them (an hourly rule over the 42 days is about 1,000
-/// periods); a hostile feed of a few KB stops there instead of running for hours.
+/// Work limits of a feed's expansion: candidates per period, periods per event, and candidate
+/// times (not periods: a period can hold 4,096) per event and per feed (2.0.5). Real calendars
+/// stay far below them (120 daily series of 4,200 occurrences each are 504,000 candidates); a
+/// hostile feed of a few KB stops there instead of running for minutes. A cut is reported
+/// (`cut`), so the feed shows as incomplete instead of as free time.
 const MAX_PERIOD_SET: usize = 4096;
 const MAX_PERIODS_PER_EVENT: i64 = 50_000;
-pub const MAX_PERIODS_PER_FEED: usize = 500_000;
+const MAX_CANDIDATES_PER_EVENT: usize = 400_000;
+pub const MAX_CANDIDATES_PER_FEED: usize = 2_000_000;
+/// Occurrences of recurring events (RRULE and RDATE) in the days read that a feed may turn into
+/// times, each a time zone conversion: 2,000 busy series of a 300 KB feed stop there (well under
+/// 0.1 s) instead of 2 million conversions (10 s, 400 MB). About 430 daily series over the 46
+/// days read. Past it, later series are skipped (a busy feed, like the 1,000 cap: known up to
+/// the first start skipped) and plain meetings are still read.
+const MAX_RECURRING_OCCS_PER_FEED: usize = 20_000;
+/// RDATE and EXDATE values kept per event
+const MAX_DATES_PER_EVENT: usize = 5000;
+/// Time zone conversions a feed may spend on the starts of its series before EXDATE, overrides
+/// and repeated dates remove some, and on the starts next to an UNTIL (about 3 us each): 440
+/// daily series thinned to one meeting each use 21,000; a hostile feed of 300 KB stops there
+/// instead of 1 million (5 s). Past it the feed is cut (reported, never free time)
+const MAX_CONVERSIONS_PER_FEED: usize = 50_000;
+/// Starts read of a series skipped past the budget, from the days read ahead: a daily series
+/// reaches the window in 4. A busier one whose 4 starts all end before the window is known only
+/// up to its first start
+const SKIPPED_SERIES_STARTS: usize = 4;
 
-fn expand_rule(r: &Rule, start: &Dt, lo_wall: NaiveDateTime, hi_ts: i64, budget: &mut usize) -> Vec<NaiveDateTime> {
+/// `capped`: the last start kept when the series had more than `keep` starts from `lo_wall`
+/// (a busy series, not a work limit: it is known up to there)
+fn expand_rule(r: &Rule, start: &Dt, lo_wall: NaiveDateTime, hi_ts: i64, keep: usize, budget: &mut usize, conv: &mut usize, cut: &mut bool, capped: &mut Option<NaiveDateTime>) -> Vec<NaiveDateTime> {
     let zone = start.zone();
     let s0 = start.wall();
     let until_ts = r.until.as_ref().map(|u| match u { Dt::Date(d) => zone.ts(d.and_time(NaiveTime::MIN)), x => x.ts() }); // a date UNTIL ends at its midnight (Ical.Net)
@@ -438,23 +478,35 @@ fn expand_rule(r: &Rule, start: &Dt, lo_wall: NaiveDateTime, hi_ts: i64, budget:
     let p0 = skip_periods(r, &s0, &lo_wall);
     let mut p = p0;
     let mut empty_run = 0;
+    let mut spent = 0usize;
     'outer: loop {
-        if p - p0 > MAX_PERIODS_PER_EVENT || *budget == 0 || out.len() >= MAX_OCCURRENCES { break; }
-        *budget -= 1;
-        let set = period_set(r, &s0, p);
+        if p - p0 > MAX_PERIODS_PER_EVENT || *budget == 0 || spent >= MAX_CANDIDATES_PER_EVENT { *cut = true; break; }
+        let set = period_set(r, &s0, p, cut);
+        let n = set.len().max(1);
+        *budget = budget.saturating_sub(n);
+        spent += n;
         if set.is_empty() { empty_run += 1; if empty_run > 5000 { break; } } else { empty_run = 0; }
         for t in set {
             if t < s0 { continue; }
             if t > hi_wall { break 'outer; }
-            // UNTIL is inclusive; wall vs UTC differ by < 2 days, so ICU is asked only near it
+            // UNTIL is inclusive; wall vs UTC differ by < 2 days, so ICU is asked only near it,
+            // each time from the feed's conversion budget
             if let (Some(uw), Some(u)) = (until_wall, until_ts) {
-                if t > uw + Duration::days(2) || (t >= uw - Duration::days(2) && zone.ts(t) > u) { break 'outer; }
+                if t > uw + Duration::days(2) { break 'outer; }
+                if t >= uw - Duration::days(2) {
+                    if *conv == 0 { *cut = true; break 'outer; }
+                    *conv -= 1;
+                    if zone.ts(t) > u { break 'outer; }
+                }
             }
             count += 1;
             if let Some(c) = r.count { if count > c { break 'outer; } }
             // only the window (and its 2-day margin) is kept: a COUNT rule from long ago still
             // counts its early occurrences without storing them
-            if t >= lo_wall { out.push(t); }
+            if t >= lo_wall {
+                if out.len() >= keep { *capped = out.last().copied(); break 'outer; }
+                out.push(t);
+            }
         }
         // period beyond the horizon: stop
         let past = match r.freq {
@@ -508,9 +560,31 @@ fn occ_bounds(o: &Occ) -> (i64, i64) {
 }
 
 /// v1.3 ExpandCalendarEvents: occurrences overlapping [start, end), 1000 max, mapped to events
-pub fn expand(feed: &Feed, cal_id: &str, preset: &str, start: i64, end: i64) -> Vec<Event> {
+pub fn expand(feed: &Feed, cal_id: &str, preset: &str, start: i64, end: i64) -> Vec<Event> { expand_checked(feed, cal_id, preset, start, end).0 }
+
+/// `expand`, whether a work limit cut the feed (its events are then incomplete: the caller
+/// reports the feed, a cut must never read as free time) and, when the 1,000 cap was reached
+/// (a busy calendar, not an error), the start of the first occurrence it dropped: the feed is
+/// complete before that time only
+pub fn expand_checked(feed: &Feed, cal_id: &str, preset: &str, start: i64, end: i64) -> (Vec<Event>, bool, Option<i64>) {
+    expand_in(feed, cal_id, preset, start, end, &|d| crate::tz::local_to_utc(d.and_time(NaiveTime::MIN)))
+}
+
+/// `expand_checked` with the start of a local date given (tests run it in other zones)
+fn expand_in(feed: &Feed, cal_id: &str, preset: &str, start: i64, end: i64, day_start: &dyn Fn(NaiveDate) -> i64) -> (Vec<Event>, bool, Option<i64>) {
+    let mut cut = feed.truncated;
+    // order of the 1,000 cap: an all-day event (stored at UTC midnight) counts from the start of
+    // its local date, so where the cap stops is a local date west of UTC too
+    let key = |a: i64, all_day: bool| if all_day { day_start(Utc.timestamp_opt(a, 0).unwrap().date_naive()) } else { a };
     let lo_wall = Utc.timestamp_opt(start, 0).unwrap().naive_utc() - Duration::days(2);
     let eval_end = end + 86400;
+    // the days read (wall times, the margins of expand_rule): only starts there, or that last
+    // into them, count in the budget
+    let hi_wall = Utc.timestamp_opt(eval_end, 0).unwrap().naive_utc() + Duration::days(2);
+    let in_read = |d: &Dt, dur: i64| {
+        let w = d.wall();
+        w <= hi_wall && Duration::try_seconds(dur.max(0)).and_then(|x| w.checked_add_signed(x)).is_none_or(|e| e >= lo_wall)
+    };
     // overrides (RECURRENCE-ID) replace the matching occurrence of their series
     let mut overridden: HashMap<String, HashSet<i64>> = HashMap::new();
     for e in &feed.events {
@@ -518,51 +592,168 @@ pub fn expand(feed: &Feed, cal_id: &str, preset: &str, start: i64, end: i64) -> 
             overridden.entry(uid.trim().to_string()).or_default().insert(rid_key(&rid));
         }
     }
-    let mut occs: Vec<Occ> = vec![];
-    let mut budget = MAX_PERIODS_PER_FEED;
+    // occurrences in the window, kept with their bounds
+    let mut bounded: Vec<(i64, i64, i64, Occ)> = vec![];
+    let mut budget = MAX_CANDIDATES_PER_FEED;
+    let mut conversions = MAX_CONVERSIONS_PER_FEED;
+    let mut recurring_occs = 0usize;
+    // the recurring budget was reached: later series only give their first start
+    let mut over = false;
+    let mut known_until: Option<i64> = None;
     for e in &feed.events {
         let Some(st) = e.get("DTSTART").and_then(prop_dt) else { continue };
         let dur = event_duration(e, &st);
         let all_day = st.is_date();
         let is_override = e.get("RECURRENCE-ID").is_some();
         let rrule = if is_override { None } else { e.get("RRULE").and_then(|p| parse_rule(&p.value, &st)) };
+        let recurring = rrule.is_some() || (!is_override && e.get("RDATE").is_some());
+        let mut series_cap = None;
+        // a series skipped past the budget has more starts than those read
+        let mut skipped_more = None;
         let mut starts: Vec<Dt> = match &rrule {
-            Some(r) => expand_rule(r, &st, lo_wall, eval_end, &mut budget).into_iter().map(|w| shift(&st, w)).collect(),
+            Some(r) if over => expand_rule(r, &st, lo_wall, eval_end, SKIPPED_SERIES_STARTS, &mut budget, &mut conversions, &mut cut, &mut skipped_more).into_iter().map(|w| shift(&st, w)).collect(),
+            Some(r) => expand_rule(r, &st, lo_wall, eval_end, MAX_OCCURRENCES, &mut budget, &mut conversions, &mut cut, &mut series_cap).into_iter().map(|w| shift(&st, w)).collect(),
+            None if recurring && !in_read(&st, dur) => vec![],
             None => vec![st.clone()],
         };
+        // a series cut by the occurrence cap: the feed is known up to its last start kept
+        if let Some(w) = series_cap {
+            let (t, _) = occ_bounds(&Occ { src: e, start: shift(&st, w), dur_s: dur, all_day });
+            let t = key(t, all_day);
+            known_until = Some(known_until.map_or(t, |k: i64| k.min(t)));
+        }
         if !is_override {
-            for p in e.all("RDATE") { for d in prop_dts(p) { starts.push(d); } }
-            let ex: Vec<Dt> = e.all("EXDATE").flat_map(prop_dts).collect();
-            if !ex.is_empty() {
-                let ex_ts: HashSet<i64> = ex.iter().filter(|d| !d.is_date()).map(|d| d.ts()).collect();
-                let ex_dates: HashSet<NaiveDate> = ex.iter().filter_map(|d| if let Dt::Date(x) = d { Some(*x) } else { None }).collect();
-                starts.retain(|s| match s { Dt::Date(d) => !ex_dates.contains(d) && !ex_ts.iter().any(|t| Utc.timestamp_opt(*t, 0).unwrap().date_naive() == *d), x => !ex_ts.contains(&x.ts()) && !ex_dates.contains(&x.wall().date()) });
+            // a series skipped past the budget with dates of its own: they are not read (a list
+            // can hold thousands), so the feed vouches for none of the window
+            if over && e.get("RDATE").is_some() {
+                known_until = Some(known_until.map_or(start, |k: i64| k.min(start)));
+                continue;
             }
-            if let Some(set) = e.text("UID").and_then(|u| overridden.get(u.trim())) {
-                if rrule.is_some() || e.get("RDATE").is_some() { starts.retain(|s| !set.contains(&rid_key(s))); }
+            let mut rdates = 0usize;
+            'rd: for p in e.all("RDATE") { for d in prop_dts(p) {
+                if rdates >= MAX_DATES_PER_EVENT || budget == 0 { cut = true; break 'rd; }
+                rdates += 1; budget -= 1;
+                if in_read(&d, dur) { starts.push(d); }
+            } }
+            if recurring && over {
+                // skipped whole: the feed is known up to its first start in the window; when the
+                // starts read all end before it and the series goes on, up to its first start
+                let t = first_start_key(&starts, e, dur, all_day, &key, start).or_else(|| skipped_more.and_then(|_| first_start_key(&starts, e, dur, all_day, &key, i64::MIN)));
+                if let Some(t) = t { known_until = Some(known_until.map_or(t, |k: i64| k.min(t))); }
+                continue;
+            }
+            // EXDATE, overrides and duplicates convert each start: charged to the feed budget first
+            if recurring {
+                if starts.len() > budget { budget = 0; cut = true; continue; }
+                budget -= starts.len();
+            }
+            let mut ex: Vec<Dt> = e.all("EXDATE").flat_map(prop_dts).take(MAX_DATES_PER_EVENT + 1).collect();
+            if ex.len() > MAX_DATES_PER_EVENT { ex.truncate(MAX_DATES_PER_EVENT); cut = true; }
+            let ex_ts: HashSet<i64> = ex.iter().filter(|d| !d.is_date()).map(|d| d.ts()).collect();
+            if !ex.is_empty() {
+                let ex_dates: HashSet<NaiveDate> = ex.iter().filter_map(|d| if let Dt::Date(x) = d { Some(*x) } else { None }).collect();
+                // an all-day start is excluded by a timed EXDATE on its UTC date (one set, not a scan per start);
+                // a date EXDATE excludes a timed start without converting it (a series emptied that way is not
+                // counted as meetings); a series matches its timed EXDATE values below
+                let ex_ts_dates: HashSet<NaiveDate> = ex_ts.iter().filter_map(|t| Utc.timestamp_opt(*t, 0).single()).map(|t| t.date_naive()).collect();
+                starts.retain(|s| match s { Dt::Date(d) => !ex_dates.contains(d) && !ex_ts_dates.contains(d), x => !ex_dates.contains(&x.wall().date()) && (recurring || ex_ts.is_empty() || !ex_ts.contains(&x.ts())) });
+            }
+            if recurring {
+                // timed EXDATE, overrides and repeated dates: one time zone conversion per timed start,
+                // from a feed budget of its own (the starts removed here are never counted as meetings)
+                let conv = starts.iter().filter(|s| !s.is_date()).count();
+                if conv > conversions { conversions = 0; cut = true; continue; }
+                conversions -= conv;
+                let ov = e.text("UID").and_then(|u| overridden.get(u.trim()));
+                let mut seen = HashSet::new();
+                starts.retain(|s| { let k = rid_key(s); !(!s.is_date() && ex_ts.contains(&k)) && ov.is_none_or(|o| !o.contains(&k)) && seen.insert(k) });
+                // counted once excluded and repeated dates are gone: the meetings it shows
+                if recurring_occs + starts.len() > MAX_RECURRING_OCCS_PER_FEED {
+                    over = true;
+                    // skipped whole: the feed is known up to its first start in the window
+                    if let Some(t) = first_start_key(&starts, e, dur, all_day, &key, start) { known_until = Some(known_until.map_or(t, |k: i64| k.min(t))); }
+                    continue;
+                }
+                recurring_occs += starts.len();
             }
         }
         let mut seen_start = HashSet::new();
-        for s in starts { if seen_start.insert(rid_key(&s)) { occs.push(Occ { src: e, start: s, dur_s: dur, all_day }); } }
+        for s in starts {
+            if !seen_start.insert(rid_key(&s)) { continue; }
+            let o = Occ { src: e, start: s, dur_s: dur, all_day };
+            let (a, b) = occ_bounds(&o);
+            if b <= start || a >= end { continue; }
+            bounded.push((key(a, all_day), a, b, o));
+        }
     }
-    let mut bounded: Vec<(i64, i64, Occ)> = occs.into_iter().map(|o| { let (a, b) = occ_bounds(&o); (a, b, o) }).filter(|(a, _, _)| *a < eval_end).collect();
-    bounded.sort_by_key(|x| (x.0, x.1));
+    bounded.sort_by_key(|x| (x.0, x.1, x.2));
     let mut out = vec![];
     let mut ids = HashSet::new();
-    for (s, e, o) in bounded {
-        if out.len() >= MAX_OCCURRENCES { break; }
+    // each source VEVENT is mapped once (about 20 property scans and a DESCRIPTION search),
+    // then copied per occurrence with its own id and times
+    let mut mapped: HashMap<usize, Event> = HashMap::new();
+    let mut capped_at = None;
+    for (k, s, e, o) in bounded {
         if e <= start || s >= end { continue; }
         let summary_raw = o.src.text("SUMMARY");
         let uid = match o.src.text("UID").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+            // a UID can be 100 KB: the id and series id keep a hash of it instead
+            Some(u) if u.len() > MAX_UID => crate::util::hash16(&u),
             Some(u) => u,
             None => crate::util::hash16(&format!("{}|{}", summary_raw.clone().unwrap_or_default(), Utc.timestamp_opt(s, 0).unwrap().format("%Y-%m-%dT%H:%M:%S.0000000+00:00"))),
         };
         let id = format!("{cal_id}::{uid}::{}", Utc.timestamp_opt(s, 0).unwrap().format("%Y%m%dT%H%M%SZ"));
         if !ids.insert(id.clone()) { continue; }
-        out.push(map_event(o.src, id, cal_id, &uid, preset, s, e, o.all_day));
+        // counted after duplicates: a meeting sent twice is not a dropped one
+        if out.len() >= MAX_OCCURRENCES { capped_at = Some(k); break; }
+        let tpl = mapped.entry(o.src as *const VEvent as usize).or_insert_with(|| map_event(o.src, String::new(), cal_id, "", preset, 0, 0, o.all_day));
+        let mut ev = tpl.clone();
+        ev.id = id;
+        if ev.series_master_id.is_some() { ev.series_master_id = Some(uid); }
+        ev.start_utc = iso(s);
+        ev.end_utc = iso(e);
+        ev.is_all_day = o.all_day;
+        ev.finalize();
+        out.push(ev);
     }
-    out
+    let capped_at = match (capped_at, known_until) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+    (out, cut, capped_at)
 }
+
+/// Where a skipped series starts (the key of the 1,000 cap) among its occurrences that end after
+/// `from` (the window start: one in the days read ahead that ends before it leaves no meeting
+/// out), None when there is none. Exact when every start shares a zone (a real series), converted
+/// in wall order from the first one that ends after `from` to 3 hours later (a clock change can
+/// put a later wall time first); else the earliest wall time read 14 hours east (no zone is
+/// further ahead), which is never later than the real start
+fn first_start_key(starts: &[Dt], e: &VEvent, dur: i64, all_day: bool, key: &dyn Fn(i64, bool) -> i64, from: i64) -> Option<i64> {
+    // no zone is more than 12 hours behind UTC: a start this early ends before `from` in any zone
+    // (lengths as occ_bounds reads them: an all-day event lasts a day at least, rounded)
+    let len = if all_day { dur.max(86400) + 43200 } else { dur.max(1800) };
+    let from_wall = Utc.timestamp_opt(from, 0).single().map(|t| t.naive_utc() - Duration::hours(14));
+    let mut c: Vec<&Dt> = starts.iter().filter(|s| from_wall.is_none_or(|f| Duration::try_seconds(len).and_then(|d| s.wall().checked_add_signed(d)).is_none_or(|end| end > f))).collect();
+    c.sort_by_key(|s| s.wall());
+    // a DATE and a floating time are both local, but only the time moves to its UTC date
+    let (zone, date) = c.first().map(|s| (s.zone(), s.is_date()))?;
+    if c.iter().all(|s| s.zone() == zone && s.is_date() == date) {
+        let mut first: Option<(NaiveDateTime, i64)> = None;
+        for s in c {
+            if first.is_some_and(|(w, _)| s.wall() > w + Duration::hours(3)) { break; }
+            let (t, b) = occ_bounds(&Occ { src: e, start: s.clone(), dur_s: dur, all_day });
+            if b > from { first = Some(first.map_or((s.wall(), t), |(w, k)| (w, k.min(t)))); }
+        }
+        first.map(|(_, t)| key(t, all_day))
+    } else if all_day {
+        // shown on the UTC date of its start: the start of that date, as a local date
+        let t = c[0].wall().and_utc().timestamp() - 14 * 3600;
+        Some(key(t.div_euclid(86400) * 86400, true))
+    } else {
+        Some(c[0].wall().and_utc().timestamp() - 14 * 3600)
+    }
+}
+
+/// UIDs longer than this are kept as a hash (id and series id)
+const MAX_UID: usize = 255;
 
 fn rid_key(d: &Dt) -> i64 { match d { Dt::Date(x) => x.and_time(NaiveTime::MIN).and_utc().timestamp(), x => x.ts() } }
 
@@ -584,14 +775,15 @@ fn map_event(src: &VEvent, id: String, cal_id: &str, uid: &str, preset: &str, s:
         None => "busy",
     };
     let org = src.get("ORGANIZER");
-    let org_email = org.map(|p| strip_mailto(&p.value)).unwrap_or_default();
-    let mut org_name = org.and_then(|p| p.param("CN")).map(|c| c.trim().to_string()).unwrap_or_default();
+    let cap = crate::model::cap_person;
+    let org_email = cap(org.map(|p| strip_mailto(&p.value)).unwrap_or_default());
+    let mut org_name = cap(org.and_then(|p| p.param("CN")).map(|c| c.trim().to_string()).unwrap_or_default());
     if org_name.is_empty() && !org_email.is_empty() { org_name = org_email.clone(); }
     let mut attendees = vec![];
     let mut total = 0u32;
     for a in src.all("ATTENDEE") {
-        let email = strip_mailto(&a.value);
-        let name = a.param("CN").map(|c| c.trim().to_string()).unwrap_or_default();
+        let email = cap(strip_mailto(&a.value));
+        let name = cap(a.param("CN").map(|c| c.trim().to_string()).unwrap_or_default());
         if name.is_empty() && email.is_empty() { continue; }
         total += 1;
         if attendees.len() >= MAX_ATTENDEES { continue; }
@@ -608,15 +800,15 @@ fn map_event(src: &VEvent, id: String, cal_id: &str, uid: &str, preset: &str, s:
     }
     cats.truncate(crate::model::MAX_CATEGORIES);
     let location = crate::model::cap_text(src.text("LOCATION").map(|l| l.trim().to_string()).unwrap_or_default());
-    let raw_url = src.get("URL").map(|p| p.value.trim().to_string());
-    let join = extract_meeting_url(&[src.text("X-GOOGLE-CONFERENCE").as_deref(), src.text("X-MICROSOFT-SKYPETEAMSMEETINGURL").as_deref(), raw_url.as_deref(), Some(location.as_str()), src.text("DESCRIPTION").as_deref()]);
+    let raw_url = src.get("URL").map(|p| p.value.trim().to_string()).filter(|u| u.len() <= crate::model::MAX_LINK);
+    let join = extract_meeting_url(&[src.text("X-GOOGLE-CONFERENCE").as_deref(), src.text("X-MICROSOFT-SKYPETEAMSMEETINGURL").as_deref(), raw_url.as_deref(), Some(location.as_str()), src.text("DESCRIPTION").as_deref()]).filter(|u| u.len() <= crate::model::MAX_LINK);
     let title = crate::model::cap_text(src.text("SUMMARY").map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "(No title)".into()));
     let mut ev = Event {
         id, calendar_id: Some(cal_id.into()), series_master_id: if recurring { Some(uid.into()) } else { None }, title,
         start_utc: iso(s), end_utc: iso(e), is_all_day: all_day, is_cancelled: status.trim().eq_ignore_ascii_case("CANCELLED"), is_recurring: recurring,
         show_as: Some(show_as.into()), response_status: Some("none".into()), location: Some(location), organizer_name: Some(org_name), organizer_email: Some(org_email),
         attendees, categories: cats, color_preset: Some(preset.into()), teams_deep_link: join.as_deref().and_then(teams_deep_link), is_online_meeting: join.is_some(),
-        join_url: join, web_link: raw_url.as_deref().and_then(sanitize_https_url), total_attendee_count: Some(total), ..Default::default()
+        join_url: join, web_link: raw_url.as_deref().and_then(sanitize_https_url), total_attendee_count: Some(total.saturating_add(src.extra_attendees)), ..Default::default()
     };
     ev.finalize();
     ev
@@ -710,8 +902,16 @@ pub fn normalize_feed_url(raw: &str) -> Option<String> {
     let lower = t.to_ascii_lowercase();
     let t = if lower.starts_with("webcals://") { format!("https://{}", &t[10..]) } else if lower.starts_with("webcal://") { format!("https://{}", &t[9..]) } else { t.to_string() };
     let u = parse_url(&t)?;
-    if u.scheme != "https" || u.userinfo || u.host.is_empty() || is_private_host(&u.host) { return None; }
+    if u.scheme != "https" || u.userinfo || !host_ok(&u.host) || is_private_host(&u.host) { return None; }
     Some(u.absolute())
+}
+
+/// A host in one plain form only (2.0.5): ASCII letters, digits, '-', '_' and '.', or a bracketed
+/// IPv6 literal without a zone. WinHTTP maps full-width letters and ideographic dots ("127。0。0。1")
+/// to names the private-host checks never saw; an international name is pasted as xn--.
+pub fn host_ok(h: &str) -> bool {
+    if let Some(x) = h.strip_prefix('[') { return x.strip_suffix(']').map(|v| v.parse::<std::net::Ipv6Addr>().is_ok()).unwrap_or(false); }
+    !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 pub fn is_private_host(h: &str) -> bool {

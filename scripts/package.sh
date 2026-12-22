@@ -8,6 +8,8 @@ set -o pipefail
 cd "$(dirname "$0")/.."
 # toolchain: set RUST_ENV to your env script (rustup + llvm-mingw), or have cargo on PATH
 if [ -n "${RUST_ENV:-}" ]; then source "$RUST_ENV"; fi
+# no build-machine folder in the panic paths of the exe (checked after packaging)
+source scripts/release_flags.sh
 VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 cargo build --release --target aarch64-pc-windows-gnullvm
 cargo build --release --target x86_64-pc-windows-gnullvm
@@ -27,6 +29,8 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(os.path.join(src, n), n)
 EOF
 done
+# release gate: fail when a shipped exe carries a build-machine path
+python scripts/check_binary.py dist/FlashCal-win-arm64.zip dist/FlashCal-win-x64.zip
 python - "$VER" <<'EOF'
 import hashlib, json, sys
 ver = sys.argv[1]
@@ -51,5 +55,6 @@ m = {
 open("packaging/scoop/flashcal.json", "w", newline="\n").write(json.dumps(m, indent=4) + "\n")
 for a in ("x64", "arm64"):
     import os
-    print(f"dist/FlashCal-win-{a}.zip  {os.path.getsize(f'dist/FlashCal-win-{a}.zip')/1e6:.2f} MB  sha256 {h[a]}")
+    # MB of 1,048,576 bytes, the unit of the README and release notes
+    print(f"dist/FlashCal-win-{a}.zip  {os.path.getsize(f'dist/FlashCal-win-{a}.zip')/1048576:.2f} MB  sha256 {h[a]}")
 EOF

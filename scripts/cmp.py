@@ -11,5 +11,5 @@ try:
 except Exception:
     f = None
 d.text((20, 20), "v1.3 C# / WebView2 (HTML)", fill=(210, 210, 215), font=f)
-d.text((a.width + 60, 20), "Prototype Rust / Direct2D", fill=(210, 210, 215), font=f)
+d.text((a.width + 60, 20), "FlashCal 2 Rust / Direct2D", fill=(210, 210, 215), font=f)
 c.save(out)

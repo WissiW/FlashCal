@@ -11,6 +11,8 @@ cd "$(dirname "$0")/.." || exit 1
 V13_REPO=${V13_REPO:-../FlashCal}
 ARCH=${1:-arm64}
 if [ -n "${RUST_ENV:-}" ]; then source "$RUST_ENV"; fi
+# same flags as package.sh, so the exe proven here is the one shipped
+source scripts/release_flags.sh || exit 1
 case $ARCH in
   arm64) TGT="--target aarch64-pc-windows-gnullvm"; BIN=target/aarch64-pc-windows-gnullvm/release/FlashCalRs.exe ;;
   x64) TGT="--target x86_64-pc-windows-gnullvm"; BIN=target/x86_64-pc-windows-gnullvm/release/FlashCalRs.exe ;;
@@ -77,9 +79,10 @@ FCR_EXE=$(cygpath -w "$E") FCR_CACHE="$LOCALAPPDATA\\FlashCal\\cache.json" pytho
 
 step "ICS parity with v1.3 Ical.Net parser"
 rm -f "$M/ics-parity.txt" || exit 1
-scripts/ics_parity.sh "$E" "$(cygpath -m "$S")/ics-parity" | tee "$M/ics-parity.txt" | grep -E "==|differ|missing|extra|  " | sed -n '1,20p' || fail=1
+scripts/ics_parity.sh "$E" "$(cygpath -m "$S")/ics-parity" | tee "$M/ics-parity.txt" |  grep -E "==|differ|missing|extra|failed|  " | sed -n '1,20p' || fail=1
 
 step "snapshots"
+rm -f "$M"/snap-*.png || exit 1
 AT="2026-12-16 14:22"
 "$E" --snapshot "$M/snap-day-dark.png" --theme dark --at "$AT" || fail=1
 # ICS sheet with a real feed: the data folder left by scripts/sandbox_upgrade.py when it ran
@@ -88,7 +91,9 @@ if [ -d "$UP/FlashCal-Rust" ]; then LOCALAPPDATA=$(cygpath -w "$UP") "$E" --snap
 else "$E" --snapshot "$M/snap-ics-dark.png" --theme dark --at "$AT" --pop ics || fail=1; fi
 "$E" --snapshot "$M/snap-slots-light.png" --theme light --at "$AT" --slots || fail=1
 "$E" --snapshot "$M/snap-settings-dark.png" --theme dark --at "$AT" --pop settings || fail=1
-ls "$M"/snap-*.png | wc -l
+n=$(find "$M" -maxdepth 1 -name 'snap-*.png' -size +0 | wc -l)
+echo "$n snapshots"
+[ "$n" -eq 4 ] || fail=1
 
 step "benches (5 runs + floor)"
 rm -f "$M/bench.txt" || exit 1

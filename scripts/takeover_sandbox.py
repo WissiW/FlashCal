@@ -121,7 +121,8 @@ check("saved 1.3 entry kept in handback.json", json.load(open(os.path.join(own, 
 st = json.load(open(os.path.join(own, "settings.json"), encoding="utf-8-sig"))
 check("shortcut Ctrl+Alt+C, reminders 10 min, autostart on", (st.get("rustHotkey"), st.get("reminderLeadMinutes"), st.get("autoStart")) == ("Ctrl+Alt+C", 10, True))
 # a second takeover keeps everything (idempotent)
-subprocess.run([new_exe, "--takeover"], env=env, capture_output=True, creationflags=NOWIN, timeout=60)
+r2 = subprocess.run([new_exe, "--takeover"], env=env, capture_output=True, creationflags=NOWIN, timeout=60)
+check("second takeover exits 0", r2.returncode == 0)
 check("second takeover keeps the saved 1.3 entry and shortcuts", json.load(open(os.path.join(own, "handback.json"))).get("v13Run") == v13_run and lnk_target(os.path.join(hb, "FlashCal-taskbar.lnk")).lower() == v13.lower())
 
 # 3. handback

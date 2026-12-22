@@ -4,10 +4,14 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=assets/flashcal.ico");
-    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "aarch64".into());
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if os != "windows" || env != "gnu" { panic!("FlashCal builds for the *-pc-windows-gnullvm targets only (got {arch}-{os}-{env})"); }
     let windres = match arch.as_str() {
         "x86_64" => "x86_64-w64-mingw32-windres",
-        _ => "aarch64-w64-mingw32-windres",
+        "aarch64" => "aarch64-w64-mingw32-windres",
+        other => panic!("FlashCal builds for aarch64 and x86_64 only (got {other})"),
     };
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("app.res.o");
     let st = std::process::Command::new(windres)

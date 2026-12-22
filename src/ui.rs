@@ -9,6 +9,13 @@ use crate::palette::{Color, Theme, event_colors, theme};
 use chrono::{DateTime, Duration, Local, NaiveDate, Timelike};
 use std::time::Instant;
 
+/// How long a button waits for the sync thread's answer before it can be used again (a full
+/// sync with slow ICS feeds takes minutes, a lost answer never comes)
+pub const BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+#[cfg(test)]
+thread_local! { pub static BODY_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum View { Day, Agenda }
 
@@ -28,11 +35,12 @@ pub enum Act {
     OpenOutlook, Swallow, ToggleBackdrop,
     // popovers and sheets added in 0.2
     DatePicker, MonthPrev, MonthNext, PickDate(NaiveDate),
-    ToggleCal(usize), ToggleDeclined, AddIcs,
-    SetTheme(u8), OpenMenu(u8), SetLang(usize), SetReminder(u32), CaptureHotkey, ToggleAutostart, ToggleMica, Quit,
+    // calendars and feeds by id: a sync can reorder them between the frame and the click (2.0.5)
+    ToggleCal(String), ToggleDeclined, AddIcs,
+    SetTheme(u8), OpenMenu(u8), SetLang(usize), SetReminder(u32), CaptureHotkey, ToggleAutostart, Quit,
     Focus(Field), Dur(i64), ToggleAllDay, ToggleTeams, Create, CreateDate, MoreInOutlook,
     // 2.0.0: ICS feeds sheet, update check
-    IcsColor(usize), IcsCycle(usize), IcsDelete(usize), IcsSubmit, CheckUpdate, OpenRelease,
+    IcsColor(usize), IcsCycle(String), IcsDelete(String), IcsSubmit, CheckUpdate, OpenRelease,
 }
 
 /// An event as an action names it: its id and start (recurring ICS occurrences share nothing
@@ -50,6 +58,8 @@ pub struct CreateForm {
     pub title: String, pub date: NaiveDate, pub start: String, pub end: String,
     pub all_day: bool, pub teams: bool, pub attendees: String, pub location: String,
     pub error: Option<String>, pub busy: bool,
+    /// which opening of the form this is: a late answer to an older one leaves it alone
+    pub session: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -64,12 +74,26 @@ impl R {
     }
 }
 
+/// The answer buttons are offered (and an answer is sent) only for a meeting you were invited to
+pub fn can_rsvp(e: &Event) -> bool { let r = e.resp(); r != "organizer" && r != "none" && !r.is_empty() && !e.id.is_empty() }
+
+/// A feed's delete or colour button and a meeting's Join, Chat or answer act only when shown
+/// whole: a sliver left by a scroll or a short sheet is not a button (2.0.5). `r` is the
+/// control, `shown` its visible part.
+pub fn cut_off_button(a: &Act, r: &R, shown: &R) -> bool {
+    matches!(a, Act::IcsDelete(_) | Act::IcsCycle(_) | Act::Join(_) | Act::Chat(_) | Act::Rsvp(..)) && (shown.w < r.w - 0.01 || shown.h < r.h - 0.01)
+}
+
 pub struct Frame { pub hits: Vec<(R, Act)>, clip: Option<R>, pub mouse: (f32, f32), pub content_h: f32, pub view_h: f32, pub animating: bool }
 impl Frame {
     pub fn new(mouse: (f32, f32)) -> Frame { Frame { hits: vec![], clip: None, mouse, content_h: 0.0, view_h: 0.0, animating: false } }
     fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, a: Act) {
         let mut r = R { x, y, w, h };
-        if let Some(c) = &self.clip { r = r.inter(c); }
+        if let Some(c) = &self.clip {
+            let v = r.inter(c);
+            if cut_off_button(&a, &r, &v) { return; }
+            r = v;
+        }
         if r.w > 0.0 && r.h > 0.0 { self.hits.push((r, a)); }
     }
     fn hov(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -104,10 +128,11 @@ pub struct App {
     pub pinned: bool,
     pub w: f32,
     pub h: f32,
-    pub need_initial_scroll: bool,
     pub no_anim: bool,
     /// bumped whenever events change (content cache key)
     pub data_ver: u64,
+    /// (key of day, view, search and data, whether the body is an empty day)
+    pub empty_day: std::cell::Cell<Option<(u64, bool)>>,
     pub pop: Pop,
     pub pop_t0: Instant,
     /// open dropdown in the settings popover: 1 language, 2 reminders
@@ -127,15 +152,19 @@ pub struct App {
     /// last update check: Ok(update) or an error code; `update_busy` while it runs
     pub update: Option<Result<crate::update::Update, String>>,
     pub update_busy: bool,
+    /// since when the refresh, create, ICS add and update buttons are busy (busy_watchdog)
+    pub busy_t: [Option<Instant>; 4],
     /// Work IQ found on this PC (else ICS-only mode)
     pub has_workiq: bool,
     /// event whose invitation the worker is reading for its join link (detail sheet)
     pub link_pending: Option<String>,
+    /// counts the openings of the create and ICS forms (their `session`)
+    pub form_seq: u64,
 }
 
 /// ICS sheet state; `hosts` caches each feed's host (the URL is decrypted once, never shown)
 #[derive(Default)]
-pub struct IcsForm { pub url: String, pub name: String, pub color: String, pub busy: bool, pub error: Option<String>, pub hosts: Vec<(String, String)> }
+pub struct IcsForm { pub url: String, pub name: String, pub color: String, pub busy: bool, pub error: Option<String>, pub hosts: Vec<(String, String)>, pub scroll: f32, pub session: u64 }
 
 pub const FOOTER: f32 = 32.0;
 
@@ -149,10 +178,10 @@ impl App {
             search_focus: false, scroll: 0.0, scroll_target: 0.0, detail: None, detail_t0: Instant::now(), slots_open: false,
             slots_t0: Instant::now(), slot_week: false, toast: None, now_override: None, started: Instant::now(), syncing: false,
             pinned, w: st.window_width.unwrap_or(460) as f32, h: st.window_height.unwrap_or(760) as f32, st,
-            need_initial_scroll: true, no_anim: false, data_ver: 0,
+            no_anim: false, data_ver: 0, empty_day: std::cell::Cell::new(None),
             pop: Pop::None, pop_t0: Instant::now(), menu: 0, month_view: Local::now().date_naive(), month_for_create: false,
-            form: CreateForm { title: String::new(), date: Local::now().date_naive(), start: "09:00".into(), end: "09:30".into(), all_day: false, teams: true, attendees: String::new(), location: String::new(), error: None, busy: false },
-            focus: Field::None, capturing_hotkey: false, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, has_workiq: true, link_pending: None,
+            form: CreateForm { title: String::new(), date: Local::now().date_naive(), start: "09:00".into(), end: "09:30".into(), all_day: false, teams: true, attendees: String::new(), location: String::new(), error: None, busy: false, session: 0 }, form_seq: 0,
+            focus: Field::None, capturing_hotkey: false, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, busy_t: [None; 4], has_workiq: true, link_pending: None,
         };
         a.refresh_visible();
         a
@@ -163,17 +192,26 @@ impl App {
     /// What decides the body's size: day, view and search (a new one means a new height)
     pub fn layout_sig(&self) -> u64 { self.key(("layout", self.sel, self.view == View::Agenda, self.query.trim().to_string())) }
     pub fn ek(&self, i: usize) -> EvKey { self.cache.events.get(i).map(|e| EvKey(e.id.clone(), e.s)).unwrap_or(EvKey(String::new(), 0)) }
-    /// The event an action names, in the cache of now (None: it is gone)
+    /// The event an action names, in the cache of now (None: it is gone, or cancelled since)
     pub fn find(&self, k: &EvKey) -> Option<usize> {
         if k.0.is_empty() { return None; }
-        self.cache.events.iter().position(|e| e.id == k.0 && e.s == k.1).or_else(|| self.cache.events.iter().position(|e| e.id == k.0))
+        let live = |e: &&Event| !e.is_cancelled;
+        self.cache.events.iter().position(|e| e.id == k.0 && e.s == k.1 && live(&e)).or_else(|| self.cache.events.iter().position(|e| e.id == k.0 && live(&e)))
+    }
+    /// The meeting an action button was drawn for, at the start it had then (Join, Chat, an
+    /// answer): a meeting moved since gets no action from the old button
+    pub fn find_exact(&self, k: &EvKey) -> Option<usize> {
+        if k.0.is_empty() { return None; }
+        self.cache.events.iter().position(|e| e.id == k.0 && e.s == k.1 && !e.is_cancelled)
     }
     pub fn set_cache(&mut self, mut c: Cache) {
-        crate::model::reconcile_feeds(&mut c, &self.st.ics_feeds);
+        // settings.json unreadable: its defaults have no feed and prove nothing
+        if !crate::model::settings_read_only() { crate::model::reconcile_feeds(&mut c, &self.st.ics_feeds); }
         c.finalize();
         let keep = self.detail.and_then(|i| self.cache.events.get(i)).map(|e| e.id.clone());
         self.cache = c;
-        self.detail = keep.and_then(|id| self.cache.events.iter().position(|e| e.id == id));
+        // the sheet stays on its meeting, and closes when the meeting left or was cancelled
+        self.detail = keep.and_then(|id| self.cache.events.iter().position(|e| e.id == id && !e.is_cancelled));
         self.refresh_visible();
     }
     pub fn initial_scroll(&mut self) {
@@ -181,7 +219,6 @@ impl App {
         // the Agenda is a list: an hour offset has no meaning there, start at the top
         let y = if self.view == View::Agenda { 0.0 } else if self.sel == now.date_naive() { ((now.hour() as f32) - 1.0).max(0.0) * 60.0 } else { 8.0 * 60.0 };
         self.scroll = y; self.scroll_target = y;
-        self.need_initial_scroll = false;
     }
     /// Reopen after a real absence: today, the current hour, no leftover search. The view (Day or
     /// Agenda) is a preference and stays.
@@ -214,10 +251,8 @@ impl App {
         let now = self.now();
         let synced = self.cache.synced_local();
         let partial = self.cache.last_error.as_deref().map(|e| !e.is_empty()).unwrap_or(false);
-        let stale_after = (self.st.sync_interval_minutes.max(1) as i64 * 3).max(15);
-        let stale = synced.map(|s| (now - s).num_minutes() > stale_after).unwrap_or(true);
         if let Some(d) = self.uncovered_slot_date() { return Some(Tr::fill(self.tr.x.not_synced, self.tr.date_short(d))); }
-        if !stale && !partial && !self.sync_failed { return None; }
+        if !self.data_doubtful() { return None; }
         let x = self.tr.x;
         let when = match synced {
             Some(s) if s.date_naive() == now.date_naive() => layout::hm(s),
@@ -236,21 +271,80 @@ impl App {
         let x = self.tr.x;
         let mut parts: Vec<String> = vec![];
         for p in raw.split(" | ") {
-            let t = if p.starts_with("workiq:pages:") { x.workiq_partial.to_string() }
+            // codes only; anything else (an error text kept by an older version) is never shown
+            let t = if p == "no-source" { self.tr.s.no_source_notice.to_string() }
+                else if p.starts_with("workiq:pages:") { x.workiq_partial.to_string() }
                 else if p.starts_with("workiq:") { x.workiq_failed.to_string() }
-                else if let Some((who, code)) = p.rsplit_once(": ") { format!("{who}: {}", self.ics_error_text(code)) }
-                else { p.to_string() };
+                else if let Some((who, code)) = p.rsplit_once(": ").filter(|(who, code)| self.is_feed_label(who) && known_ics_code(code)) { format!("{who}: {}", self.ics_error_text(code)) }
+                else { x.sync_incomplete.to_string() };
             if !parts.contains(&t) { parts.push(t); }
         }
         Some(parts.join(" | "))
     }
 
-    /// First date of the free-slots range that no sync covered (None: all known)
+    /// "Name" or "Name (host)" of a feed in the settings (how feeds.rs names a failed feed)
+    fn is_feed_label(&self, who: &str) -> bool {
+        self.st.ics_feeds.iter().any(|f| {
+            let n = crate::feeds::calendar_of(f).name;
+            who == n || who.strip_prefix(n.as_str()).and_then(|r| r.strip_prefix(" (")).and_then(|r| r.strip_suffix(')')).map(crate::ics::host_ok).unwrap_or(false)
+        })
+    }
+
+    /// A request the sync thread accepted but never answered (its answer lost, the thread
+    /// stuck) frees its button after BUSY_LIMIT: the refresh, ICS add or update check can be
+    /// tried again. A late answer is still applied. True when one was freed. A meeting being
+    /// created is never freed: a slow worker may still send it, and a second Create would invite
+    /// everyone twice. Its form can be closed, and a new form is a new request.
+    /// A request was just sent: its own BUSY_LIMIT starts now (an earlier request's clock,
+    /// sampled by the 1 s tick, never carries over to it)
+    pub fn sent(&mut self, k: usize) { self.busy_t[k] = Some(Instant::now()); }
+    pub fn busy_watchdog(&mut self, now: Instant) -> bool {
+        let mut freed = false;
+        let flags = [self.syncing, self.form.busy, self.ics.busy, self.update_busy];
+        for (k, busy) in flags.into_iter().enumerate() {
+            if !busy { self.busy_t[k] = None; continue; }
+            if k == 1 { continue; }
+            let t = *self.busy_t[k].get_or_insert(now);
+            if now.saturating_duration_since(t) <= BUSY_LIMIT { continue; }
+            self.busy_t[k] = None;
+            freed = true;
+            match k {
+                0 => { self.syncing = false; self.sync_failed = true; }
+                2 => self.ics.busy = false,
+                _ => self.update_busy = false,
+            }
+        }
+        if freed { crate::model::log("[ui] a request got no answer in 10 min: its button is free again"); }
+        freed
+    }
+
+    /// May the tray tooltip say "Clear for today"? Only on data known for today that is neither
+    /// old nor partial (the same rules as the "Data from ..." note)
+    pub fn tip_trusted(&self) -> bool { self.today_known() && !self.data_doubtful() }
+
+    /// The last sync failed, was partial, or is older than three sync periods (15 min at least)
+    fn data_doubtful(&self) -> bool {
+        let partial = self.cache.last_error.as_deref().map(|e| !e.is_empty()).unwrap_or(false);
+        let stale_after = (self.st.sync_interval_minutes.max(1) as i64 * 3).max(15);
+        let stale = self.cache.synced_local().map(|s| (self.now() - s).num_minutes() > stale_after).unwrap_or(true);
+        stale || partial || self.sync_failed
+    }
+
+    /// Is today known for every calendar the day relies on, after a sync that did not fail?
+    pub fn today_known(&self) -> bool {
+        let ids = layout::slot_calendars(&self.st, &self.cache.calendars);
+        let d = self.now().date_naive();
+        !self.sync_failed && !ids.is_empty() && ids.iter().all(|c| self.cache.is_covered(c, d))
+    }
+
+    /// First date free slots would show that is not known for every calendar they rely on
+    /// (None: all known). The dates are exactly the ones `free_slots` evaluates; no calendar to
+    /// rely on (nothing synced yet) means unknown.
     pub fn uncovered_slot_date(&self) -> Option<NaiveDate> {
-        let span = if self.slot_week { 7 } else { 1 };
-        let today = self.now().date_naive();
-        let cov = self.cache.coverage();
-        (0..span).map(|k| self.sel + Duration::days(k)).filter(|d| *d >= today).find(|d| !cov.map(|(a, b)| *d >= a && *d < b).unwrap_or(false))
+        let dates = layout::slot_dates(&self.st, self.sel, self.slot_week, self.now());
+        let ids = layout::slot_calendars(&self.st, &self.cache.calendars);
+        if ids.is_empty() { return dates.first().copied(); }
+        dates.into_iter().find(|d| ids.iter().any(|c| !self.cache.is_covered(c, *d)))
     }
 
     /// Free slots over the calendars the day view shows (an empty choice = the default
@@ -282,6 +376,8 @@ impl App {
     }
 
     fn body_model(&self) -> Body {
+        #[cfg(test)]
+        BODY_BUILDS.with(|c| c.set(c.get() + 1));
         let searching = !self.query.trim().is_empty();
         if self.view == View::Day && !searching {
             let (all_day, placed) = layout::day_layout(&self.cache.events, &self.vis, self.sel);
@@ -414,6 +510,18 @@ impl App {
         h.finish()
     }
     pub fn content_key<T: std::hash::Hash>(&self, extra: T) -> u64 { self.key(("content", extra)) }
+    /// Part of the content key: an empty day draws its "No events" message at the top of the
+    /// visible part, so the layer is redrawn when it scrolls; a day with events is only moved
+    pub fn content_scroll_key(&self) -> i64 {
+        // whether the body is an empty day: known once per day, view, search and data (never
+        // rebuilt on every scroll frame)
+        let k = self.key(("empty-day", self.sel, self.view == View::Day, self.query.trim(), self.data_ver));
+        let empty = match self.empty_day.get() {
+            Some((at, e)) if at == k => e,
+            _ => { let e = matches!(self.body_model(), Body::Day(a, p) if a.is_empty() && p.is_empty()); self.empty_day.set(Some((k, e))); e }
+        };
+        if empty { (self.scroll * 4.0) as i64 } else { -1 }
+    }
     pub fn base_key(&self, hover: Option<usize>) -> u64 {
         let caret = self.search_focus && (self.started.elapsed().as_millis() / 530) % 2 == 0;
         let spin = if self.syncing { self.started.elapsed().as_millis() / 8 } else { 0 };
@@ -696,7 +804,9 @@ impl App {
             g.text(&lbl, 10.0, 600, bx, ny - 7.5, bw, 15.0, Color::hex(0xFFFFFF), Align::Center);
         }
         if placed.is_empty() && !has_all_day {
-            let ey = top + 24.0;
+            // at the top of the visible part, in both render paths (the layered content is drawn
+            // from its own origin, with scroll 0)
+            let ey = top - scroll + self.scroll + 24.0;
             g.text(self.tr.no_events_day, 13.0, 400, gx, ey, gr - gx, 40.0, t.muted, Align::Center);
         }
         f.clip = None;
@@ -962,7 +1072,7 @@ impl App {
         if !e.categories.is_empty() { rows.push((self.tr.category, e.categories.join(", "))); }
         if let Some(sa) = self.tr.show_as(&e.show()) { rows.push((self.tr.status, if e.is_recurring { format!("{} ({})", sa, self.tr.recurring) } else { sa.to_string() })); }
         let resp = e.resp();
-        let can_rsvp = resp != "organizer" && resp != "none" && !resp.is_empty() && !e.id.is_empty();
+        let can_rsvp = can_rsvp(e);
         let total_att = (e.total_attendee_count.unwrap_or(0) as usize).max(e.attendees.len());
         // measure
         let title_w = iw - 18.0 - 36.0;
@@ -987,6 +1097,9 @@ impl App {
         g.stroke_rr(sx, sy, sw, sh, 12.0, t.border_strong, 1.0);
         f.hit(sx, sy, sw, sh, Act::Swallow);
         g.clip(sx, sy, sw, sh);
+        // the hits are clipped like the pixels: a button cut off at the bottom is not clickable
+        let prev_clip = f.clip;
+        f.clip = Some(R { x: sx, y: sy, w: sw, h: sh });
         let ix = sx + 14.0;
         let mut y = sy + 14.0;
         g.fill_rr(ix, y + 5.0, 10.0, 10.0, 3.0, c.accent);
@@ -1087,6 +1200,7 @@ impl App {
             }
             g.unclip();
         }
+        f.clip = prev_clip;
         g.unclip();
         g.pop_layer();
     }
@@ -1141,7 +1255,7 @@ impl App {
         let mut y = py + 12.0;
         g.text(self.tr.calendars(), 12.5, 600, ix, y, iw, 17.5, t.ink, Align::Left);
         y += 17.5 + 10.0;
-        for (i, c) in cals.iter().enumerate() {
+        for c in cals.iter() {
             let on = layout::cal_enabled(&self.st, cals, &c.id);
             let h = 27.5;
             if f.hov(ix, y, iw, h) { g.fill_rr(ix, y, iw, h, 6.0, t.surface_hover); }
@@ -1157,7 +1271,7 @@ impl App {
             let nx = ix + 4.0 + 14.0 + 8.0 + 8.0 + 8.0;
             g.text(&c.name, 12.5, 400, nx, y, iw - (nx - ix) - bw - 8.0, h, t.ink, Align::Left);
             if bw > 0.0 { g.text(badge, 11.0, 400, ix + iw - 4.0 - bw, y, bw, h, t.muted, Align::Right); }
-            f.hit(ix, y, iw, h, Act::ToggleCal(i));
+            f.hit(ix, y, iw, h, Act::ToggleCal(c.id.clone()));
             y += h + 4.0;
         }
         y -= 4.0;
@@ -1224,8 +1338,8 @@ impl App {
         y += 26.0 + 10.0;
         // reminders
         g.text(s.reminders, 12.5, 400, ix, y, 120.0, 26.0, t.ink2, Align::Left);
-        let rem = reminder_label(self.st.reminder_lead_minutes);
-        let rem_opts: Vec<String> = [0u32, 5, 10, 15].iter().map(|m| reminder_label(*m)).collect();
+        let rem = reminder_label(self.st.reminder_lead_minutes, self.tr.x.reminder_off);
+        let rem_opts: Vec<String> = [0u32, 5, 10, 15].iter().map(|m| reminder_label(*m, self.tr.x.reminder_off)).collect();
         let rem_box = self.select_box(g, f, t, right, y, &rem, &rem_opts, Act::OpenMenu(2), self.menu == 2);
         let rem_y = y;
         y += 26.0 + 10.0;
@@ -1290,7 +1404,7 @@ impl App {
             let items: Vec<(String, Act, bool)> = LANG_NAMES.iter().enumerate().map(|(i, n)| (n.to_string(), Act::SetLang(i), i == li)).collect();
             self.menu_list(g, f, t, lang_box.0, lang_y + 30.0, lang_box.1.max(120.0), &items);
         } else if self.menu == 2 {
-            let items: Vec<(String, Act, bool)> = [0u32, 5, 10, 15].iter().map(|m| (reminder_label(*m), Act::SetReminder(*m), *m == self.st.reminder_lead_minutes)).collect();
+            let items: Vec<(String, Act, bool)> = [0u32, 5, 10, 15].iter().map(|m| (reminder_label(*m, self.tr.x.reminder_off), Act::SetReminder(*m), *m == self.st.reminder_lead_minutes)).collect();
             self.menu_list(g, f, t, rem_box.0, rem_y + 30.0, rem_box.1.max(90.0), &items);
         }
         g.pop_layer();
@@ -1474,8 +1588,53 @@ impl App {
 impl App {
     pub fn ics_sheet_height(&self) -> f32 {
         let n = self.st.ics_feeds.len();
-        let list = if n == 0 { 40.0 } else { (n as f32 * 46.0 - 6.0).min(176.0) };
-        14.0 + 28.0 + 12.0 + list + 21.0 + 32.0 + 10.0 + 32.0 + 10.0 + 24.0 + if self.ics.error.is_some() { 10.0 + 17.0 } else { 0.0 } + 10.0 + 4.0 + 32.0 + 14.0
+        let list = if n == 0 { 40.0 } else { self.ics_list_h() };
+        list + self.ics_sheet_rest()
+    }
+    /// A client too short for the sheet with one feed row: the sheet fills the client, its title
+    /// and its footer (the error, the privacy line and Add) stay put and the part between them
+    /// (feeds, fields, colours) scrolls with the wheel as one
+    pub fn ics_short(&self) -> bool { self.ics_sheet_height() > self.h - 16.0 }
+    /// the scrolled part when short: every feed row, the fields and the colours
+    fn ics_body_h(&self) -> f32 {
+        let n = self.st.ics_feeds.len();
+        let list = if n == 0 { 40.0 } else { n as f32 * 46.0 - 6.0 };
+        list + 21.0 + 32.0 + 10.0 + 32.0 + 10.0 + 24.0 + 10.0
+    }
+    /// the footer when short: the error, then the privacy line and Add
+    fn ics_foot_h(&self) -> f32 { let err = if self.ics.error.is_some() { 6.0 + 17.0 } else { 0.0 }; err + 4.0 + 32.0 + 14.0 }
+    /// the room of the scrolled part when short (the title row takes 14 + 28 + 12)
+    fn ics_body_room(&self) -> f32 { (self.h - 16.0 - 54.0 - self.ics_foot_h()).max(0.0) }
+    /// the feeds sheet without its list
+    fn ics_sheet_rest(&self) -> f32 {
+        14.0 + 28.0 + 12.0 + 21.0 + 32.0 + 10.0 + 32.0 + 10.0 + 24.0 + if self.ics.error.is_some() { 10.0 + 17.0 } else { 0.0 } + 10.0 + 4.0 + 32.0 + 14.0
+    }
+    /// height of the feed list: whole rows that fit in the client with the rest of the sheet,
+    /// one row at least, the wheel scrolls the others (2.0.5)
+    pub fn ics_list_h(&self) -> f32 {
+        let fit = ((self.h - 16.0 - self.ics_sheet_rest() + 6.0) / 46.0).floor().max(1.0) * 46.0 - 6.0;
+        (self.st.ics_feeds.len() as f32 * 46.0 - 6.0).min(176.0).min(fit)
+    }
+    /// The keyboard moved to a field of a short sheet: scroll just enough to show it whole, 2 DIP
+    /// clear of the lines drawn on the edges of the scrolled part (a field already shown that way
+    /// keeps the scroll)
+    pub fn ics_reveal_focus(&mut self) {
+        if !self.ics_short() { return; }
+        let n = self.st.ics_feeds.len();
+        let list = if n == 0 { 40.0 } else { n as f32 * 46.0 - 6.0 };
+        let top = list + 21.0 + match self.focus { Field::IcsUrl => 0.0, Field::IcsName => 42.0, _ => return };
+        let (room, max) = (self.ics_body_room(), self.ics_scroll_max());
+        // the margin shrinks when the room barely holds the field
+        let pad = ((room - 32.0) / 2.0).clamp(0.0, 2.0);
+        let (a, z) = (top - pad, top + 32.0 + pad);
+        let sc = self.ics.scroll.clamp(0.0, max);
+        let sc = if a < sc || room < z - a { a } else if z > sc + room { z - room } else { sc };
+        self.ics.scroll = sc.clamp(0.0, max);
+    }
+    /// how far the wheel scrolls the feed list
+    pub fn ics_scroll_max(&self) -> f32 {
+        if self.ics_short() { return (self.ics_body_h() - self.ics_body_room()).max(0.0); }
+        (self.st.ics_feeds.len() as f32 * 46.0 - 6.0 - self.ics_list_h()).max(0.0)
     }
 
     /// v1.3 ICS sheet: feeds (color dot cycles, host or error, delete), add form with swatches
@@ -1486,8 +1645,10 @@ impl App {
         f.hit(0.0, 0.0, w, h, Act::CloseOverlay);
         let s = self.tr.s;
         let (sx, sw) = (8.0, w - 16.0);
-        let sh = self.ics_sheet_height();
-        let sy = h - 8.0 - sh;
+        let short = self.ics_short();
+        // on the bottom edge; a window too short for the whole sheet gets it from top to bottom
+        let sh = if short { h - 16.0 } else { self.ics_sheet_height() };
+        let sy = (h - 8.0 - sh).max(8.0);
         g.set_opacity_layer(a, 12.0 * (1.0 - a), 0.98 + 0.02 * a, w / 2.0, sy + sh);
         g.shadow(sx, sy, sw, sh, 12.0, t.shadow, 16.0, 12.0);
         g.fill_rr(sx, sy, sw, sh, 12.0, t.popover);
@@ -1502,21 +1663,35 @@ impl App {
         g.icon("close", cbx + 6.0, y + 6.0, 16.0, if hov { t.ink } else { t.ink2 }, 2.0);
         f.hit(cbx, y, 28.0, 28.0, Act::CloseOverlay);
         y += 28.0 + 12.0;
+        // short: the part under the title is clipped (pixels and clicks) above the footer and
+        // scrolled by the wheel
+        let body_bot = sy + sh - self.ics_foot_h();
+        let outer = f.clip;
+        if short {
+            g.clip(sx, y, sw, body_bot - y);
+            f.clip = Some(R { x: sx, y, w: sw, h: body_bot - y }.clip_to(&R { x: 0.0, y: 0.0, w, h }));
+            y -= self.ics.scroll.clamp(0.0, self.ics_scroll_max());
+        }
         let feeds = &self.st.ics_feeds;
         if feeds.is_empty() {
             g.text_wrap(s.ics_empty, 12.0, 400, ix + 4.0, y + 4.0, iw - 8.0, 36.0, t.muted, Some(17.4));
             y += 40.0;
         } else {
-            let list_h = (feeds.len() as f32 * 46.0 - 6.0).min(176.0);
-            g.clip(ix, y, iw, list_h);
-            let mut ry = y;
-            for (i, fd) in feeds.iter().enumerate() {
+            let list_h = if short { feeds.len() as f32 * 46.0 - 6.0 } else { self.ics_list_h() };
+            if !short { g.clip(ix, y, iw, list_h); }
+            // the hits are clipped like the pixels: a row below the list is not clickable, and
+            // the wheel scrolls the list (2.0.5)
+            // and to the client: a row above a short window is never a button (2.0.5)
+            let prev = f.clip;
+            f.clip = Some(R { x: ix, y, w: iw, h: list_h }.clip_to(&prev.unwrap_or(R { x: 0.0, y: 0.0, w, h })));
+            let mut ry = if short { y } else { y - self.ics.scroll.clamp(0.0, self.ics_scroll_max()) };
+            for fd in feeds.iter() {
                 g.fill_rr(ix, ry, iw, 40.0, 8.0, t.surface);
                 g.stroke_rr(ix, ry, iw, 40.0, 8.0, t.border, 1.0);
                 let col = event_colors(Some(&fd.color_preset), t.dark).accent;
                 let dh = f.hov(ix + 8.0, ry + 10.0, 20.0, 20.0);
                 g.circle(ix + 8.0 + 10.0, ry + 20.0, if dh { 9.0 } else { 8.0 }, col);
-                f.hit(ix + 8.0, ry + 10.0, 20.0, 20.0, Act::IcsCycle(i));
+                f.hit(ix + 8.0, ry + 10.0, 20.0, 20.0, Act::IcsCycle(fd.id.clone()));
                 let tx = ix + 8.0 + 20.0 + 8.0;
                 let tw = iw - (tx - ix) - 8.0 - 28.0 - 8.0;
                 g.text(&fd.name, 12.5, 500, tx, ry + 4.0, tw, 17.0, t.ink, Align::Left);
@@ -1527,10 +1702,11 @@ impl App {
                 let bh = f.hov(bx, ry + 6.0, 28.0, 28.0);
                 if bh { g.fill_rr(bx, ry + 6.0, 28.0, 28.0, 6.0, t.danger.with_alpha(0.14)); }
                 g.icon("close", bx + 7.0, ry + 13.0, 14.0, if bh { t.danger } else { t.ink2 }, 2.0);
-                f.hit(bx, ry + 6.0, 28.0, 28.0, Act::IcsDelete(i));
+                f.hit(bx, ry + 6.0, 28.0, 28.0, Act::IcsDelete(fd.id.clone()));
                 ry += 46.0;
             }
-            g.unclip();
+            f.clip = prev;
+            if !short { g.unclip(); }
             y += list_h;
         }
         y += self.divider(g, t, ix, y, iw);
@@ -1549,12 +1725,21 @@ impl App {
             cx += 28.0;
         }
         y += 24.0;
+        if short {
+            g.unclip();
+            f.clip = outer;
+            // a line where the scrolled part goes on, above or below
+            let (sc, max) = (self.ics.scroll.clamp(0.0, self.ics_scroll_max()), self.ics_scroll_max());
+            if sc > 0.5 { g.fill_rect(ix, sy + 54.0, iw, 1.0, t.border_strong); }
+            if sc < max - 0.5 { g.fill_rect(ix, body_bot - 1.0, iw, 1.0, t.border_strong); }
+            y = body_bot;
+        }
         if let Some(e) = &self.ics.error {
-            y += 10.0;
+            y += if short { 6.0 } else { 10.0 };
             g.text(e, 12.0, 400, ix, y, iw, 17.0, t.danger, Align::Left);
             y += 17.0;
         }
-        y += 10.0 + 4.0;
+        y += if short { 4.0 } else { 10.0 + 4.0 };
         g.icon("lock", ix, y + 10.0, 12.0, t.ink2, 1.9);
         g.text(s.ics_privacy, 11.5, 400, ix + 17.0, y, iw - 120.0, 32.0, t.ink2, Align::Left);
         let lbl = if self.ics.busy { s.ics_validating } else { s.ics_add };
@@ -1576,20 +1761,51 @@ impl App {
             "dup" => x.ics_duplicate.into(),
             "not-cal" => x.ics_not_calendar.into(),
             "too-big" => x.ics_too_big.into(),
+            "too-complex" => x.ics_too_complex.into(),
             "net" | "timeout" | "redirects" => Tr::fill(x.ics_unreachable, if arg.is_empty() { "?" } else { arg }),
             "http" => Tr::fill(x.ics_http, arg),
-            _ => code.chars().take(60).collect(),
+            _ => x.sync_incomplete.into(),
         }
     }
 }
 
+/// An ICS error code as feeds.rs writes it, its argument included (a host, an HTTP status)
+fn known_ics_code(code: &str) -> bool {
+    let (k, arg) = code.split_once(':').unwrap_or((code, ""));
+    match k {
+        "bad-url" | "unsafe-redirect" | "private-host" | "dup" | "not-cal" | "too-big" | "too-complex" => arg.is_empty(),
+        "net" | "timeout" | "redirects" => arg.is_empty() || crate::ics::host_ok(arg),
+        "http" => arg.len() == 3 && arg.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
 pub const LANG_NAMES: [&str; 5] = ["Français", "English", "Español", "Nederlands", "Português"];
-pub fn reminder_label(m: u32) -> String { if m == 0 { "Off".into() } else { format!("{m} min") } }
+pub fn reminder_label(m: u32, off: &str) -> String { if m == 0 { off.into() } else { format!("{m} min") } }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn r3_cut_off_feed_and_meeting_buttons_take_no_click() {
+        let mut f = Frame::new((-1.0, -1.0));
+        f.clip = Some(R { x: 0.0, y: 0.0, w: 100.0, h: 100.0 });
+        let k = EvKey("a".into(), 1);
+        for a in [Act::Join(k.clone()), Act::Chat(k.clone()), Act::Rsvp(k.clone(), "accept"), Act::IcsDelete("ics:x".into()), Act::IcsCycle("ics:x".into())] {
+            f.hits.clear();
+            f.hit(10.0, 98.6, 28.0, 28.0, a.clone());
+            f.hit(10.0, -27.0, 28.0, 28.0, a.clone());
+            assert!(f.hits.is_empty(), "a sliver of {a:?} is not a button");
+            f.hit(10.0, 50.0, 28.0, 28.0, a.clone());
+            assert_eq!(f.hits.len(), 1, "{a:?} shown whole");
+        }
+        // ordinary content (an event card) stays clickable where it shows
+        f.hits.clear();
+        f.hit(0.0, 90.0, 100.0, 40.0, Act::Open(k));
+        assert_eq!(f.hits[0].0.h, 10.0);
+    }
 
     fn app_at(now: &str, synced_min_ago: i64, last_error: Option<&str>) -> App {
         let n = chrono::NaiveDateTime::parse_from_str(now, "%Y-%m-%d %H:%M").unwrap();
@@ -1597,6 +1813,10 @@ mod tests {
         let mut c = Cache::default();
         c.synced_at_utc = Some((now - Duration::minutes(synced_min_ago)).with_timezone(&chrono::Utc).to_rfc3339());
         c.last_error = last_error.map(String::from);
+        // the default calendar, synced over the full window
+        c.calendars = vec![crate::model::Calendar { id: "main".into(), name: "Calendar".into(), is_default: true, ..Default::default() }];
+        let d = now.date_naive();
+        c.add_coverage("main", d - Duration::days(7), d + Duration::days(35));
         let mut st = Settings::default();
         st.language = "fr".into();
         let mut a = App::new(c, "test", st, true);
@@ -1669,6 +1889,8 @@ mod tests {
     fn bug13_the_warning_bar_is_a_sentence_in_the_ui_language() {
         let mut a = app_at("2026-12-16 10:00", 2, Some("workiq:pages:2 | Home (calendar.example): http:503"));
         a.st.language = "en".into(); a.tr = crate::i18n::tr("en");
+        // a feed of the settings (2.0.5 list: other names are never shown)
+        a.st.ics_feeds.push(crate::model::IcsFeed { id: "ics:home11112222".into(), name: "Home".into(), enabled: true, ..Default::default() });
         let t = a.error_bar_text().unwrap();
         assert!(!t.contains("workiq:") && !t.contains("http:503"), "{t}");
         assert!(t.contains("Home (calendar.example)"), "the feed is named: {t}");
@@ -1685,6 +1907,126 @@ mod tests {
         assert!(a.vis.is_empty());
         // ...so it must not eat the whole day in free slots either
         assert!(a.slots_copy_text().contains("09:00"), "{}", a.slots_copy_text());
+    }
+
+    // ---- 2.0.5 ----
+
+    fn en(mut a: App) -> App { a.st.language = "en".into(); a.tr = crate::i18n::tr("en"); a }
+
+    #[test]
+    fn tek2_old_error_texts_and_the_no_source_code_are_shown_as_sentences() {
+        let a = en(app_at("2026-12-16 10:00", 2, Some("legacy status with private subject")));
+        assert_eq!(a.error_bar_text().as_deref(), Some("Sync incomplete"));
+        let mut a = en(app_at("2026-12-16 10:00", 2, Some("no-source")));
+        assert!(a.error_bar_text().unwrap().starts_with("No active calendar source"));
+        a.st.language = "fr".into(); a.tr = crate::i18n::tr("fr");
+        assert!(a.error_bar_text().unwrap().starts_with("Aucune source"), "follows a language switch");
+    }
+
+    #[test]
+    fn l205_scrolling_does_not_rebuild_the_day_for_the_empty_day_check() {
+        let mut a = en(app_at("2026-12-16 08:00", 2, None));
+        let _ = a.content_scroll_key();
+        BODY_BUILDS.with(|c| c.set(0));
+        for k in 0..60 { a.scroll = k as f32 * 7.0; let _ = a.content_scroll_key(); }
+        assert_eq!(BODY_BUILDS.with(|c| c.get()), 0, "60 scroll frames of the same day");
+        // a new day or new data is checked again
+        a.sel = a.sel + Duration::days(1);
+        let _ = a.content_scroll_key();
+        assert_eq!(BODY_BUILDS.with(|c| c.get()), 1);
+    }
+
+    #[test]
+    fn l205_a_request_never_answered_frees_its_button() {
+        let mut a = en(app_at("2026-12-16 10:00", 2, None));
+        let t0 = Instant::now();
+        a.syncing = true; a.form.busy = true; a.ics.busy = true; a.update_busy = true;
+        assert!(!a.busy_watchdog(t0), "just sent");
+        assert!(!a.busy_watchdog(t0 + std::time::Duration::from_secs(60)), "a slow answer is still awaited");
+        assert!(a.busy_watchdog(t0 + BUSY_LIMIT + std::time::Duration::from_secs(1)));
+        assert!(!a.syncing && !a.ics.busy && !a.update_busy, "every button can be used again");
+        assert!(a.form.busy, "except a meeting being created: it is never sent twice");
+        assert!(a.sync_failed, "the refresh that never came back is a failed sync");
+        // a request sent later gets its own time
+        a.syncing = true;
+        assert!(!a.busy_watchdog(t0 + BUSY_LIMIT + std::time::Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn l205_the_tooltip_trusts_only_fresh_whole_data_for_today() {
+        let a = en(app_at("2026-12-16 10:00", 2, None));
+        assert!(a.tip_trusted(), "known today, synced 2 min ago, nothing missing");
+        let a = en(app_at("2026-12-16 10:00", 2, Some("workiq:pages:1")));
+        assert!(a.today_known() && !a.tip_trusted(), "a partial sync is not \"clear for today\"");
+        let a = en(app_at("2026-12-16 10:00", 4 * 24 * 60, None));
+        assert!(!a.tip_trusted(), "four-day-old data is not \"clear for today\"");
+    }
+
+    #[test]
+    fn l205_a_warning_with_a_colon_is_shown_only_for_a_known_feed_and_code() {
+        let mut a = en(app_at("2026-12-16 10:00", 2, Some("Private subject: legacy failure")));
+        a.st.ics_feeds.push(crate::model::IcsFeed { id: "ics:home11112222".into(), name: "Home".into(), enabled: true, ..Default::default() });
+        assert_eq!(a.error_bar_text().as_deref(), Some("Sync incomplete"), "an old text with a colon is never shown");
+        a.cache.last_error = Some("Other (x.example): not-cal".into());
+        assert_eq!(a.error_bar_text().as_deref(), Some("Sync incomplete"), "not a feed of the settings");
+        a.cache.last_error = Some("Home (a.example): http:<b>private</b>".into());
+        assert_eq!(a.error_bar_text().as_deref(), Some("Sync incomplete"), "a code with an argument it never has");
+        a.cache.last_error = Some("Home (a.example): http:503".into());
+        let t = a.error_bar_text().unwrap();
+        assert!(t.starts_with("Home (a.example): ") && t.contains("503") && t != "Home (a.example): Sync incomplete", "{t}");
+        a.cache.last_error = Some("Home: bad-url".into());
+        assert!(a.error_bar_text().unwrap().starts_with("Home: "));
+    }
+
+    #[test]
+    fn tek2_a_calendar_turned_on_but_not_synced_is_never_free() {
+        let mut a = en(app_at("2026-12-16 08:00", 2, None));
+        a.cache.calendars.push(crate::model::Calendar { id: "b".into(), name: "B".into(), ..Default::default() });
+        a.st.enabled_calendar_ids = vec!["main".into(), "b".into()];
+        let t = a.slots_copy_text();
+        assert!(!t.contains("09:00") && t.contains("Not synced yet"), "{t}");
+        // once B's window came back, the day is known
+        let d = a.now().date_naive();
+        a.cache.add_coverage("b", d, d + Duration::days(8));
+        assert!(a.slots_copy_text().contains("09:00"), "{}", a.slots_copy_text());
+    }
+
+    #[test]
+    fn tek2_three_workdays_check_the_dates_they_show() {
+        // known through Sun 27 Dec (window [.., 28 Dec))
+        let mut a = en(app_at("2026-12-21 08:00", 2, None));
+        a.cache.coverage.clear();
+        a.cache.add_coverage("main", NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(), NaiveDate::from_ymd_opt(2026, 12, 28).unwrap());
+        a.slot_week = true;
+        a.sel = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let t = a.slots_copy_text();
+        assert!(t.contains("09:00") && !t.contains("Not synced"), "Tue 22, Wed 23, Thu 24 are known: {t}");
+        // from Thu 24: Thu 24, Fri 25, Mon 28; Mon 28 was never synced
+        a.sel = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        assert!(a.slots_copy_text().contains("Not synced yet"), "{}", a.slots_copy_text());
+    }
+
+    #[test]
+    fn tek2_a_cache_from_before_2_0_5_proves_nothing() {
+        // 1.3 and 2.0.0 to 2.0.4 caches: a global pair or only sync times
+        let c: Cache = serde_json::from_str(r#"{"syncedAtUtc":"2026-12-16T07:58:00Z","fullSyncedAtUtc":"2026-12-16T07:58:00Z","covered":["2026-12-09","2027-01-20"],"calendars":[{"id":"main","name":"Calendar","isDefault":true}]}"#).unwrap();
+        let n = chrono::NaiveDateTime::parse_from_str("2026-12-16 08:00", "%Y-%m-%d %H:%M").unwrap();
+        let mut a = en(App::new(c, "test", Settings::default(), true));
+        a.now_override = Some(Local.from_local_datetime(&n).earliest().unwrap());
+        a.sel = n.date();
+        assert!(a.slots_copy_text().contains("Not synced yet"), "{}", a.slots_copy_text());
+    }
+
+    #[test]
+    fn tek2_copied_slots_carry_the_offset_of_their_own_dates() {
+        let mut a = en(app_at("2027-03-25 08:00", 2, None));
+        let d = NaiveDate::from_ymd_opt(2027, 3, 29).unwrap();
+        a.cache.add_coverage("main", d - Duration::days(7), d + Duration::days(7));
+        a.sel = d;
+        let off = Local.from_local_datetime(&d.and_hms_opt(12, 0, 0).unwrap()).earliest().unwrap().offset().local_minus_utc() / 60;
+        let want = if off == 0 { "GMT".to_string() } else { format!("UTC{}{:02}:{:02}", if off >= 0 { "+" } else { "-" }, off.abs() / 60, off.abs() % 60) };
+        let t = a.slots_copy_text();
+        assert!(t.contains(&format!("({want})")), "the heading uses the offset of 29 Mar, not of today: {t}");
     }
 
 }

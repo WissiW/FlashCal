@@ -1,5 +1,5 @@
 """Render FlashCal v1.3's own HTML UI (wwwroot) in headless Edge with the real cache, for a
-side-by-side with the Rust prototype. Read-only on the v1.3 folder and data; works on a copy.
+side-by-side with FlashCal 2. Read-only on the v1.3 folder and data; works on a copy.
 
 usage: python render_v13.py out.png --at "2026-12-16 14:22" [--theme dark|light] [--detail "title part"] [--slots] [--view agenda]
 """

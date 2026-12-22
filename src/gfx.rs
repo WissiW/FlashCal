@@ -64,6 +64,13 @@ pub struct WinTarget {
     pub h: u32,
 }
 
+/// Viewport top, viewport height and content scroll in whole pixels, as DirectComposition
+/// shows them: set_layers places the layers with these and the clicks are tested on them
+pub fn layer_px(dpi: f32, top: f32, vh: f32, scroll: f32) -> (f32, f32, f32) {
+    let k = dpi / 96.0;
+    ((top * k).round(), (vh * k).round(), (scroll * k).round())
+}
+
 impl Gfx {
     /// gpu=false: WARP (Direct3D software rasterizer, multithreaded). Lowest RAM on UMA ARM64
     /// laptops, where every GPU allocation counts as process private memory. DWM still composes
@@ -144,7 +151,6 @@ impl Gfx {
 
     pub fn bind_swap(&self, t: &WinTarget, dpi: f32) -> Result<()> {
         if self.bound.get() { unsafe { self.dc.SetDpi(dpi, dpi); } return Ok(()); }
-        self.bound.set(true);
         unsafe {
             let surface: IDXGISurface = t.swap.GetBuffer(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -156,6 +162,8 @@ impl Gfx {
             let bmp = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
             self.dc.SetTarget(&bmp);
             self.dc.SetDpi(dpi, dpi);
+            // bound only once the target is set: a failure above is tried again next frame
+            self.bound.set(true);
             Ok(())
         }
     }
@@ -208,7 +216,8 @@ impl Gfx {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
-            let bmp = self.dc.CreateBitmapFromDxgiSurface(&dxs, Some(&props))?;
+            // every exit after BeginDraw goes through EndDraw: the surface is never left open
+            let bmp = match self.dc.CreateBitmapFromDxgiSurface(&dxs, Some(&props)) { Ok(b) => b, Err(e) => { let _ = sf.EndDraw(); return Err(e); } };
             self.unbind();
             self.dc.SetTarget(&bmp);
             self.dc.SetDpi(dpi, dpi);
@@ -223,21 +232,23 @@ impl Gfx {
             self.dc.SetTransform(&Matrix3x2::identity());
             self.dc.PopAxisAlignedClip();
             let r = self.end();
-            let _ = sf.EndDraw();
+            let e = sf.EndDraw();
             self.unbind();
-            r
+            r.and(e)
         }
     }
 
     /// Place the content (viewport clip + scroll offset) and the scrollbar thumb, then commit.
+    /// The click targets use the same whole pixels (layer_px).
     /// Scrolling is just this call: DirectComposition moves pixels already drawn.
     pub fn set_layers(&self, t: &mut WinTarget, dpi: f32, top: f32, vh: f32, scroll: f32, thumb: Option<(f32, f32, f32, f32)>, thumb_color: Color) -> Result<()> {
         unsafe {
             let k = dpi / 96.0;
+            let (tp, hp, op) = layer_px(dpi, top, vh, scroll);
             t.vp.SetOffsetX2(0.0)?;
-            t.vp.SetOffsetY2((top * k).round())?;
-            t.vp.SetClip2(&rf(0.0, 0.0, t.w as f32, (vh * k).round()))?;
-            t.content.SetOffsetY2(-(scroll * k).round())?;
+            t.vp.SetOffsetY2(tp)?;
+            t.vp.SetClip2(&rf(0.0, 0.0, t.w as f32, hp))?;
+            t.content.SetOffsetY2(-op)?;
             match thumb {
                 Some((x, y, w, h)) => {
                     let (wp, hp) = ((w * k).round() as u32, (h * k).round() as u32);
@@ -257,11 +268,11 @@ impl Gfx {
         }
     }
 
-    pub fn hide_layers(&self, t: &mut WinTarget) {
+    pub fn hide_layers(&self, t: &mut WinTarget) -> Result<()> {
         unsafe {
-            let _ = t.vp.SetOffsetX2(-100000.0);
-            let _ = t.bar.SetOffsetX2(-100000.0);
-            let _ = t.dcomp.Commit();
+            t.vp.SetOffsetX2(-100000.0)?;
+            t.bar.SetOffsetX2(-100000.0)?;
+            t.dcomp.Commit()
         }
     }
 
