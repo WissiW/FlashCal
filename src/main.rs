@@ -3,6 +3,8 @@
 //!
 //! Modes:
 //!   FlashCalRs.exe                       tray flyout (Ctrl+Alt+C by default), live Work IQ MCP sync
+//!   FlashCalRs.exe --background          started hidden (start with Windows)
+//! Test modes, proof build only (cargo build --features proof), in a sandboxed LOCALAPPDATA:
 //!   FlashCalRs.exe --snapshot out.png    offscreen render to PNG (no window), options below
 //!   FlashCalRs.exe --bench out.json      real window placed off-screen, measures startup/RAM/frames
 //!   FlashCalRs.exe --sync-once out.json  headless Work IQ MCP sync into %LocalAppData%\FlashCal-Rust
@@ -22,7 +24,10 @@ mod mcp;
 mod model;
 mod net;
 mod palette;
+#[cfg(feature = "proof")]
 mod png;
+#[cfg(feature = "proof")]
+mod proof;
 mod svg;
 mod taskbar;
 mod tip;
@@ -131,28 +136,31 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
-struct Opts { backdrop: bool, recovery: Option<String>, switch: Option<String>, dry: bool, selftest: Option<String>, pop: Option<String>, lang: Option<String>, dump: Option<String>, layered_snap: bool, background: bool, cache: Option<String>, run_for: Option<u64>, gpu: bool, snapshot: Option<String>, bench: Option<String>, sync_once: Option<String>, theme: Option<String>, at: Option<String>, date: Option<String>, view: Option<String>, detail: Option<String>, slots: bool, search: Option<String>, solid: bool, scale: f32 }
+struct Opts { backdrop: bool, pop: Option<String>, lang: Option<String>, background: bool, run_for: Option<u64>, gpu: bool, theme: Option<String>, at: Option<String>, date: Option<String>, view: Option<String>, detail: Option<String>, slots: bool, search: Option<String>, solid: bool,
+    #[cfg(feature = "proof")] p: proof::ProofOpts }
+
+impl Opts {
+    /// a self-test or bench run (proof build): its own window class, no single-instance lock
+    fn proof_window(&self) -> bool {
+        #[cfg(feature = "proof")] { self.p.selftest.is_some() || self.p.bench.is_some() }
+        #[cfg(not(feature = "proof"))] { false }
+    }
+}
 
 fn opts() -> Opts {
     let a: Vec<String> = std::env::args().collect();
     let get = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1).cloned());
     Opts {
         background: a.iter().any(|x| x == "--background"),
-        layered_snap: a.iter().any(|x| x == "--layered"),
-        dump: get("--dump-layout"),
         pop: get("--pop"),
-        selftest: get("--selftest"),
-        switch: a.iter().find(|x| *x == "--takeover" || *x == "--handback").cloned(),
-        dry: a.iter().any(|x| x == "--dry-run"),
-        recovery: get("--test-recovery"),
         backdrop: a.iter().any(|x| x == "--backdrop"),
         lang: get("--lang"),
-        cache: get("--cache"),
         run_for: get("--run-offscreen").and_then(|v| v.parse().ok()),
         gpu: a.iter().any(|x| x == "--gpu") || std::env::var("FCR_GPU").is_ok(),
-        snapshot: get("--snapshot"), bench: get("--bench"), sync_once: get("--sync-once"), theme: get("--theme"), at: get("--at"),
+        theme: get("--theme"), at: get("--at"),
         date: get("--date"), view: get("--view"), detail: get("--detail"), slots: a.iter().any(|x| x == "--slots"), search: get("--search"),
-        solid: a.iter().any(|x| x == "--solid"), scale: get("--scale").and_then(|s| s.parse().ok()).unwrap_or(2.0),
+        solid: a.iter().any(|x| x == "--solid"),
+        #[cfg(feature = "proof")] p: proof::ProofOpts::parse(&a),
     }
 }
 
@@ -181,6 +189,7 @@ fn since_process_start_ms() -> f64 {
         ft_ms(GetSystemTimePreciseAsFileTime()) - ft_ms(c)
     }
 }
+#[cfg(feature = "proof")]
 fn proc_cpu_ms() -> f64 {
     unsafe {
         let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
@@ -228,89 +237,6 @@ fn apply_overrides(app: &mut App, o: &Opts) {
     }
     if let Some(l) = &o.lang { app.st.language = l.clone(); app.tr = i18n::tr(l); }
     if o.backdrop { app.st.backdrop = true; }
-}
-
-fn snapshot(path: &str, o: &Opts) {
-    let st = model::load_settings();
-    let (cache, src) = match &o.cache {
-        Some(p) => (std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<model::Cache>(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).ok()).unwrap_or_default(), "--cache"),
-        None => model::load_cache(),
-    };
-    let mut c = cache;
-    c.finalize();
-    // a fixture or a cache from before 2.0.5 has no known dates: a picture of a day (--at) is
-    // drawn as if its calendars had been synced around that day
-    if c.coverage.is_empty() {
-        let d = o.at.as_deref().and_then(|a| NaiveDateTime::parse_from_str(a, "%Y-%m-%d %H:%M").ok()).map(|n| n.date()).unwrap_or_else(|| Local::now().date_naive());
-        let ids: Vec<String> = c.calendars.iter().map(|x| x.id.clone()).chain(c.events.iter().filter_map(|e| e.calendar_id.clone())).collect();
-        for id in ids { c.add_coverage(&id, d - chrono::Duration::days(7), d + chrono::Duration::days(35)); }
-    }
-    let dark = resolve_dark(o.theme.as_deref().unwrap_or(&st.theme));
-    let mut app = App::new(c, src, st, dark);
-    app.no_anim = true;
-    app.mica = false;
-    apply_overrides(&mut app, o);
-    let g = Gfx::new(o.gpu).expect("gfx");
-    let (w, h) = ((app.w * o.scale) as u32, (app.h * o.scale) as u32);
-    let layered = o.layered_snap;
-    let px = g.render_offscreen(w, h, 96.0 * o.scale, &mut |g| {
-        let mut f = Frame::new((-1.0, -1.0));
-        if !layered { app.draw(g, &mut f); return; }
-        // same split as the live window: base layer, then the content surface placed by offset + clip
-        let (top, bottom, ch) = app.draw_base(g, &mut f);
-        g.clip(0.0, top, app.w, bottom - top);
-        let (s0, wh) = ui::App::content_window(ch, bottom - top, app.scroll, None);
-        unsafe { g.dc.SetTransform(&windows_numerics::Matrix3x2::translation(0.0, top - (app.scroll - s0))); }
-        let mut fc = Frame::new((-1.0, -1.0));
-        app.draw_content(g, &mut fc, s0, wh);
-        unsafe { g.dc.SetTransform(&windows_numerics::Matrix3x2::identity()); }
-        g.unclip();
-        if let Some((x, y, tw, th)) = ui::App::thumb(app.w, top, bottom - top, ch, app.scroll) { g.fill_rr(x, y, tw, th, 3.0, app.th().border_strong); }
-    }).expect("render");
-    png::write(path, w, h, &px).expect("png");
-}
-
-fn sync_once(path: &str) {
-    let st = model::load_settings();
-    let (mut cache, _) = model::load_cache();
-    cache.finalize();
-    let t0 = Instant::now();
-    let r = mcp::resolve_exe(&st).ok_or("workiq:not-found".to_string()).and_then(|exe| {
-        let t1 = Instant::now();
-        let mut m = mcp::Mcp::start(&exe)?;
-        let start_ms = t1.elapsed().as_millis();
-        let t2 = Instant::now();
-        let fast = mcp::sync(&mut m, &cache, &st, false)?;
-        let fast_ms = t2.elapsed().as_millis();
-        let t3 = Instant::now();
-        let mut full = mcp::sync(&mut m, &fast, &st, true)?;
-        let full_ms = t3.elapsed().as_millis();
-        let from_outlook = full.events.iter().filter(|e| e.join_url.is_some() && !e.join_found).count();
-        // links in locations and invitations, as the app does after a sync (FCR_LINKS_ALL=1:
-        // every hinted event of the 42 days, uncapped, to measure the feature)
-        let now = chrono::Utc::now().timestamp();
-        let mut map = links::load();
-        links::apply(&mut full, &map);
-        let all = std::env::var("FCR_LINKS_ALL").is_ok();
-        let hinted: Vec<String> = full.events.iter().filter(|e| (e.join_url.is_none() || e.join_found) && !e.is_cancelled && !e.calendar_id.as_deref().unwrap_or("").starts_with(ics::ID_PREFIX) && links::hinted(e)).map(|e| e.id.clone()).collect();
-        let ids: Vec<String> = if all { full.events.iter().filter(|e| links::needs_body(e)).map(|e| e.id.clone()).collect() } else { links::due(&full, &map, now) };
-        let t4 = Instant::now();
-        let res = links::lookup(&mut m, &ids, &full, &mut map, now, &mut || false);
-        let links_ms = t4.elapsed().as_millis();
-        links::apply(&mut full, &map);
-        full.finalize();
-        links::save(&mut map, &full, now);
-        model::save_cache(&full).map_err(|e| e.to_string())?;
-        let hev: Vec<&model::Event> = full.events.iter().filter(|e| hinted.contains(&e.id)).collect();
-        Ok(serde_json::json!({"ok": true, "mcpStartMs": start_ms, "fastSyncMs": fast_ms, "fullSyncMs": full_ms, "events": full.events.len(), "calendars": full.calendars.len(), "categories": full.categories.len(),
-            "withJoin": full.events.iter().filter(|e| e.join_url.is_some()).count(), "withJoinFromOutlook": from_outlook, "withCategory": full.events.iter().filter(|e| !e.categories.is_empty()).count(),
-            "linksAll": all, "invitationsRead": res.len(), "invitationLinksFound": res.iter().filter(|x| x.1.is_some()).count(), "linksMs": links_ms,
-            "hintedWithoutOutlookLink": hev.len(), "hintedWithJoinNow": hev.iter().filter(|e| e.join_url.is_some()).count(),
-            "hintedWithChatNow": hev.iter().filter(|e| e.join_url.as_deref().and_then(ics::teams_chat_link).is_some()).count(),
-            "hintedJoinByHost": hev.iter().filter_map(|e| e.join_url.as_deref().and_then(ics::parse_url).map(|u| u.host)).fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, h| { *m.entry(h).or_default() += 1; m })}))
-    });
-    let out = match r { Ok(v) => v, Err(e) => serde_json::json!({"ok": false, "error": e, "ms": t0.elapsed().as_millis()}) };
-    let _ = std::fs::write(path, serde_json::to_vec_pretty(&out).unwrap());
 }
 
 fn load_tray_icon() -> Option<HICON> {
@@ -710,6 +636,7 @@ fn show(w: &mut Win, app: &mut App, activate: bool, offscreen: bool) {
         if activate { let _ = SetForegroundWindow(w.hwnd); }
     }
     w.visible = true;
+    mcp::UI_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 /// A launch that lands right after a click-away hide is the same click (no bounce)
 fn show_is_bounce(w: &Win, from_click: bool) -> bool { !w.visible && from_click && w.deact_hide.map(|t| t.elapsed().as_millis() < 600).unwrap_or(false) }
@@ -717,6 +644,7 @@ fn show_is_bounce(w: &Win, from_click: bool) -> bool { !w.visible && from_click 
 fn hide(w: &mut Win) {
     unsafe { let _ = ShowWindow(w.hwnd, SW_HIDE); }
     w.visible = false;
+    mcp::UI_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
     w.hidden_at = Instant::now();
     w.hidden_wall = Some(Local::now());
 }
@@ -729,31 +657,46 @@ fn hide_and_trim(w: &mut Win) {
 }
 const RELEASE_AFTER_S: u64 = 60;
 
-/// window class other processes look for (second launch, takeover); sandboxed runs get their own
+/// window class other processes look for (second launch, quit); sandboxed runs get their own
 fn tray_class() -> String { match notify::sandbox() { Some(n) => format!("FlashCalRsSandbox_{n}"), None => "FlashCalRsFlyout".into() } }
 /// NUL-terminated UTF-16 for Win32 string arguments (gfx::wide has no terminator)
 fn wz(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 
 fn main() {
     let o = opts();
-    // diagnostic modes read the settings but never write them (a first-run import included)
-    if o.selftest.is_some() || o.bench.is_some() || o.snapshot.is_some() || o.dump.is_some() { model::NO_SAVE.store(true, std::sync::atomic::Ordering::SeqCst); }
-    if let Some(out) = o.dump.clone() { dump_layout(&o, &out); return; }
-    { let a: Vec<String> = std::env::args().collect(); if let Some(i) = a.iter().position(|x| x == "--ics-dump") { ics_dump(&a[i + 1..]); return; }
-      if let Some(i) = a.iter().position(|x| x == "--ics-probe") { ics_probe(&a[i + 1], &a[i + 2]); return; } }
+    #[cfg(feature = "proof")]
+    {
+        // diagnostic modes read the settings but never write them (a first-run import included)
+        let p = &o.p;
+        if p.selftest.is_some() || p.bench.is_some() || p.snapshot.is_some() || p.dump.is_some() { model::NO_SAVE.store(true, std::sync::atomic::Ordering::SeqCst); }
+        // and they run in a sandboxed data folder only (they leave test files where they run)
+        let writes = p.selftest.is_some() || p.bench.is_some() || p.snapshot.is_some() || p.sync_once.is_some() || p.recovery.is_some();
+        if writes && !proof::sandboxed(std::env::var_os("LOCALAPPDATA").as_deref().map(std::path::Path::new), proof::known_local().as_deref()) {
+            // nothing written, not even the log: the data folder is the user's
+            eprintln!("refused: point LOCALAPPDATA at a sandbox folder first");
+            std::process::exit(3);
+        }
+        if let Some(out) = p.dump.clone() { proof::dump_layout(&o, &out); return; }
+        let a: Vec<String> = std::env::args().collect();
+        if let Some(i) = a.iter().position(|x| x == "--ics-dump") { proof::ics_dump(&a[i + 1..]); return; }
+        if let Some(i) = a.iter().position(|x| x == "--ics-probe") { proof::ics_probe(&a[i + 1], &a[i + 2]); return; }
+    }
     // the UI thread's apartment, explicit and held for the whole run: toasts (WinRT), WIC and
     // shell links all run on it
     let _com = util::Com::sta();
-    if let Some(sw) = o.switch.clone() { switch(&sw == "--takeover", o.dry); return; }
-    if let Some(out) = o.recovery.clone() { test_recovery(&out); return; }
+    #[cfg(feature = "proof")]
+    if let Some(out) = o.p.recovery.clone() { proof::test_recovery(&out); return; }
     unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
-    if let Some(p) = o.snapshot.clone() { snapshot(&p, &o); return; }
-    if let Some(p) = o.sync_once.clone() { sync_once(&p); return; }
-    let bench = o.bench.clone();
+    #[cfg(feature = "proof")]
+    {
+        if let Some(p) = o.p.snapshot.clone() { proof::snapshot(&p, &o); return; }
+        if let Some(p) = o.p.sync_once.clone() { proof::sync_once(&p); return; }
+    }
+    #[cfg(feature = "proof")]
     let t_main = since_process_start_ms();
     // single instance (normal mode): a second launch just opens the running flyout
-    let _instance = if bench.is_none() && o.run_for.is_none() && o.selftest.is_none() {
-        // v1.3's mutex name: 1.3 and 2.0 never run together (the zip-over upgrade, a handback)
+    let _instance = if !o.proof_window() && o.run_for.is_none() {
+        // v1.3's mutex name: 1.3 and 2.0 never run together (the zip-over upgrade, a rollback)
         let mx = wz(&format!("Local\\FlashCal_SingleInstance_v1{}", notify::sandbox().map(|n| format!("_sandbox_{n}")).unwrap_or_default()));
         let h = unsafe { CreateMutexW(None, true, PCWSTR(mx.as_ptr())) };
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -785,7 +728,7 @@ fn main() {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         // only the real tray instance owns the class other processes look for (show, quit):
-        // benches and self-tests use their own, so a takeover never talks to a test window
+        // benches and self-tests use their own, so a second launch never talks to a test window
         let cls_w = wz(&if _instance.is_some() { tray_class() } else { "FlashCalRsOffscreen".to_string() });
         let cls = PCWSTR(cls_w.as_ptr());
         let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: cls, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
@@ -815,14 +758,17 @@ fn main() {
         app.has_workiq = mcp::resolve_exe(&st).is_some();
         apply_overrides(&mut app, &o);
 
-        if let Some(out) = o.selftest.clone() {
-            win.dpi = dpi;
-            run_selftest(&mut win, &mut app, &out);
-            return;
-        }
-        if let Some(out) = bench {
-            run_bench(&mut win, &mut app, &out, t_main, t_data, t_gfx);
-            return;
+        #[cfg(feature = "proof")]
+        {
+            if let Some(out) = o.p.selftest.clone() {
+                win.dpi = dpi;
+                proof::run_selftest(&mut win, &mut app, &out);
+                return;
+            }
+            if let Some(out) = o.p.bench.clone() {
+                proof::run_bench(&mut win, &mut app, &out, t_main, t_data, t_gfx);
+                return;
+            }
         }
 
         // --run-offscreen N: the full app loop (sync worker included) in an off-screen window,
@@ -1673,200 +1619,6 @@ fn check_reminders(app: &App, notified: &mut std::collections::HashSet<String>, 
     if notified.len() > 400 { notified.clear(); }
 }
 
-/// Real window, real swap chain, placed off-screen and shown without activation (no focus
-/// taken, nothing appears on the user's screen). Measures what the user would feel.
-fn run_bench(win: &mut Win, app: &mut App, out: &str, t_main: f64, t_data: f64, t_gfx: f64) {
-    let pump = |ms: u128| {
-        let t = Instant::now();
-        let mut msg = MSG::default();
-        while t.elapsed().as_millis() < ms {
-            unsafe { while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); } }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        QUEUE.with(|q| q.borrow_mut().clear());
-    };
-    show(win, app, false, true);
-    unsafe { let _ = DwmFlush(); }
-    let t_first = since_process_start_ms();
-    // the renderer actually created (a GPU request can fall back to WARP)
-    let renderer = win.gpu.as_ref().map(|g| if g.g.warp { "warp" } else { "gpu" }).unwrap_or("none");
-    let (priv_first, ws_first) = mem_mb();
-    pump(2000);
-    let (priv_idle, ws_idle) = mem_mb();
-    // hide/show toggles right after use (warm)
-    let mut toggles = vec![];
-    for _ in 0..15 {
-        hide(win);
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        let t = Instant::now();
-        show(win, app, false, true);
-        unsafe { let _ = DwmFlush(); }
-        toggles.push(t.elapsed().as_secs_f64() * 1000.0);
-    }
-    // smooth scroll: 240 frames, CPU of the whole process (all threads) per frame
-    let scroll_run = |win: &mut Win, app: &mut App| -> (f64, f64, f64) {
-        let mut cpu = vec![];
-        let cpu0 = proc_cpu_ms();
-        let t = Instant::now();
-        for i in 0..240 {
-            if std::env::var("FCR_BENCH_STATIC").is_err() { app.scroll_target = if (i / 60) % 2 == 0 { 900.0 } else { 300.0 }; }
-            win.mouse = (200.0, 400.0);
-            cpu.push(render(win, app));
-        }
-        let s = t.elapsed().as_secs_f64();
-        cpu.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        ((proc_cpu_ms() - cpu0) / 240.0, 240.0 / s, cpu[120])
-    };
-    win.layered = false;
-    let (imm_cpu, imm_fps, imm_med) = scroll_run(win, app);
-    win.layered = true;
-    let (lay_cpu, lay_fps, lay_med) = scroll_run(win, app);
-    // detail sheet frames
-    let first_ev = app.vis.iter().copied().find(|&i| layout::on_date(&app.cache.events[i], app.sel)).or(app.vis.first().copied());
-    app.detail = first_ev;
-    app.detail_t0 = Instant::now();
-    let t_sheet = Instant::now();
-    let mut sheet_frames = 0;
-    while t_sheet.elapsed().as_millis() < 250 { render(win, app); sheet_frames += 1; }
-    app.detail = None;
-    render(win, app);
-    let (priv_after, ws_after) = mem_mb();
-    // hidden, warm (surfaces dropped, device kept)
-    hide_and_trim(win);
-    pump(3000);
-    let (priv_hidden, _) = mem_mb();
-    let mut warm_opens = vec![];
-    for _ in 0..8 {
-        let t = Instant::now();
-        show(win, app, false, true);
-        unsafe { let _ = DwmFlush(); }
-        warm_opens.push(t.elapsed().as_secs_f64() * 1000.0);
-        hide_and_trim(win);
-        std::thread::sleep(std::time::Duration::from_millis(60));
-    }
-    // hidden long (graphics released after 60 s in the real app)
-    win.release_gpu();
-    pump(3000);
-    let (priv_released, ws_released) = mem_mb();
-    let mut cold_opens = vec![];
-    for _ in 0..6 {
-        let t = Instant::now();
-        show(win, app, false, true);
-        unsafe { let _ = DwmFlush(); }
-        cold_opens.push(t.elapsed().as_secs_f64() * 1000.0);
-        hide(win);
-        win.release_gpu();
-        std::thread::sleep(std::time::Duration::from_millis(80));
-    }
-    pump(3000);
-    let (priv_cycles, _) = mem_mb();
-    let r1 = |x: f64| (x * 10.0).round() / 10.0;
-    let r2 = |x: f64| (x * 100.0).round() / 100.0;
-    let med = |v: &Vec<f64>| { let mut v = v.clone(); v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
-    let exe_mb = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len() as f64 / 1048576.0).unwrap_or(0.0);
-    let res = serde_json::json!({
-        "exeMB": r2(exe_mb),
-        "renderer": renderer,
-        "dpi": win.dpi,
-        "events": app.cache.events.len(),
-        "dataSource": app.source,
-        "msToMain": r1(t_main),
-        "msToGpuReady": r1(t_gfx),
-        "msToDataLoaded": r1(t_data),
-        "msToFirstFrameComposited": r1(t_first),
-        "privateMB_firstFrame": r1(priv_first),
-        "privateMB_idle2s": r1(priv_idle),
-        "privateMB_afterScrollAndSheet": r1(priv_after),
-        "privateMB_hiddenWarm": r1(priv_hidden),
-        "privateMB_hiddenReleased": r1(priv_released),
-        "privateMB_releasedAfter6OpenCycles": r1(priv_cycles),
-        "workingSetMB_firstFrame": r1(ws_first),
-        "workingSetMB_idle2s": r1(ws_idle),
-        "workingSetMB_after": r1(ws_after),
-        "workingSetMB_hiddenReleased": r1(ws_released),
-        "toggleShowMs_median": r1(med(&toggles)),
-        "openFromHiddenWarmMs_median": r1(med(&warm_opens)),
-        "openFromReleasedMs_median": r1(med(&cold_opens)),
-        "openFromReleasedMs_all": cold_opens.iter().map(|x| r1(*x)).collect::<Vec<_>>(),
-        "scroll_immediate_cpuMsPerFrame_allThreads": r2(imm_cpu),
-        "scroll_immediate_fps": r1(imm_fps),
-        "scroll_immediate_renderMs_median": r2(imm_med),
-        "scroll_layered_cpuMsPerFrame_allThreads": r2(lay_cpu),
-        "scroll_layered_fps": r1(lay_fps),
-        "scroll_layered_renderMs_median": r2(lay_med),
-        "sheetAnimFramesIn250ms": sheet_frames,
-    });
-    let _ = std::fs::write(out, serde_json::to_vec_pretty(&res).unwrap());
-    unsafe { let _ = DestroyWindow(win.hwnd); }
-}
-
-/// Parity data for scripts/parity.mjs: the same computations as layout.js (lanes, next
-/// meeting, free slots) over every day of the cache, written as JSON.
-fn dump_layout(o: &Opts, out: &str) {
-    use chrono::{Duration, TimeZone};
-    let st = model::load_settings();
-    let mut c = match &o.cache {
-        Some(p) => std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<model::Cache>(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).ok()).unwrap_or_default(),
-        None => model::load_cache().0,
-    };
-    c.finalize();
-    let vis = layout::visible(&c.events, &st);
-    let first = c.events.iter().filter(|e| !e.is_all_day).map(|e| e.s).min().unwrap_or(0);
-    let last = c.events.iter().filter(|e| !e.is_all_day).map(|e| e.e).max().unwrap_or(0);
-    let d0 = Local.timestamp_opt(first, 0).unwrap().date_naive() - Duration::days(1);
-    let d1 = Local.timestamp_opt(last, 0).unwrap().date_naive() + Duration::days(1);
-    let mut days = vec![];
-    let mut d = d0;
-    while d <= d1 {
-        let (all_day, placed) = layout::day_layout(&c.events, &vis, d);
-        let mut nexts = vec![];
-        for &(h, m) in &[(7u32, 58u32), (9, 0), (9, 50), (11, 53), (12, 59), (14, 22), (16, 40), (18, 5)] {
-            let now = Local.from_local_datetime(&d.and_hms_opt(h, m, 0).unwrap()).earliest().unwrap();
-            let n = layout::next_meeting(&c.events, &vis, now.timestamp());
-            nexts.push(serde_json::json!({ "at": format!("{:02}:{:02}", h, m), "id": n.as_ref().map(|n| c.events[n.idx].id.clone()), "live": n.as_ref().map(|n| n.live), "mins": n.as_ref().map(|n| n.mins) }));
-        }
-        let mut slots = vec![];
-        for &(h, m) in &[(8u32, 0u32), (13, 7), (19, 0)] {
-            let now = Local.from_local_datetime(&d.and_hms_opt(h, m, 0).unwrap()).earliest().unwrap();
-            for lang in ["fr", "en"] {
-                let tr = i18n::tr(lang);
-                for week in [false, true] {
-                    let (n, text) = layout::free_slots(&c.events, &st, d, week, now, &tr);
-                    slots.push(serde_json::json!({ "at": format!("{:02}:{:02}", h, m), "lang": lang, "mode": if week { "week" } else { "day" }, "count": n, "text": text }));
-                }
-            }
-        }
-        let agenda: Vec<serde_json::Value> = layout::agenda(&c.events, &vis, d).iter().map(|(gd, ids)| serde_json::json!({ "date": gd.format("%Y-%m-%d").to_string(), "ids": ids.iter().map(|&i| c.events[i].id.clone()).collect::<Vec<_>>() })).collect();
-        let mut dates = serde_json::Map::new();
-        for lang in i18n::LANGS {
-            let tr = i18n::tr(lang);
-            dates.insert(lang.to_string(), serde_json::json!([tr.date_long(d), tr.date_agenda(d), tr.date_search(d), tr.date_detail(d), tr.month_year(d), tr.date_short(d)]));
-        }
-        days.push(serde_json::json!({
-            "agenda": agenda,
-            "dates": dates,
-            "date": d.format("%Y-%m-%d").to_string(),
-            "allDay": all_day.iter().map(|&i| c.events[i].id.clone()).collect::<Vec<_>>(),
-            "placed": placed.iter().map(|p| serde_json::json!({ "id": c.events[p.idx].id, "top": p.top, "height": p.height, "lane": p.lane, "lanes": p.lanes, "span": p.span })).collect::<Vec<_>>(),
-            "next": nexts,
-            "slots": slots,
-        }));
-        d += Duration::days(1);
-    }
-    let searches: Vec<serde_json::Value> = ["copilot", "teams", "a", "dé", "zzzz", "@"].iter().map(|q| serde_json::json!({ "q": q, "groups": layout::search(&c.events, &vis, q).iter().map(|(gd, ids)| serde_json::json!({ "date": gd.format("%Y-%m-%d").to_string(), "ids": ids.iter().map(|&i| c.events[i].id.clone()).collect::<Vec<_>>() })).collect::<Vec<_>>() })).collect();
-    let mut titles: Vec<String> = c.events.iter().map(|e| e.title.clone()).collect();
-    titles.extend(["bank holiday", "Bank Holiday", "Été", "ete", "Ete", "é", "e", "10:00 sync", "9 sync", "[Hold]", "(Hold)", "_x", "-x", "Zoë", "zoe", "Å", "a b", "ab", "a-b", "🎄 tree", "tree 🎄"].iter().map(|s| s.to_string()));
-    titles.sort_by(|a, b| layout::locale_cmp(a, b));
-    titles.dedup();
-    let res = serde_json::json!({
-        "titlesSorted": titles,
-        "searches": searches,
-        "state": { "enabledCalendarIds": st.enabled_calendar_ids, "showDeclined": st.show_declined, "workdayStartHour": st.workday_start_hour, "workdayEndHour": st.workday_end_hour, "minFreeSlotMinutes": st.min_free_slot_minutes },
-        "days": days,
-    });
-    let _ = std::fs::write(out, serde_json::to_vec_pretty(&res).unwrap());
-}
-
 /// characters a field takes (typing and pasting alike)
 fn field_cap(f: ui::Field) -> usize { if f == ui::Field::IcsUrl { 4096 } else { 160 } }
 
@@ -1967,673 +1719,11 @@ fn paste_text(hwnd: HWND) -> Option<String> {
     }
 }
 
-/// Scripted use of every screen in the real off-screen window: all days of two weeks, every
-/// event sheet, every popover and menu, the five languages, both themes, the create form,
-/// hover sweeps and scrolling, five times over, with private memory after each round.
-/// Nothing is sent: the worker channel goes nowhere; settings are restored at the end.
-fn run_selftest(win: &mut Win, app: &mut App, out: &str) {
-    use chrono::Duration as D;
-    model::NO_SAVE.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
-    let mut renders = 0u64;
-    let mut acts = 0u64;
-    let mut empty_hit_frames = 0u64;
-    let mut checks: Vec<(String, bool)> = vec![];
-    let frame = |win: &mut Win, app: &mut App, n: usize, renders: &mut u64, empty: &mut u64| {
-        for _ in 0..n {
-            render(win, app);
-            *renders += 1;
-            if win.hits.is_empty() { *empty += 1; }
-        }
-    };
-    show(win, app, false, true);
-    let t0 = Instant::now();
-    let today = app.now().date_naive();
-    let mut mem_rounds = vec![];
-    let rounds: usize = std::env::var("FCR_ST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
-    let skip = std::env::var("FCR_ST_SKIP").unwrap_or_default();
-    let on = |k: &str| !skip.split(',').any(|x| x == k);
-    for round in 0..rounds {
-        // days, sheets, hover sweep, scroll
-        for k in if on("days") { -3..11 } else { 0..0 } {
-            let d = today + D::days(k);
-            handle(Act::SelectDay(d), app, win, &tx); acts += 1;
-            frame(win, app, 2, &mut renders, &mut empty_hit_frames);
-            let ids: Vec<usize> = app.vis.iter().copied().filter(|&i| layout::on_date(&app.cache.events[i], d)).collect();
-            for i in ids {
-                handle(Act::Open(app.ek(i)), app, win, &tx); acts += 1;
-                frame(win, app, 3, &mut renders, &mut empty_hit_frames);
-                handle(Act::CloseOverlay, app, win, &tx); acts += 1;
-            }
-            for yy in (0..760).step_by(24) { win.mouse = (180.0, yy as f32); frame(win, app, 1, &mut renders, &mut empty_hit_frames); }
-            win.mouse = (-1.0, -1.0);
-            for s in [0.0, 600.0, 1200.0, 300.0] { app.scroll_target = s; frame(win, app, 6, &mut renders, &mut empty_hit_frames); }
-        }
-        // views and search
-        if on("views") { for a in [Act::ViewAgenda, Act::ViewDay, Act::WeekNext, Act::WeekPrev, Act::Today] { handle(a, app, win, &tx); acts += 1; frame(win, app, 2, &mut renders, &mut empty_hit_frames); } }
-        let qs: &[&str] = if std::env::var("FCR_ST_ASCII").is_ok() { &["copilot", "a", "zzzz", ""] } else { &["copilot", "a", "🎄", "שלום", "zzzz", ""] };
-        for q in qs.iter().copied().filter(|_| on("queries")) { app.query = q.into(); frame(win, app, 2, &mut renders, &mut empty_hit_frames); }
-        // popovers, menus, every setting (restored below)
-        let cal1 = app.cache.calendars.get(1).map(|c| c.id.clone()).unwrap_or_default();
-        if on("pops") { for a in [Act::FreeSlots, Act::SlotWeek, Act::WorkStart, Act::WorkEnd, Act::SlotDay, Act::CloseOverlay,
-                  Act::Calendars, Act::ToggleCal(cal1.clone()), Act::ToggleCal(cal1.clone()), Act::ToggleDeclined, Act::ToggleDeclined, Act::CloseOverlay,
-                  Act::Settings, Act::SetTheme(2), Act::SetTheme(1), Act::OpenMenu(1), Act::OpenMenu(2), Act::SetReminder(15), Act::SetReminder(0), Act::CaptureHotkey, Act::CloseOverlay,
-                  Act::DatePicker, Act::MonthNext, Act::MonthNext, Act::MonthPrev, Act::PickDate(today), Act::DatePicker, Act::CloseOverlay,
-                  Act::ToggleBackdrop, Act::ViewAgenda, Act::ViewDay, Act::SetTheme(2), Act::SetTheme(1), Act::ToggleBackdrop] {
-            handle(a, app, win, &tx); acts += 1;
-            app.pop_t0 = Instant::now() - std::time::Duration::from_millis(500);
-            frame(win, app, 2, &mut renders, &mut empty_hit_frames);
-        } }
-        for li in if on("langs") { 0..5 } else { 0..0 } {
-            handle(Act::SetLang(li), app, win, &tx); acts += 1;
-            for v in [Act::ViewDay, Act::ViewAgenda, Act::Settings, Act::CloseOverlay, Act::ViewDay] { handle(v, app, win, &tx); frame(win, app, 2, &mut renders, &mut empty_hit_frames); }
-        }
-        handle(Act::SetLang(0), app, win, &tx);
-        // create form: typing, durations, all day, invalid range, valid submit (goes nowhere)
-        if on("create") {
-        handle(Act::Add, app, win, &tx); acts += 1;
-        app.form.title = "Test FlashCal natif é 🎄".into();
-        app.form.attendees = "a@b.c; d@e.f".into();
-        app.form.location = "Dublin".into();
-        for a in [Act::Dur(60), Act::ToggleAllDay, Act::ToggleAllDay, Act::ToggleTeams, Act::ToggleTeams, Act::CreateDate, Act::MonthNext, Act::PickDate(today + D::days(1))] {
-            handle(a, app, win, &tx); acts += 1; frame(win, app, 2, &mut renders, &mut empty_hit_frames);
-        }
-        app.form.start = "15:00".into(); app.form.end = "14:00".into();
-        handle(Act::Create, app, win, &tx); acts += 1;
-        if round == 0 { checks.push(("create: end before start is refused".into(), app.form.error.is_some() && !app.form.busy)); }
-        app.form.end = "16:30".into();
-        handle(Act::Create, app, win, &tx); acts += 1;
-        if round == 0 { checks.push(("create: valid form is sent to the worker".into(), app.form.busy && app.form.error.is_none())); }
-        frame(win, app, 3, &mut renders, &mut empty_hit_frames);
-        app.form.busy = false;
-        handle(Act::CloseOverlay, app, win, &tx);
-        frame(win, app, 2, &mut renders, &mut empty_hit_frames);
-        }
-        // hide / show like the hotkey, and a full release
-        hide_and_trim(win); show(win, app, false, true); frame(win, app, 2, &mut renders, &mut empty_hit_frames);
-        if round == 2 { hide(win); win.release_gpu(); show(win, app, false, true); frame(win, app, 2, &mut renders, &mut empty_hit_frames); }
-        // FCR_ST_LEAK_KB: leaks that much per round, to prove the drift check goes red on a leak
-        if let Some(kb) = std::env::var("FCR_ST_LEAK_KB").ok().and_then(|v| v.parse::<usize>().ok()) { std::mem::forget(vec![1u8; kb * 1024]); }
-        // the sheets sent link requests to this (absent) worker: drop them like a worker would
-        let _ = rx.try_iter().count();
-        mem_rounds.push((mem_mb().0 * 10.0).round() / 10.0);
-    }
-    // invariants
-    checks.push(("every frame produced clickable areas".into(), empty_hit_frames == 0));
-    let first = app.cache.events.iter().position(|e| !e.is_all_day);
-    if let Some(i) = first { handle(Act::Open(app.ek(i)), app, win, &tx); frame(win, app, 2, &mut renders, &mut empty_hit_frames); checks.push(("detail sheet exposes its close button".into(), win.hits.iter().any(|(_, a)| matches!(a, Act::CloseOverlay)))); handle(Act::CloseOverlay, app, win, &tx); }
-    // 2.0.3: the sheet of an event without a link asks the worker for its invitation link and
-    // shows "looking for the link" until the answer; the answer puts the Join button there
-    if let Some(i) = app.cache.events.iter().position(|e| e.join_url.is_none() && !e.id.is_empty() && !e.is_cancelled && !e.calendar_id.as_deref().unwrap_or("").starts_with(ics::ID_PREFIX)) {
-        let _ = rx.try_iter().count();
-        let had = app.has_workiq;
-        app.has_workiq = true;
-        handle(Act::Open(app.ek(i)), app, win, &tx);
-        let id = app.cache.events[i].id.clone();
-        let asked = rx.try_iter().any(|c| matches!(c, mcp::Cmd::FindLink(ref x) if *x == id));
-        frame(win, app, 2, &mut renders, &mut empty_hit_frames);
-        // the sheet's own buttons only (the banner may show Join for a live meeting)
-        let key = app.ek(i);
-        let no_join = !win.hits.iter().any(|(_, a)| matches!(a, Act::Join(k) if *k == key));
-        checks.push(("sheet without a link asks the worker for the invitation link".into(), asked && app.link_pending.as_deref() == Some(id.as_str()) && no_join));
-        let saved = app.cache.events[i].clone();
-        links::apply_one(&mut app.cache.events[i], Some("https://teams.microsoft.com/meet/2941234567890?p=AbCdEf123XyZ"));
-        app.link_pending = None;
-        frame(win, app, 2, &mut renders, &mut empty_hit_frames);
-        let join = win.hits.iter().any(|(_, a)| matches!(a, Act::Join(k) if *k == key));
-        let chat = win.hits.iter().any(|(_, a)| matches!(a, Act::Chat(k) if *k == key));
-        checks.push(("a link found in the invitation shows Join, and no Chat without a thread id".into(), join && !chat));
-        app.cache.events[i] = saved;
-        app.has_workiq = had;
-        handle(Act::CloseOverlay, app, win, &tx);
-    }
-    checks.push(("hotkey parser: Ctrl+Alt+C".into(), parse_hotkey("Ctrl+Alt+C") == Some((MOD_NOREPEAT | MOD_CONTROL | MOD_ALT, 'C' as u32))));
-    checks.push(("time parser: 9, 930, 09:30, 2359, 2400".into(), parse_hm("9") == Some(540) && parse_hm("930") == Some(570) && parse_hm("09:30") == Some(570) && parse_hm("2359") == Some(1439) && parse_hm("2400").is_none()));
-    checks.push(("month arithmetic across years".into(), add_months(chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(), 1) == chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() && add_months(chrono::NaiveDate::from_ymd_opt(2027, 1, 5).unwrap(), -1) == chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()));
-    // visible-state drift (Direct2D/WARP caches live with the device) must stay small; the real
-    // proof that nothing leaks is the release below, after thousands of frames. The WARP and
-    // DirectWrite caches warm up for 7 to 18 rounds depending on the run (measured: every run
-    // plateaus at 60-72 MB, 40 rounds included, and the released memory stays at 9-15 MB whatever
-    // is skipped), and one sample swings by +-4 MB, so the drift is the least-squares slope of the
-    // second half of the run, not two end points
-    let n = mem_rounds.len();
-    let drift = {
-        let from = n / 2;
-        let ys = &mem_rounds[from.min(n)..];
-        let m = ys.len() as f64;
-        if m < 3.0 { 0.0 } else {
-            let xm = (m - 1.0) / 2.0;
-            let ym = ys.iter().sum::<f64>() / m;
-            let (mut sxy, mut sxx) = (0.0, 0.0);
-            for (i, y) in ys.iter().enumerate() { let dx = i as f64 - xm; sxy += dx * (y - ym); sxx += dx * dx; }
-            sxy / sxx
-        }
-    };
-    // an x64 build run on an ARM64 PC: the x64 emulator keeps its translated code (and WARP's
-    // x64 JIT output) in private memory, so the native thresholds do not apply; the values are
-    // recorded and the bench floor (clear-only) shows the emulator's own share
-    let emu = emulated();
-    let tag = if emu { " [x64 emulated on ARM64: recorded, not judged]" } else { "" };
-    // The same build measured 0.12 to 0.64 MB per round over six 40-round runs (WARP cache warm-up
-    // sometimes runs past the midpoint), so 0.4 was a coin toss. A real leak is caught by the
-    // release check below (it keeps everything the process leaked): with FCR_ST_LEAK_KB=600 over
-    // 40 rounds it reads 35.2 MB (red) and this slope 1.04 (red at the 1.0 bar).
-    checks.push((format!("drift while visible, second half of the run < 1.0 MB per round ({:.2}, {n} rounds){tag}", drift), drift < 1.0 || emu));
-    hide_and_trim(win);
-    let t = Instant::now();
-    let mut msg = MSG::default();
-    while t.elapsed().as_millis() < 2000 { unsafe { while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); } } std::thread::sleep(std::time::Duration::from_millis(20)); }
-    let after_hide = (mem_mb().0 * 10.0).round() / 10.0;
-    win.release_gpu();
-    let t = Instant::now();
-    while t.elapsed().as_millis() < 3000 { unsafe { while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); } } std::thread::sleep(std::time::Duration::from_millis(20)); }
-    let after_release = (mem_mb().0 * 10.0).round() / 10.0;
-    checks.push((format!("memory returns after release (< 20 MB, nothing leaked){tag}"), after_release < 20.0 || emu));
-    // Hidden but not yet released (WARP device and its caches still alive): the same build reads
-    // 42 to 54 MB from run to run (17 Dec, four 40-round runs of the previous commit and this
-    // one), against 70 to 80 MB visible. 45 sat on that noise; the leak verdict is the release.
-    checks.push((format!("memory after hide (< 60 MB){tag}"), after_hide < 60.0 || emu));
-    let before_toast = mem_mb().0;
-    let toast_check = notify::check();
-    model::log(&format!("[selftest] toast check: {toast_check:?}"));
-    checks.push(("toast XML and notifier build (nothing shown)".into(), toast_check.is_ok()));
-    let toast_cost = ((mem_mb().0 - before_toast) * 10.0).round() / 10.0;
-    let ok = checks.iter().all(|c| c.1);
-    let res = serde_json::json!({
-        "ok": ok,
-        "emulatedX64OnArm64": emu,
-        "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-        "renders": renders,
-        "actions": acts,
-        "privateMB_afterEachRound": mem_rounds,
-        "privateMB_afterHide": after_hide,
-        "privateMB_afterRelease": after_release,
-        "privateMB_costOfToastStack": toast_cost,
-        "checks": checks.iter().map(|(k, v)| serde_json::json!({ "check": k, "pass": v })).collect::<Vec<_>>(),
-    });
-    let _ = std::fs::write(out, serde_json::to_vec_pretty(&res).unwrap());
-    unsafe { let _ = DestroyWindow(win.hwnd); }
-}
-
-/// Give freed heap pages back to Windows (WARP and Direct2D free a lot when the device goes)
-/// true for an x64 build running under the x64 emulator of an ARM64 PC
-fn emulated() -> bool {
-    if !cfg!(target_arch = "x86_64") { return false; }
-    let (mut pm, mut nm) = (windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE::default(), windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE::default());
-    unsafe { IsWow64Process2(GetCurrentProcess(), &mut pm, Some(&mut nm)).is_ok() && nm == windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64 }
-}
-
 /// Compacts the process's default heap only: the other heaps belong to WARP, UI Automation or
 /// the system and can be destroyed on another thread between enumeration and use
 fn compact_heaps() {
     use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
     unsafe { if let Ok(h) = GetProcessHeap() { let _ = HeapCompact(h, HEAP_FLAGS(0)); } }
-}
-
-/// --takeover: FlashCal 2 replaces v1.3 on a PC where 1.3 stays installed (the public upgrade is
-/// the zip over the 1.3 folder instead). --handback undoes it. --dry-run prints the plan only.
-/// Never touches v1.3 files: only its Run value and its two shortcuts (saved first, put back
-/// by --handback) and its running process.
-fn switch(takeover: bool, dry: bool) {
-    let own = model::own_dir();
-    let hb = own.join("handback.json");
-    let hb_dir = own.join("handback");
-    let app_dir = own.join("app");
-    let installed = app_dir.join("FlashCal.exe");
-    let sandboxed = notify::sandbox().is_some();
-    let appdata = std::env::var("APPDATA").map(std::path::PathBuf::from).unwrap_or_default();
-    // (live shortcut, saved v1.3 original)
-    let links = [
-        (appdata.join("Microsoft\\Windows\\Start Menu\\Programs\\FlashCal.lnk"), hb_dir.join("FlashCal.lnk")),
-        (appdata.join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\FlashCal.lnk"), hb_dir.join("FlashCal-taskbar.lnk")),
-    ];
-    let own_l = own.to_string_lossy().to_lowercase();
-    let points_to_us = |v: &str| v.to_lowercase().contains(&own_l);
-    let v13_read = notify::run_value_checked("FlashCal");
-    let v13_run = v13_read.clone().ok().flatten().filter(|v| !points_to_us(v));
-    let mut plan: Vec<String> = vec![];
-    if takeover {
-        plan.push(format!("save v1.3 start-with-Windows entry ({}) to handback.json", if v13_run.is_some() { "present" } else if hb.exists() { "already saved" } else { "absent" }));
-        for (l, bk) in &links { plan.push(format!("save {} shortcut ({})", l.file_name().unwrap().to_string_lossy(), if bk.exists() { "already saved" } else if l.exists() { "present" } else { "absent" })); }
-        plan.push("stop FlashCal.exe (v1.3) and its workiq child".into());
-        plan.push(format!("install this exe to {}", installed.display()));
-        plan.push("settings: shortcut and reminders as in v1.3, start with Windows on".into());
-        plan.push("start-with-Windows entry \"FlashCal\" -> FlashCal 2 (preview entry \"FlashCal Native\" removed)".into());
-        plan.push("Start menu and pinned taskbar shortcuts -> FlashCal 2".into());
-        plan.push("restart FlashCal 2 in the background".into());
-    } else {
-        plan.push("restore v1.3 start-with-Windows entry \"FlashCal\" from handback.json".into());
-        plan.push("put back the v1.3 Start menu and pinned taskbar shortcuts".into());
-        plan.push("settings: shortcut Ctrl+Alt+Shift+C, reminders off, start with Windows off".into());
-        plan.push("stop FlashCal 2, start v1.3 in the background".into());
-    }
-    if dry { println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "takeover": takeover, "plan": plan })).unwrap()); return; }
-    // the running FlashCal 2 is asked to quit, then waited for (its exe must be unlocked before the
-    // copy below), and stopped if it is still there after 5 s; only processes from our app folder
-    let quit_own = || {
-        unsafe { let c = wz(&tray_class()); if let Ok(h) = FindWindowW(PCWSTR(c.as_ptr()), PCWSTR::null()) { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } }
-        if sandboxed { std::thread::sleep(std::time::Duration::from_millis(300)); return; }
-        let t = Instant::now();
-        while !own_app_pids().is_empty() && t.elapsed().as_secs() < 5 { std::thread::sleep(std::time::Duration::from_millis(100)); }
-        let left = own_app_pids();
-        if !left.is_empty() { model::log(&format!("[switch] {} FlashCal 2 process(es) still running after 5 s: stopped", left.len())); kill_pids_and_workiq(&left); std::thread::sleep(std::time::Duration::from_millis(300)); }
-    };
-    // stops before any change, with a message and exit code 1
-    let stop = |why: String| -> ! { model::log(&format!("[switch] {} stopped: {why}", if takeover { "takeover" } else { "handback" })); eprintln!("{} stopped: {why}", if takeover { "takeover" } else { "handback" }); std::process::exit(1) };
-    if takeover {
-        if let Err(e) = std::fs::create_dir_all(&app_dir).and_then(|_| std::fs::create_dir_all(&hb_dir)) { stop(format!("cannot create the app folder ({})", e.kind())); }
-        // the recovery record first: a second takeover must not lose the v1.3 entry saved by
-        // the first one; the v1.3 exe is kept too (a 1.3 without autostart is restarted as well)
-        // a start entry that cannot be read is not "absent": nothing changes
-        if let Err(e) = &v13_read { stop(e.clone()); }
-        let own_run = match notify::run_value_checked(notify::OWN_RUN_VALUE) { Ok(v) => v.map(|v| points_to_us(&v)).unwrap_or(false), Err(e) => stop(e) };
-        if !hb.exists() && v13_run.is_none() && own_run { stop("FlashCal 2 is installed but its handback.json is missing: nothing changed".into()); }
-        if may_write_record(v13_run.is_some(), hb.exists(), own_run) {
-            let v13_exe = legacy_exe(links.iter().map(|(l, _)| lnk_target(l)), |t| points_to_us(t));
-            let record = serde_json::to_vec_pretty(&serde_json::json!({ "v13Run": v13_run, "v13Exe": v13_exe })).unwrap();
-            // never a record a handback cannot use (no 1.3 exe to restart): nothing changes
-            if let Err(e) = takeover_record_check(Some(record.clone())) { stop(format!("{e}: no FlashCal 1.3 start entry or shortcut found")); }
-            if let Err(e) = std::fs::write(&hb, record) { stop(format!("cannot save handback.json ({})", e.kind())); }
-        }
-        if let Err(e) = takeover_record_check(std::fs::read(&hb).ok()) { stop(format!("handback.json cannot undo this takeover ({e})")); }
-        for (l, bk) in &links {
-            if l.exists() && !bk.exists() && !lnk_target(l).map(|t| points_to_us(&t)).unwrap_or(false) {
-                if let Err(e) = std::fs::copy(l, bk) { stop(format!("cannot save the {} shortcut ({})", l.file_name().unwrap().to_string_lossy(), e.kind())); }
-            }
-        }
-        let me = std::env::current_exe().unwrap_or_else(|e| stop(format!("cannot locate this exe ({})", e.kind())));
-        quit_own();
-        if me != installed {
-            // staged next to the target and swapped in by rename: a failed copy leaves the
-            // installed exe as it was
-            let want = std::fs::metadata(&me).map(|m| m.len()).unwrap_or(0);
-            let staged = staging_path(&installed, std::process::id());
-            let r = std::fs::copy(&me, &staged).map_err(|e| format!("{}", e.kind())).and_then(|n| if n == want && want > 0 { Ok(()) } else { Err(format!("copied {n} of {want} bytes")) }).and_then(|_| std::fs::rename(&staged, &installed).map_err(|e| format!("{}", e.kind())));
-            if let Err(why) = r {
-                // nothing else changes: v1.3 keeps running, the installed FlashCal 2 and its entries stay as they were
-                let _ = std::fs::remove_file(&staged);
-                if !sandboxed && installed.exists() { let _ = std::process::Command::new(&installed).arg("--background").spawn(); }
-                stop(format!("could not install the exe to {} ({why})", installed.display()));
-            }
-        }
-        // only now, with FlashCal 2 in place, does v1.3 stop (and is waited for: the new one
-        // shares its single-instance name)
-        if sandboxed { model::log("[switch] sandbox: v1.3 process left alone"); }
-        else if let Err(e) = kill_by_name("FlashCal.exe") { stop(format!("FlashCal 1.3 could not be stopped ({e}): start entries and shortcuts unchanged")); }
-        let mut st = model::load_settings();
-        let mut failed: Vec<String> = vec![];
-        let legacy: serde_json::Value = std::fs::read(model::legacy_dir().join("settings.json")).ok().and_then(|b| serde_json::from_slice(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).ok()).unwrap_or_default();
-        let from13 = model::import_v13(&legacy);
-        st.rust_hotkey = from13.rust_hotkey;
-        st.reminder_lead_minutes = legacy.get("reminderLeadMinutes").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
-        st.auto_start = true;
-        if model::save_settings(&st).is_err() { failed.push("settings".into()); }
-        if !notify::set_run_value(notify::PREVIEW_RUN_VALUE, None) { failed.push("preview start entry".into()); }
-        if !notify::set_run_value(notify::OWN_RUN_VALUE, Some(&format!("\"{}\" --background", installed.display()))) { failed.push("start-with-Windows entry".into()); }
-        for (l, _) in &links { if l.exists() { let ok = set_lnk(l, &installed); model::log(&format!("[switch] shortcut {} -> FlashCal 2: {}", l.file_name().unwrap().to_string_lossy(), if ok { "ok" } else { "failed" })); if !ok { failed.push(format!("shortcut {}", l.file_name().unwrap().to_string_lossy())); } } }
-        if !sandboxed && std::process::Command::new(&installed).arg("--background").spawn().is_err() { failed.push("start of FlashCal 2".into()); }
-        if !failed.is_empty() {
-            model::log(&format!("[switch] takeover incomplete: {}", failed.join(", ")));
-            eprintln!("takeover incomplete: {}", failed.join(", "));
-            std::process::exit(1);
-        }
-        model::log("[switch] takeover done");
-    } else {
-        // no valid recovery record: nothing is changed (no entry deleted, nothing stopped)
-        // checked before anything changes (settings included): a usable record, an exe that
-        // exists, and a saved copy of every shortcut that now points to FlashCal 2
-        let h = match read_handback(std::fs::read(&hb).ok()) { Ok(v) => v, Err(e) => stop(e) };
-        let exe = match handback_exe(&h) { Ok(x) => x, Err(e) => stop(e) };
-        if !sandboxed && !std::path::Path::new(&exe).is_file() { stop(format!("FlashCal 1.3 not found at {exe}")); }
-        for (l, bk) in &links {
-            if l.exists() && !bk.exists() && lnk_target(l).map(|t| points_to_us(&t)).unwrap_or(false) { stop(format!("no saved v1.3 copy of the {} shortcut", l.file_name().unwrap().to_string_lossy())); }
-        }
-        let mut st = model::load_settings();
-        let mut failed: Vec<String> = vec![];
-        st.rust_hotkey = "Ctrl+Alt+Shift+C".into();
-        st.reminder_lead_minutes = 0;
-        st.auto_start = false;
-        if model::save_settings(&st).is_err() { failed.push("settings".into()); }
-        quit_own();
-        if !notify::set_run_value(notify::PREVIEW_RUN_VALUE, None) { failed.push("preview start entry".into()); }
-        if !notify::set_run_value(notify::OWN_RUN_VALUE, h.run.as_deref()) { failed.push("start-with-Windows entry".into()); }
-        for (l, bk) in &links {
-            if bk.exists() {
-                let ok = std::fs::copy(bk, l).is_ok();
-                model::log(&format!("[switch] shortcut {} back to v1.3: {}", l.file_name().unwrap().to_string_lossy(), if ok { "ok" } else { "failed" }));
-                if !ok { failed.push(format!("shortcut {}", l.file_name().unwrap().to_string_lossy())); }
-            }
-        }
-        // v1.3 restarts from its autostart command's exe, else from its saved exe
-        if !sandboxed && std::process::Command::new(&exe).arg("--background").spawn().is_err() { failed.push("start of FlashCal 1.3".into()); }
-        if !failed.is_empty() {
-            model::log(&format!("[switch] handback incomplete: {}", failed.join(", ")));
-            eprintln!("handback incomplete: {}", failed.join(", "));
-            std::process::exit(1);
-        }
-        model::log("[switch] handback done");
-    }
-}
-
-/// The recovery record of a takeover: v1.3's start-with-Windows command (None: it had none) and
-/// the exe that restarts it (from that command, else the saved `v13Exe`)
-#[derive(Debug)]
-struct Handback { run: Option<String>, exe: Option<String> }
-
-/// handback.json, parsed once (with or without a BOM) and checked field by field: a wrong type
-/// is a broken record, never "absent"
-fn read_handback(bytes: Option<Vec<u8>>) -> Result<Handback, String> {
-    let b = bytes.ok_or("handback.json missing (no takeover to undo)")?;
-    let saved: serde_json::Value = serde_json::from_slice(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).map_err(|_| "handback.json unreadable".to_string())?;
-    let run = match saved.get("v13Run") {
-        Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-        _ => return Err("handback.json has no valid v13Run entry".into()),
-    };
-    let saved_exe = match saved.get("v13Exe") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-        _ => return Err("handback.json has an invalid v13Exe entry".into()),
-    };
-    Ok(Handback { exe: run.as_deref().and_then(command_exe).or(saved_exe), run })
-}
-
-/// The program of a command line (CommandLineToArgvW's rule for the first argument): inside
-/// quotes when it starts with one, else up to the first space or tab. A quoted argument after
-/// an unquoted exe is not the exe.
-fn command_exe(cmd: &str) -> Option<String> {
-    let c = cmd.trim_start();
-    let exe = match c.strip_prefix('"') { Some(q) => q.split('"').next().unwrap_or(q), None => c.split([' ', '\t']).next().unwrap_or(c) };
-    Some(exe.to_string()).filter(|e| !e.trim().is_empty())
-}
-
-/// Where a takeover copies the new exe before the rename: one file per run (process id), so a
-/// second takeover at the same time never swaps in or deletes this one's copy
-fn staging_path(installed: &std::path::Path, pid: u32) -> std::path::PathBuf { installed.with_extension(format!("exe.new-{pid}")) }
-
-/// Before a takeover changes anything: its recovery record must be one a handback can use
-fn takeover_record_check(bytes: Option<Vec<u8>>) -> Result<(), String> { read_handback(bytes).and_then(|h| handback_exe(&h)).map(|_| ()) }
-
-/// The exe a handback restarts; without one the handback changes nothing
-fn handback_exe(h: &Handback) -> Result<String, String> {
-    h.exe.clone().ok_or_else(|| "handback.json names no FlashCal 1.3 exe to restart".to_string())
-}
-
-/// A takeover writes the recovery record when v1.3's autostart entry is there to save, or on a
-/// first takeover (no record, and no start entry of ours). A record lost after a takeover is not
-/// replaced by an empty one: the takeover stops.
-fn may_write_record(v13_run: bool, hb_exists: bool, own_run: bool) -> bool { v13_run || (!hb_exists && !own_run) }
-
-/// target of a .lnk (IShellLinkW)
-fn lnk_target(path: &std::path::Path) -> Option<String> {
-    use windows::Win32::System::Com::*;
-    use windows::Win32::UI::Shell::*;
-    let _com = util::Com::sta();
-    unsafe {
-        let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let pf: IPersistFile = windows::core::Interface::cast(&l).ok()?;
-        let p = wz(&path.to_string_lossy());
-        pf.Load(PCWSTR(p.as_ptr()), STGM_READ).ok()?;
-        let mut buf = [0u16; 1024];
-        l.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-        Some(String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]))
-    }
-}
-
-/// point an existing .lnk at `exe` (working folder and icon too), keeping its name and place
-fn set_lnk(path: &std::path::Path, exe: &std::path::Path) -> bool {
-    use windows::Win32::System::Com::*;
-    use windows::Win32::UI::Shell::*;
-    let _com = util::Com::sta();
-    unsafe {
-        let Ok(l) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return false };
-        let Ok(pf) = windows::core::Interface::cast::<IPersistFile>(&l) else { return false };
-        let p = wz(&path.to_string_lossy());
-        if pf.Load(PCWSTR(p.as_ptr()), STGM_READWRITE).is_err() { return false; }
-        let e = wz(&exe.to_string_lossy());
-        let d = wz(&exe.parent().map(|x| x.to_string_lossy().to_string()).unwrap_or_default());
-        // every setter checked: a shortcut half pointed at FlashCal 2 is not saved as done
-        if l.SetPath(PCWSTR(e.as_ptr())).is_err() || l.SetWorkingDirectory(PCWSTR(d.as_ptr())).is_err() || l.SetIconLocation(PCWSTR(e.as_ptr()), 0).is_err() { return false; }
-        pf.Save(PCWSTR(p.as_ptr()), true).is_ok()
-    }
-}
-
-/// Whether a process path is in our own folder (a whole folder of the path, case ignored);
-/// None when the path could not be read
-fn path_is_ours(path: Option<&str>, own: &str) -> Option<bool> {
-    let own = own.trim_end_matches(['\\', '/']).to_lowercase() + "\\";
-    path.map(|p| p.replace('/', "\\").to_lowercase().starts_with(&own))
-}
-
-/// FlashCal 2 is also named FlashCal.exe: never kill a process running from our own folder
-/// None when the process path cannot be read (then it is neither stopped as 1.3 nor as ours)
-fn is_ours(pid: u32) -> Option<bool> {
-    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-    let path = unsafe {
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().and_then(|h| {
-            let mut buf = [0u16; 1024];
-            let mut n = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
-            let _ = windows::Win32::Foundation::CloseHandle(h);
-            ok.then(|| String::from_utf16_lossy(&buf[..n as usize]))
-        })
-    };
-    path_is_ours(path.as_deref(), &model::own_dir().to_string_lossy())
-}
-
-/// A process to stop: a pid that no longer exists is gone (ERROR_INVALID_PARAMETER); a child's
-/// handle must still be its `image` (a reused pid is someone else's process: left alone)
-fn open_to_stop(pid: u32, image: Option<&str>) -> Opened<windows::Win32::Foundation::HANDLE> {
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
-    match unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(h) if image.is_none_or(|n| image_is(h, n)) => Opened::Handle(h),
-        Ok(h) => { let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) }; Opened::Gone }
-        Err(e) if e.code() == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() => Opened::Gone,
-        Err(_) => Opened::Denied,
-    }
-}
-
-/// Is the process behind `h` the image `name` (file name, any case)?
-fn image_is(h: windows::Win32::Foundation::HANDLE, name: &str) -> bool {
-    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
-    let mut buf = [0u16; 1024];
-    let mut n = buf.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok() };
-    ok && String::from_utf16_lossy(&buf[..n as usize]).rsplit('\\').next().is_some_and(|f| f.eq_ignore_ascii_case(name))
-}
-
-/// Stop every `name` process that is not ours (v1.3) and its workiq child, each one waited for.
-/// Err when one could not be identified, opened or seen to exit: the switch then stops.
-fn kill_by_name(name: &str) -> Result<(), String> {
-    use windows::Win32::System::Diagnostics::ToolHelp::*;
-    use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|_| "process list not readable".to_string())?;
-        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut targets = vec![];
-        let mut all = vec![];
-        let mut unknown = 0;
-        if Process32FirstW(snap, &mut pe).is_ok() {
-            loop {
-                let n = String::from_utf16_lossy(&pe.szExeFile[..pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]);
-                all.push((pe.th32ProcessID, pe.th32ParentProcessID, n.to_ascii_lowercase()));
-                if n.eq_ignore_ascii_case(name) && pe.th32ProcessID != std::process::id() {
-                    match is_ours(pe.th32ProcessID) { Some(false) => targets.push(pe.th32ProcessID), Some(true) => {}, None => unknown += 1 }
-                }
-                if Process32NextW(snap, &mut pe).is_err() { break; }
-            }
-        }
-        let _ = windows::Win32::Foundation::CloseHandle(snap);
-        if unknown > 0 { return Err(format!("{unknown} {name} process(es) of unknown origin")); }
-        // the v1.3 workiq child goes with it
-        let kids: Vec<u32> = all.iter().filter(|(_, ppid, n)| targets.contains(ppid) && n == "workiq.exe").map(|x| x.0).collect();
-        let mut open = |pid: u32| open_to_stop(pid, kids.contains(&pid).then_some("workiq.exe"));
-        // stopped and waited for (5 s at most): the replacement shares its single-instance name
-        stop_all(&targets, &kids, &mut open, &mut |h| { let _ = TerminateProcess(h, 0); WaitForSingleObject(h, 5000) == windows::Win32::Foundation::WAIT_OBJECT_0 }, &mut |h| { let _ = windows::Win32::Foundation::CloseHandle(h); })
-    }
-}
-
-/// The FlashCal 1.3 exe a handback restarts: the first shortcut target that is not ours (the
-/// Start menu one may already point to FlashCal 2 while the pinned one is still 1.3)
-fn legacy_exe(mut targets: impl Iterator<Item = Option<String>>, ours: impl Fn(&str) -> bool) -> Option<String> {
-    targets.find_map(|x| x.filter(|t| !ours(t)))
-}
-
-/// a process opened to be stopped: its handle, gone (exited), or not openable
-#[derive(Clone, Copy, Debug)]
-enum Opened<H> { Handle(H), Gone, Denied }
-/// Stop `targets` (v1.3), then their `kids` (workiq). The children are opened first: once its
-/// parent is stopped a child may exit by itself, and its handle still shows that exit. A
-/// process gone before it was opened is stopped; one that cannot be opened (access denied) or
-/// is not seen to exit in time is not, and the switch stops (fail closed).
-fn stop_all<H: Copy>(targets: &[u32], kids: &[u32], open: &mut dyn FnMut(u32) -> Opened<H>, stop_wait: &mut dyn FnMut(H) -> bool, close: &mut dyn FnMut(H)) -> Result<(), String> {
-    let mut left = 0;
-    let kid_h: Vec<Opened<H>> = kids.iter().map(|p| open(*p)).collect();
-    for o in targets.iter().map(|p| open(*p)).collect::<Vec<_>>().into_iter().chain(kid_h) {
-        match o {
-            Opened::Handle(h) => { if !stop_wait(h) { left += 1; } close(h); }
-            Opened::Gone => {}
-            Opened::Denied => left += 1,
-        }
-    }
-    if left > 0 { return Err(format!("{left} process(es) still running")); }
-    Ok(())
-}
-
-/// FlashCal 2 processes started from our own app folder, this one excluded
-fn own_app_pids() -> Vec<u32> {
-    use windows::Win32::System::Diagnostics::ToolHelp::*;
-    let mut out = vec![];
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        if Process32FirstW(snap, &mut pe).is_ok() {
-            loop {
-                let n = String::from_utf16_lossy(&pe.szExeFile[..pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]);
-                if n.eq_ignore_ascii_case("FlashCal.exe") && pe.th32ProcessID != std::process::id() && is_ours(pe.th32ProcessID) == Some(true) { out.push(pe.th32ProcessID); }
-                if Process32NextW(snap, &mut pe).is_err() { break; }
-            }
-        }
-        let _ = windows::Win32::Foundation::CloseHandle(snap);
-    }
-    out
-}
-
-/// stop these processes and their workiq children
-fn kill_pids_and_workiq(pids: &[u32]) {
-    use windows::Win32::System::Diagnostics::ToolHelp::*;
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    unsafe {
-        let mut kids = vec![];
-        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            if Process32FirstW(snap, &mut pe).is_ok() {
-                loop {
-                    let n = String::from_utf16_lossy(&pe.szExeFile[..pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]);
-                    if pids.contains(&pe.th32ParentProcessID) && n.eq_ignore_ascii_case("workiq.exe") { kids.push(pe.th32ProcessID); }
-                    if Process32NextW(snap, &mut pe).is_err() { break; }
-                }
-            }
-            let _ = windows::Win32::Foundation::CloseHandle(snap);
-        }
-        for pid in pids.iter().chain(kids.iter()) {
-            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, *pid) { let _ = TerminateProcess(h, 0); let _ = windows::Win32::Foundation::CloseHandle(h); }
-        }
-    }
-}
-
-/// Real worker, real workiq: sync, kill the workiq child behind its back, sync again.
-/// The worker must restart the child by itself and deliver fresh data.
-fn test_recovery(out: &str) {
-    use std::sync::{Arc, Mutex};
-    let st = model::load_settings();
-    let (mut c, _) = model::load_cache();
-    c.finalize();
-    let inbox: Arc<Mutex<Vec<mcp::Msg>>> = Arc::new(Mutex::new(vec![]));
-    let worker = mcp::spawn_worker(st, c, inbox.clone(), || {});
-    let wait = |inbox: &Arc<Mutex<Vec<mcp::Msg>>>| -> (String, u128) {
-        let t = Instant::now();
-        loop {
-            if let Some(m) = inbox.lock().unwrap().pop() {
-                return match m { mcp::Msg::Synced(c, ms, _) => (format!("ok {} events", c.events.len()), ms), mcp::Msg::Failed(e) => (format!("failed: {e}"), 0), _ => ("other".into(), 0) };
-            }
-            if t.elapsed().as_secs() > 90 { return ("timeout".into(), 0); }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    };
-    let _ = worker.send(mcp::Cmd::Sync(false));
-    let first = wait(&inbox);
-    let pid1 = mcp::LAST_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
-    unsafe {
-        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid1) { let _ = TerminateProcess(h, 1); let _ = windows::Win32::Foundation::CloseHandle(h); }
-    }
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let _ = worker.send(mcp::Cmd::Sync(false));
-    let second = wait(&inbox);
-    let pid2 = mcp::LAST_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
-    let _ = worker.send(mcp::Cmd::Quit(None));
-    let res = serde_json::json!({
-        "firstSync": first.0, "firstMs": first.1, "killedPid": pid1,
-        "afterKill": second.0, "afterKillMs": second.1, "newPid": pid2,
-        "pass": first.0.starts_with("ok") && second.0.starts_with("ok") && pid1 != pid2,
-    });
-    let _ = std::fs::write(out, serde_json::to_vec_pretty(&res).unwrap());
-}
-
-/// --ics-dump <dir> <out.json> <start> <end>: the ICS port on test feeds, same JSON shape as
-/// the v1.3 parity harness (scripts/ics_parity.py compares both)
-fn ics_dump(a: &[String]) {
-    let (dir, out) = (&a[0], &a[1]);
-    let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s).map(|d| d.timestamp()).unwrap_or(0);
-    let (start, end) = (ts(&a[2]), ts(&a[3]));
-    let mut files: Vec<_> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok()).map(|e| e.path()).collect()).unwrap_or_default();
-    files.sort();
-    let mut feeds = serde_json::Map::new();
-    for f in files {
-        let name = f.file_name().unwrap().to_string_lossy().to_string();
-        let t0 = Instant::now();
-        let text = std::fs::read(&f).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
-        let v = match ics::parse(&text) {
-            Ok(feed) => {
-                let mut evs = ics::expand(&feed, "ics:test", "preset4", start, end);
-                evs.sort_by(|x, y| (x.s, x.e, &x.id).cmp(&(y.s, y.e, &y.id)));
-                serde_json::json!({ "name": ics::calendar_name(&feed), "ms": t0.elapsed().as_millis() as u64, "events": evs })
-            }
-            Err(e) => serde_json::json!({ "error": e, "ms": t0.elapsed().as_millis() as u64 }),
-        };
-        feeds.insert(name, v);
-    }
-    let urls: Vec<serde_json::Value> = std::fs::read_to_string(std::path::Path::new(dir).join("..").join("urls.txt")).unwrap_or_default().lines().map(|u| {
-        let m = ics::extract_meeting_url(&[Some(u)]);
-        serde_json::json!({ "input": u, "feed": ics::normalize_feed_url(u), "meeting": m, "web": ics::sanitize_https_url(u), "teams": m.as_deref().and_then(ics::teams_deep_link) })
-    }).collect();
-    let _ = std::fs::write(out, serde_json::to_vec_pretty(&serde_json::json!({ "feeds": feeds, "urls": urls })).unwrap());
-}
-
-/// --ics-probe <url> <out.json>: real download through WinHTTP, twice (the second one must be
-/// answered from the ETag / Last-Modified cache when the server supports it). Nothing saved.
-fn ics_probe(url: &str, out: &str) {
-    let t0 = Instant::now();
-    let mut h = net::WinHttp::new().expect("winhttp");
-    let first = feeds::download(&mut h, url, None, None);
-    let ms1 = t0.elapsed().as_millis();
-    let (n, name, etag, lm, size) = match &first {
-        Ok(feeds::Got::Fresh(t, e, l)) => {
-            let f = ics::parse(t).ok();
-            let (a, b) = feeds::window();
-            (f.as_ref().map(|f| ics::expand(f, "ics:probe", "preset4", a, b).len()).unwrap_or(0), f.as_ref().and_then(ics::calendar_name), e.clone(), l.clone(), t.len())
-        }
-        _ => (0, None, None, None, 0),
-    };
-    let t1 = Instant::now();
-    let second = if etag.is_some() || lm.is_some() { Some(feeds::download(&mut h, url, etag.as_deref(), lm.as_deref())) } else { None };
-    let res = serde_json::json!({
-        "host": ics::host_hint(&ics::normalize_feed_url(url).unwrap_or_default()), "ok": first.is_ok(), "error": first.as_ref().err(), "ms": ms1, "bytes": size,
-        "eventsInWindow": n, "name": name, "etag": etag.is_some(), "lastModified": lm.is_some(),
-        "secondRequest": second.map(|r| match r { Ok(feeds::Got::NotModified) => "304 not modified".to_string(), Ok(_) => "200 full".to_string(), Err(e) => e }), "secondMs": t1.elapsed().as_millis(),
-    });
-    let _ = std::fs::write(out, serde_json::to_vec_pretty(&res).unwrap());
 }
 
 #[cfg(test)]
@@ -2788,53 +1878,11 @@ mod fixes_204 {
     }
 
     #[test]
-    fn handback_refuses_without_a_valid_recovery_record() {
-        assert!(read_handback(None).is_err(), "missing");
-        assert!(read_handback(Some(b"{ not json".to_vec())).is_err(), "corrupt");
-        assert!(read_handback(Some(b"{}".to_vec())).is_err(), "no v13Run key");
-        let h = read_handback(Some(br#"{"v13Run": "\"C:\\x\\FlashCal.exe\" --background"}"#.to_vec())).unwrap();
-        assert_eq!((h.run.as_deref(), h.exe.as_deref()), (Some("\"C:\\x\\FlashCal.exe\" --background"), Some("C:\\x\\FlashCal.exe")));
-    }
-
-    #[test]
-    fn tek2_the_recovery_record_is_read_once_and_must_name_an_exe() {
-        // a 1.3 without autostart: its exe comes from the record, BOM or not
-        let mut b = vec![0xEF, 0xBB, 0xBF];
-        b.extend_from_slice(br#"{"v13Run": null, "v13Exe": "C:\\x\\FlashCal.exe"}"#);
-        let h = read_handback(Some(b)).unwrap();
-        assert_eq!((h.run, h.exe.as_deref()), (None, Some("C:\\x\\FlashCal.exe")));
-        // a wrong-typed exe is a broken record, not "no exe"
-        assert!(read_handback(Some(br#"{"v13Run": null, "v13Exe": 42}"#.to_vec())).is_err());
-        // nothing to restart: the record is valid, the handback must refuse it (handback_exe)
-        let h = read_handback(Some(br#"{"v13Run": null}"#.to_vec())).unwrap();
-        assert!(handback_exe(&h).is_err());
-        // a takeover may write a record only when 1.3's entry is there, or when no 2.0 install
-        // exists yet; an install whose record was lost is not a first takeover
-        assert!(may_write_record(true, true, true));
-        assert!(may_write_record(false, false, false));
-        assert!(!may_write_record(false, false, true), "a lost record is never replaced by an empty one");
-        assert!(!may_write_record(false, true, false), "an existing record is kept");
-    }
-
-    #[test]
     fn one_sync_at_a_time_after_startup() {
         assert!(next_syncs(Some(true), Some(false)).len() <= 1, "startup full sync and a queued request: one sync");
         assert_eq!(next_syncs(Some(true), Some(false)), vec![true]);
         assert_eq!(next_syncs(None, Some(true)), vec![true]);
         assert!(next_syncs(None, None).is_empty());
-    }
-
-    #[test]
-    fn shortcut_helpers_leave_the_com_apartment_as_they_found_it() {
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-        let ok = std::thread::spawn(|| {
-            let _ = lnk_target(std::path::Path::new("C:\\no\\such\\file.lnk"));
-            // balanced: this thread can still choose its own apartment
-            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            if hr.is_ok() { unsafe { CoUninitialize() }; }
-            hr.is_ok()
-        }).join().unwrap();
-        assert!(ok, "lnk_target left an STA apartment open on the thread");
     }
 
     #[test]
@@ -3432,46 +2480,11 @@ mod fixes_205_list {
     }
 
     #[test]
-    fn l205_takeover_reads_and_stops_fail_closed() {
+    fn l205_a_start_entry_read_is_absent_only_when_windows_says_so() {
         use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
-        // a start entry read: absent only when Windows says so; any other failure stops the switch
         assert_eq!(notify::run_read(ERROR_SUCCESS), Ok(true));
         assert_eq!(notify::run_read(ERROR_FILE_NOT_FOUND), Ok(false));
         assert!(notify::run_read(ERROR_ACCESS_DENIED).is_err() && notify::run_read(ERROR_MORE_DATA).is_err());
-        // which FlashCal.exe is ours: a whole folder of the path, and unknown when unreadable
-        let own = r"C:\Users\<user>\AppData\Local\FlashCal-Rust";
-        assert_eq!(path_is_ours(Some(r"C:\Users\<user>\AppData\Local\FlashCal-Rust\app\FlashCal.exe"), own), Some(true));
-        assert_eq!(path_is_ours(Some(r"c:\users\<user>\appdata\local\flashcal-rust\app\FlashCal.exe"), own), Some(true));
-        assert_eq!(path_is_ours(Some(r"C:\Users\<user>\AppData\Local\FlashCal-Rust-old\FlashCal.exe"), own), Some(false), "a folder that only starts the same");
-        assert_eq!(path_is_ours(Some(r"C:\Users\<user>\AppData\Local\FlashCal\app\FlashCal.exe"), own), Some(false));
-        assert_eq!(path_is_ours(None, own), None, "unreadable: not known, never stopped as 1.3");
-    }
-
-    #[test]
-    fn l205_each_takeover_stages_into_its_own_file() {
-        let inst = std::path::Path::new(r"C:\x\FlashCal-Rust\app\FlashCal.exe");
-        let (a, b) = (staging_path(inst, 100), staging_path(inst, 200));
-        assert_ne!(a, b, "two takeovers at once never share a staging file");
-        assert_eq!((a.parent(), b.parent()), (inst.parent(), inst.parent()), "same folder: the swap is a rename");
-        assert!(a != inst && b != inst);
-    }
-
-    #[test]
-    fn l205_the_exe_of_a_run_value_follows_windows_command_line_rules() {
-        let exe = |run: &str| read_handback(Some(serde_json::to_vec(&serde_json::json!({ "v13Run": run })).unwrap())).unwrap().exe;
-        assert_eq!(exe(r#"C:\old\FlashCal.exe --profile "calendar""#).as_deref(), Some(r"C:\old\FlashCal.exe"), "an unquoted exe with a quoted argument");
-        assert_eq!(exe(r#""C:\Program Files\FlashCal\FlashCal.exe" --background"#).as_deref(), Some(r"C:\Program Files\FlashCal\FlashCal.exe"));
-        assert_eq!(exe(r#"  "C:\a b\FlashCal.exe""#).as_deref(), Some(r"C:\a b\FlashCal.exe"), "leading spaces");
-        assert_eq!(exe(r"C:\old\FlashCal.exe").as_deref(), Some(r"C:\old\FlashCal.exe"));
-    }
-
-    #[test]
-    fn l205_takeover_needs_a_record_that_can_restart_v13() {
-        // a first takeover with no autostart entry and no shortcut to read writes a record
-        // without an exe: handback could never restart 1.3, so the takeover changes nothing
-        assert!(takeover_record_check(Some(br#"{"v13Run":null,"v13Exe":null}"#.to_vec())).is_err());
-        assert!(takeover_record_check(Some(br#"{"v13Run":null,"v13Exe":"C:\\old\\FlashCal.exe"}"#.to_vec())).is_ok());
-        assert!(takeover_record_check(Some(br#"{"v13Run":"\"C:\\old\\FlashCal.exe\" --background"}"#.to_vec())).is_ok());
     }
 
     #[test]
@@ -3761,64 +2774,6 @@ mod fixes_last {
         // never ready: the open request is still sent once the wait ends
         assert_eq!(launch_request(|| Some(1), |_| false, 3, z), Some((1, WM_SHOWREQ_OPEN)));
         assert_eq!(launch_request(|| None::<u8>, |_| true, 3, z), None);
-    }
-
-    #[test]
-    fn last_a_takeover_counts_a_child_already_gone_as_stopped() {
-        // v1.3 (pid 100) and its workiq child (pid 200)
-        let run = |child: Opened<u32>, parent: Opened<u32>, waits: bool| {
-            let log = RefCell::new(vec![]);
-            let r = stop_all(&[100], &[200], &mut |pid| { log.borrow_mut().push(format!("open {pid}")); if pid == 200 { child } else { parent } }, &mut |h| { log.borrow_mut().push(format!("stop {h}")); waits }, &mut |_| {});
-            (r, log.into_inner())
-        };
-        let (r, log) = run(Opened::Gone, Opened::Handle(100), true);
-        assert!(r.is_ok(), "a child that exited is stopped: {r:?}");
-        assert_eq!(log, ["open 200", "open 100", "stop 100"]);
-        // the child's handle is taken before its parent is stopped, then it is stopped too
-        let (r, log) = run(Opened::Handle(200), Opened::Handle(100), true);
-        assert!(r.is_ok());
-        assert_eq!(log, ["open 200", "open 100", "stop 100", "stop 200"]);
-        // still fail closed: access denied, or no exit seen in time
-        assert!(run(Opened::Denied, Opened::Handle(100), true).0.is_err());
-        assert!(run(Opened::Gone, Opened::Denied, true).0.is_err());
-        assert!(run(Opened::Gone, Opened::Handle(100), false).0.is_err());
-        assert!(run(Opened::Gone, Opened::Gone, true).0.is_ok(), "v1.3 exited on its own");
-    }
-
-    #[test]
-    fn last_opening_a_process_to_stop_tells_gone_from_denied() {
-        // a process that exited: gone
-        let mut c = std::process::Command::new("cmd.exe");
-        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x08000000);
-        let mut child = c.args(["/c", "exit"]).spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        drop(child);
-        // gone, or still open-able (another handle keeps the exited process object): then its
-        // wait is signaled at once and it counts as stopped
-        match open_to_stop(pid, None) {
-            Opened::Gone => {}
-            Opened::Handle(h) => unsafe {
-                assert_eq!(windows::Win32::System::Threading::WaitForSingleObject(h, 0), WAIT_OBJECT_0, "an exited process is signaled");
-                let _ = CloseHandle(h);
-            },
-            Opened::Denied => panic!("an exited pid is never denied"),
-        }
-        // this test process: opened; as a "workiq.exe" child it is not one (a reused pid)
-        let me = std::process::id();
-        match open_to_stop(me, None) { Opened::Handle(h) => unsafe { let _ = CloseHandle(h); }, o => panic!("{o:?}") }
-        assert!(matches!(open_to_stop(me, Some("workiq.exe")), Opened::Gone));
-        // the System process cannot be opened to be stopped: denied, never gone
-        assert!(matches!(open_to_stop(4, None), Opened::Denied));
-    }
-
-    #[test]
-    fn last_takeover_keeps_the_first_shortcut_that_is_1_3() {
-        let ours = |t: &str| t.to_lowercase().contains("flashcal-rust");
-        // the Start menu shortcut already points to FlashCal 2, the pinned one still to 1.3
-        let targets = [Some(r"C:\Users\<user>\AppData\Local\FlashCal-Rust\app\FlashCal.exe".to_string()), Some(r"C:\Users\<user>\AppData\Local\FlashCal\FlashCal.exe".to_string())];
-        assert_eq!(legacy_exe(targets.iter().cloned(), ours).as_deref(), Some(r"C:\Users\<user>\AppData\Local\FlashCal\FlashCal.exe"));
-        assert_eq!(legacy_exe([None, Some(r"C:\Users\<user>\AppData\Local\FlashCal-Rust\app\FlashCal.exe".to_string())].into_iter(), ours), None);
     }
 
     #[test]

@@ -20,9 +20,6 @@ pub fn cal_enabled(st: &Settings, cals: &[crate::model::Calendar], id: &str) -> 
     e.is_empty() || e.iter().any(|x| x == id)
 }
 
-pub fn visible<'a>(events: &'a [Event], st: &Settings) -> Vec<usize> {
-    visible_in(events, st, &[])
-}
 pub fn visible_in<'a>(events: &'a [Event], st: &Settings, cals: &[crate::model::Calendar]) -> Vec<usize> {
     let ids = enabled_ids(st, cals);
     let enabled: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();

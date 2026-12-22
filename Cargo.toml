@@ -1,6 +1,6 @@
 [package]
 name = "flashcal-rs"
-version = "2.0.5"
+version = "2.0.6"
 edition = "2024"
 rust-version = "1.85"
 repository = "https://github.com/WissiW/FlashCal"
@@ -10,6 +10,11 @@ license = "MIT"
 [[bin]]
 name = "FlashCalRs"
 path = "src/main.rs"
+
+[features]
+# test modes (self-test, benches, snapshots, dumps, real sync, crash recovery): scripts/prove_arch.sh
+# builds with them, the shipped exe without (scripts/check_binary.py checks it)
+proof = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

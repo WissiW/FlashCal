@@ -51,23 +51,25 @@ If you installed 1.x with Scoop, `scoop update flashcal` does the same (manifest
 Later updates: Settings > Check opens the latest release.
 
 ## Numbers
-Same Windows 11 ARM64 laptop, median of 5 runs, warm disk cache. FlashCal 2.0.5 measured on 22 December 2026, 1.3 on 16 December 2026.
+Same Windows 11 ARM64 laptop, median of 5 runs, warm disk cache. FlashCal 2.0.6 sizes and hidden memory measured on 22 December 2026, times on 22 December 2026 with 2.0.5 (see the method), 1.3 on 16 December 2026.
 
-| | 1.3 (C# + WebView2) | 2.0.5 ARM64 | 2.0.5 x64 |
+| | 1.3 (C# + WebView2) | 2.0.6 ARM64 | 2.0.6 x64 |
 |---|---|---|---|
-| App folder | 28.8 MB, 27 files, plus the .NET runtime | 1.13 MB, 1 exe | 1.32 MB, 1 exe |
+| App folder | 28.8 MB, 27 files, plus the .NET runtime | 1.03 MB, 1 exe | 1.20 MB, 1 exe |
 | Start to first frame | about 540 ms | 65 ms | 90 ms (emulated) |
 | Open from the tray | not measured | 13 ms, 24 ms after 60 s hidden | 13 ms, 24 ms (emulated) |
 | Private memory, first frame | 235 MB, 8 processes | 24 MB, 1 process | 37 MB (emulated) |
 | Private memory, idle | 347 MB, 8 processes (hidden) | 21 MB, 7.4 MB after 60 s hidden | 37 MB, 29 MB after 60 s hidden (emulated) |
 | Event cache on disk (16 Dec data) | 1.03 MB | 0.76 MB | 0.76 MB |
+| Hidden between syncs, with the Work IQ helper | the helper runs all the time (40 to 100 MB more) | 7.7 MB, the helper closes after each sync (2.0.5: 97 MB) | not measured |
 
 Method:
-- Memory is the private bytes of the whole process tree. The Work IQ CLI is left out on both sides, since both versions use the same one. Sizes are in MB of 1,048,576 bytes.
+- Memory is the private bytes of the whole process tree. The Work IQ CLI is left out on both sides, since both versions use the same one, except in the "with the Work IQ helper" row. Sizes are in MB of 1,048,576 bytes.
+- Hidden with the Work IQ helper: 2.0.5 and 2.0.6 started side by side with `--run-offscreen --background` in two sandboxed copies of the same settings and cache, the whole process tree sampled every second for 10 minutes (4 syncs each), median. The helper's own size varies with Microsoft 365 data and over the day (40 to 100 MB).
 - 1.3 start time and first-frame memory: a WinForms + WebView2 host with the same HTML and data, runs 2 to 5 (run 1 was disk-cold). 1.3 hidden memory: the real 1.3 running in the tray. 2.0: `FlashCal.exe --bench`, a real window placed off screen. Idle is 2 s after the first frame.
 - Open from the tray is the time from the show call to the frame on screen, after a normal hide (drawing surfaces dropped, graphics device kept: `openFromHiddenWarmMs`) and after 60 s hidden (the device is released and created again: `openFromReleasedMs`). Both include the wait for the next screen refresh. Showing it again right after a hide, before anything is dropped, takes 9 ms (`toggleShowMs`).
-- The infographic uses the ARM64 values above, rounded: 65 ms cold start, 13 ms open from the tray, 21 MB idle, 7 MB asleep (after 60 s hidden).
-- Times and memory come from the last bench run on a quiet PC (22 December, 2.0.5 before its last fixes, which do not change the cost of start-up or drawing). The final proof run of 2.0.5 ran on a busy PC (the floor took 121 ms instead of 50 ms). There, the build before the last fixes and the final build, run in turn 6 times each, gave matching values: first frame 93 and 95 ms, open from the tray 19 and 19.5 ms, idle 20 and 19 MB. The exe sizes are those of the final build.
+- The infographic uses the ARM64 values above, rounded: 1.03 MB, 65 ms cold start, 13 ms open from the tray, 21 MB idle, 7 MB asleep (after 60 s hidden).
+- Times and the other memory values come from the last bench run on a quiet PC (22 December, 2.0.5 before its last fixes, which do not change the cost of start-up or drawing). 2.0.6 does not change start-up or drawing either (it removes code and closes the Work IQ helper when hidden). Its proof run ran with the screen at 60 Hz, where every time that waits for the screen moves to steps of 16.7 ms. There, the 2.0.5 exe and the 2.0.6 test build, run in turn 10 times each, gave matching values: first frame 75 and 75.5 ms, open from the tray 20.5 and 20.6 ms, idle 19.9 and 19.7 MB, 8.3 and 8.4 MB after 60 s hidden. The exe sizes are those of the 2.0.6 release build.
 - The x64 build was measured on the same ARM64 PC under the x64 emulator, which is slower and uses more memory than a real x64 PC. Its sizes are exact, its times and memory are upper bounds.
 - The floor, the same exe drawing a plain colour only, is 50 ms to first frame and 5.3 MB after 60 s hidden on ARM64: what is left above it is the cost of Windows itself.
 
@@ -101,17 +103,18 @@ The exe only links Windows system DLLs (d2d1, dwrite, dcomp, d3d11, user32, winh
 Contributors can run the unit tests without private data:
 
 ```bash
-cargo test --release --target aarch64-pc-windows-gnullvm    # ARM64
-cargo test --release --target x86_64-pc-windows-gnullvm     # x64
+cargo test --release --features proof --target aarch64-pc-windows-gnullvm    # ARM64
+cargo test --release --features proof --target x86_64-pc-windows-gnullvm     # x64
 ```
 
-The maintainer proofs need a FlashCal 1.3 install with settings and a cache, the 1.3 source tree and build, Git Bash, Node.js, Python with Pillow, the .NET 10 SDK and a signed-in Work IQ CLI. Set `V13_REPO` for the source tree (default `../FlashCal`) and `V13_DIST` for the build (default `../FlashCal/dist/FlashCal`).
+`--features proof` adds the test modes and their tests, including the frozen comparisons with FlashCal 1.3 in `tests/golden/` (layout of every day, free slots, agenda, search, and the ICS parser on the feeds in `tests/ics*`). Each one was checked against 1.3 itself before it was frozen, so no 1.3 install, .NET or Node.js is needed. Times depend on the time zone: where the UTC offsets differ from the zone they were frozen in, the goldens are skipped with a note.
 
-- `scripts/prove_arch.sh arm64` (or `x64`) runs unit tests, a live sync, 40 self-test rounds, crash recovery, layout and pixel comparisons, ICS checks, snapshots and benchmarks in a sandbox.
-- `scripts/ics_parity.sh` compares the Rust parser with the 1.3 parser on the test feeds.
+The maintainer proofs need a FlashCal 1.3 install with settings and a cache, the 1.3 build (`V13_DIST`, default `../FlashCal/dist/FlashCal`) for the upgrade test, Git Bash, Python with Pillow and a signed-in Work IQ CLI.
+
+- `scripts/prove_all.sh` runs every check in a sandbox in a few minutes: unit tests and goldens, a live sync, the self-test, crash recovery, pixel comparisons and snapshots on both architectures, then the zips, the release gate and the upgrade tests. `scripts/prove_all.sh --full` adds the 40-round memory soak and the benchmarks; run it before a release.
 - `scripts/sandbox_upgrade.py` extracts the zip over a copy of 1.3 and checks settings, autostart, notifications and shortcuts with Work IQ and ICS or with ICS alone.
 
-Other modes: `--snapshot out.png` (offscreen render), `--bench out.json`, `--sync-once out.json`, `--dump-layout out.json`, `--run-offscreen 30`, `--background`.
+The released exe takes `--background` (start hidden, used by the start-with-Windows entry) and `--run-offscreen 30` (the full app in an off-screen window for 30 s, used by the upgrade test). The test modes (`--snapshot out.png`, `--bench out.json`, `--selftest out.json`, `--sync-once out.json`, `--dump-layout out.json`, `--test-recovery out.json`) are in the test build only (`cargo build --release --features proof`), and they run only with `LOCALAPPDATA` pointed at a temporary folder.
 
 ## License
 MIT

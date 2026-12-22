@@ -37,6 +37,23 @@ def shortcut_matches(lnk, exe):
     return os.path.normcase(target) == os.path.normcase(os.path.abspath(exe))
 
 
+def close_windows(pid):
+    """WM_CLOSE to the top-level windows of a process (the app quits as from its menu)"""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    found = []
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(h, _):
+        p = wintypes.DWORD()
+        u.GetWindowThreadProcessId(h, ctypes.byref(p))
+        if p.value == pid: found.append(h)
+        return True
+    u.EnumWindows(cb, 0)
+    for h in found: u.PostMessageW(h, 0x0010, 0, 0)
+    return len(found)
+
+
 def expected_hotkey(settings):
     # WinForms key names and Win32 modifier bits, in FlashCal's display order.
     mods = settings.get("hotkeyModifiers")
@@ -134,9 +151,19 @@ if ICS_ONLY:
                                  for name in ("workiq.exe", "workiq.cmd"))
     )
     env.pop("FLASHCAL_WORKIQ_PATH", None)
+# until its startup sync is done (Work IQ and ICS, cache saved), then closed like a quit: no
+# fixed wait. --run-offscreen stops it anyway after 120 s.
 t0 = time.time()
-rr = subprocess.run([exe, "--run-offscreen", "45", "--background"], env=env, creationflags=NOWIN, timeout=120)
-assert rr.returncode == 0, f"--run-offscreen exited {rr.returncode}"
+p = subprocess.Popen([exe, "--run-offscreen", "120", "--background"], env=env, creationflags=NOWIN)
+log_path = os.path.join(local, "FlashCal-Rust", "flashcal-rs.log")
+synced = re.compile(r"\[sync\] (fast|full) ok|\[sync\] error")
+while p.poll() is None and time.time() - t0 < 110:
+    if os.path.exists(log_path) and synced.search(open(log_path, encoding="utf-8", errors="replace").read()):
+        break
+    time.sleep(0.25)
+close_windows(p.pid)
+rc = p.wait(timeout=60)
+assert rc == 0, f"--run-offscreen exited {rc}"
 ran_s = round(time.time() - t0, 1)
 
 own = os.path.join(local, "FlashCal-Rust")

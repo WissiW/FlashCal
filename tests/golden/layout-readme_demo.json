@@ -1,0 +1,1333 @@
+{
+  "days": [
+    {
+      "agenda": [
+        {
+          "date": "2026-12-15",
+          "ids": [
+            "ad1"
+          ]
+        },
+        {
+          "date": "2026-12-16",
+          "ids": [
+            "ad1",
+            "w1",
+            "w2",
+            "w3",
+            "w4",
+            "w5",
+            "w6",
+            "w7"
+          ]
+        },
+        {
+          "date": "2026-12-17",
+          "ids": [
+            "ad1",
+            "t1",
+            "t2",
+            "t3"
+          ]
+        },
+        {
+          "date": "2026-12-18",
+          "ids": [
+            "ad1",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        }
+      ],
+      "allDay": [
+        "ad1"
+      ],
+      "date": "2026-12-15",
+      "dates": {
+        "en": [
+          "Tuesday 15 December",
+          "Tuesday 15 Dec",
+          "Tue 15 Dec",
+          "Tue 15 Dec",
+          "December 2026",
+          "Tue 15 Dec"
+        ],
+        "es": [
+          "Martes, 15 de diciembre",
+          "Martes, 15 dic",
+          "Mar, 15 dic",
+          "mar, 15 dic",
+          "Diciembre de 2026",
+          "Mar, 15 dic"
+        ],
+        "fr": [
+          "Mardi 15 décembre",
+          "Mardi 15 déc.",
+          "Mar. 15 déc.",
+          "mar. 15 déc.",
+          "Décembre 2026",
+          "Mar 15 déc"
+        ],
+        "nl": [
+          "Dinsdag 15 december",
+          "Dinsdag 15 dec",
+          "Di 15 dec",
+          "di 15 dec",
+          "December 2026",
+          "Di 15 dec"
+        ],
+        "pt": [
+          "Terça-feira, 15 de dezembro",
+          "Terça-feira, 15/12",
+          "Terça, 15/12",
+          "terça, 15/12",
+          "Dezembro de 2026",
+          "Terça, 15/12"
+        ]
+      },
+      "next": [
+        {
+          "at": "07:58",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "09:00",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "09:50",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "11:53",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "12:59",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "14:22",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "16:40",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "18:05",
+          "id": null,
+          "live": null,
+          "mins": null
+        }
+      ],
+      "placed": [],
+      "slots": [
+        {
+          "at": "08:00",
+          "count": 1,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Disponibilités (GMT) :\n- Mar 15 déc : 09:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 9,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Mar 15 déc : 09:00-18:00\n- Mer 16 déc : 09:15-10:00, 11:00-12:30, 13:30-14:00, 15:00-15:30, 17:30-18:00\n- Jeu 17 déc : 09:15-11:00, 12:30-15:00, 16:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 1,
+          "lang": "en",
+          "mode": "day",
+          "text": "Availability (GMT):\n- Tue 15 Dec: 09:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 9,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Tue 15 Dec: 09:00-18:00\n- Wed 16 Dec: 09:15-10:00, 11:00-12:30, 13:30-14:00, 15:00-15:30, 17:30-18:00\n- Thu 17 Dec: 09:15-11:00, 12:30-15:00, 16:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 1,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Disponibilités (GMT) :\n- Mar 15 déc : 13:15-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 9,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Mar 15 déc : 13:15-18:00\n- Mer 16 déc : 09:15-10:00, 11:00-12:30, 13:30-14:00, 15:00-15:30, 17:30-18:00\n- Jeu 17 déc : 09:15-11:00, 12:30-15:00, 16:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 1,
+          "lang": "en",
+          "mode": "day",
+          "text": "Availability (GMT):\n- Tue 15 Dec: 13:15-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 9,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Tue 15 Dec: 13:15-18:00\n- Wed 16 Dec: 09:15-10:00, 11:00-12:30, 13:30-14:00, 15:00-15:30, 17:30-18:00\n- Thu 17 Dec: 09:15-11:00, 12:30-15:00, 16:00-18:00"
+        },
+        {
+          "at": "19:00",
+          "count": 0,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Aucun créneau libre sur cette période."
+        },
+        {
+          "at": "19:00",
+          "count": 11,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Mer 16 déc : 09:15-10:00, 11:00-12:30, 13:30-14:00, 15:00-15:30, 17:30-18:00\n- Jeu 17 déc : 09:15-11:00, 12:30-15:00, 16:00-18:00\n- Ven 18 déc : 09:15-10:00, 11:00-12:30, 14:00-18:00"
+        },
+        {
+          "at": "19:00",
+          "count": 0,
+          "lang": "en",
+          "mode": "day",
+          "text": "No free slots in this period."
+        },
+        {
+          "at": "19:00",
+          "count": 11,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Wed 16 Dec: 09:15-10:00, 11:00-12:30, 13:30-14:00, 15:00-15:30, 17:30-18:00\n- Thu 17 Dec: 09:15-11:00, 12:30-15:00, 16:00-18:00\n- Fri 18 Dec: 09:15-10:00, 11:00-12:30, 14:00-18:00"
+        }
+      ]
+    },
+    {
+      "agenda": [
+        {
+          "date": "2026-12-16",
+          "ids": [
+            "ad1",
+            "w1",
+            "w2",
+            "w3",
+            "w4",
+            "w5",
+            "w6",
+            "w7"
+          ]
+        },
+        {
+          "date": "2026-12-17",
+          "ids": [
+            "ad1",
+            "t1",
+            "t2",
+            "t3"
+          ]
+        },
+        {
+          "date": "2026-12-18",
+          "ids": [
+            "ad1",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        }
+      ],
+      "allDay": [
+        "ad1"
+      ],
+      "date": "2026-12-16",
+      "dates": {
+        "en": [
+          "Wednesday 16 December",
+          "Wednesday 16 Dec",
+          "Wed 16 Dec",
+          "Wed 16 Dec",
+          "December 2026",
+          "Wed 16 Dec"
+        ],
+        "es": [
+          "Miércoles, 16 de diciembre",
+          "Miércoles, 16 dic",
+          "Mié, 16 dic",
+          "mié, 16 dic",
+          "Diciembre de 2026",
+          "Mié, 16 dic"
+        ],
+        "fr": [
+          "Mercredi 16 décembre",
+          "Mercredi 16 déc.",
+          "Mer. 16 déc.",
+          "mer. 16 déc.",
+          "Décembre 2026",
+          "Mer 16 déc"
+        ],
+        "nl": [
+          "Woensdag 16 december",
+          "Woensdag 16 dec",
+          "Wo 16 dec",
+          "wo 16 dec",
+          "December 2026",
+          "Wo 16 dec"
+        ],
+        "pt": [
+          "Quarta-feira, 16 de dezembro",
+          "Quarta-feira, 16/12",
+          "Quarta, 16/12",
+          "quarta, 16/12",
+          "Dezembro de 2026",
+          "Quarta, 16/12"
+        ]
+      },
+      "next": [
+        {
+          "at": "07:58",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "09:00",
+          "id": "w1",
+          "live": true,
+          "mins": 0
+        },
+        {
+          "at": "09:50",
+          "id": "w2",
+          "live": false,
+          "mins": 10
+        },
+        {
+          "at": "11:53",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "12:59",
+          "id": "w4",
+          "live": true,
+          "mins": 0
+        },
+        {
+          "at": "14:22",
+          "id": "w5",
+          "live": true,
+          "mins": 0
+        },
+        {
+          "at": "16:40",
+          "id": "w7",
+          "live": true,
+          "mins": 0
+        },
+        {
+          "at": "18:05",
+          "id": null,
+          "live": null,
+          "mins": null
+        }
+      ],
+      "placed": [
+        {
+          "height": 24.0,
+          "id": "w1",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 540.0
+        },
+        {
+          "height": 60.0,
+          "id": "w2",
+          "lane": 0,
+          "lanes": 2,
+          "span": 1,
+          "top": 600.0
+        },
+        {
+          "height": 30.0,
+          "id": "w3",
+          "lane": 1,
+          "lanes": 2,
+          "span": 1,
+          "top": 630.0
+        },
+        {
+          "height": 60.0,
+          "id": "w4",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 750.0
+        },
+        {
+          "height": 60.0,
+          "id": "w5",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 840.0
+        },
+        {
+          "height": 30.0,
+          "id": "w6",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 930.0
+        },
+        {
+          "height": 75.0,
+          "id": "w7",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 975.0
+        }
+      ],
+      "slots": [
+        {
+          "at": "08:00",
+          "count": 5,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Disponibilités (GMT) :\n- Mer 16 déc : 09:15-10:00, 11:00-12:30, 13:30-14:00, 15:00-15:30, 17:30-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 11,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Mer 16 déc : 09:15-10:00, 11:00-12:30, 13:30-14:00, 15:00-15:30, 17:30-18:00\n- Jeu 17 déc : 09:15-11:00, 12:30-15:00, 16:00-18:00\n- Ven 18 déc : 09:15-10:00, 11:00-12:30, 14:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 5,
+          "lang": "en",
+          "mode": "day",
+          "text": "Availability (GMT):\n- Wed 16 Dec: 09:15-10:00, 11:00-12:30, 13:30-14:00, 15:00-15:30, 17:30-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 11,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Wed 16 Dec: 09:15-10:00, 11:00-12:30, 13:30-14:00, 15:00-15:30, 17:30-18:00\n- Thu 17 Dec: 09:15-11:00, 12:30-15:00, 16:00-18:00\n- Fri 18 Dec: 09:15-10:00, 11:00-12:30, 14:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 3,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Disponibilités (GMT) :\n- Mer 16 déc : 13:30-14:00, 15:00-15:30, 17:30-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 9,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Mer 16 déc : 13:30-14:00, 15:00-15:30, 17:30-18:00\n- Jeu 17 déc : 09:15-11:00, 12:30-15:00, 16:00-18:00\n- Ven 18 déc : 09:15-10:00, 11:00-12:30, 14:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 3,
+          "lang": "en",
+          "mode": "day",
+          "text": "Availability (GMT):\n- Wed 16 Dec: 13:30-14:00, 15:00-15:30, 17:30-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 9,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Wed 16 Dec: 13:30-14:00, 15:00-15:30, 17:30-18:00\n- Thu 17 Dec: 09:15-11:00, 12:30-15:00, 16:00-18:00\n- Fri 18 Dec: 09:15-10:00, 11:00-12:30, 14:00-18:00"
+        },
+        {
+          "at": "19:00",
+          "count": 0,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Aucun créneau libre sur cette période."
+        },
+        {
+          "at": "19:00",
+          "count": 7,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Jeu 17 déc : 09:15-11:00, 12:30-15:00, 16:00-18:00\n- Ven 18 déc : 09:15-10:00, 11:00-12:30, 14:00-18:00\n- Lun 21 déc : 09:00-18:00"
+        },
+        {
+          "at": "19:00",
+          "count": 0,
+          "lang": "en",
+          "mode": "day",
+          "text": "No free slots in this period."
+        },
+        {
+          "at": "19:00",
+          "count": 7,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Thu 17 Dec: 09:15-11:00, 12:30-15:00, 16:00-18:00\n- Fri 18 Dec: 09:15-10:00, 11:00-12:30, 14:00-18:00\n- Mon 21 Dec: 09:00-18:00"
+        }
+      ]
+    },
+    {
+      "agenda": [
+        {
+          "date": "2026-12-17",
+          "ids": [
+            "ad1",
+            "t1",
+            "t2",
+            "t3"
+          ]
+        },
+        {
+          "date": "2026-12-18",
+          "ids": [
+            "ad1",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        }
+      ],
+      "allDay": [
+        "ad1"
+      ],
+      "date": "2026-12-17",
+      "dates": {
+        "en": [
+          "Thursday 17 December",
+          "Thursday 17 Dec",
+          "Thu 17 Dec",
+          "Thu 17 Dec",
+          "December 2026",
+          "Thu 17 Dec"
+        ],
+        "es": [
+          "Jueves, 17 de diciembre",
+          "Jueves, 17 dic",
+          "Jue, 17 dic",
+          "jue, 17 dic",
+          "Diciembre de 2026",
+          "Jue, 17 dic"
+        ],
+        "fr": [
+          "Jeudi 17 décembre",
+          "Jeudi 17 déc.",
+          "Jeu. 17 déc.",
+          "jeu. 17 déc.",
+          "Décembre 2026",
+          "Jeu 17 déc"
+        ],
+        "nl": [
+          "Donderdag 17 december",
+          "Donderdag 17 dec",
+          "Do 17 dec",
+          "do 17 dec",
+          "December 2026",
+          "Do 17 dec"
+        ],
+        "pt": [
+          "Quinta-feira, 17 de dezembro",
+          "Quinta-feira, 17/12",
+          "Quinta, 17/12",
+          "quinta, 17/12",
+          "Dezembro de 2026",
+          "Quinta, 17/12"
+        ]
+      },
+      "next": [
+        {
+          "at": "07:58",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "09:00",
+          "id": "t1",
+          "live": true,
+          "mins": 0
+        },
+        {
+          "at": "09:50",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "11:53",
+          "id": "t2",
+          "live": true,
+          "mins": 0
+        },
+        {
+          "at": "12:59",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "14:22",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "16:40",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "18:05",
+          "id": null,
+          "live": null,
+          "mins": null
+        }
+      ],
+      "placed": [
+        {
+          "height": 24.0,
+          "id": "t1",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 540.0
+        },
+        {
+          "height": 90.0,
+          "id": "t2",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 660.0
+        },
+        {
+          "height": 60.0,
+          "id": "t3",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 900.0
+        }
+      ],
+      "slots": [
+        {
+          "at": "08:00",
+          "count": 3,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Disponibilités (GMT) :\n- Jeu 17 déc : 09:15-11:00, 12:30-15:00, 16:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 7,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Jeu 17 déc : 09:15-11:00, 12:30-15:00, 16:00-18:00\n- Ven 18 déc : 09:15-10:00, 11:00-12:30, 14:00-18:00\n- Lun 21 déc : 09:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 3,
+          "lang": "en",
+          "mode": "day",
+          "text": "Availability (GMT):\n- Thu 17 Dec: 09:15-11:00, 12:30-15:00, 16:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 7,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Thu 17 Dec: 09:15-11:00, 12:30-15:00, 16:00-18:00\n- Fri 18 Dec: 09:15-10:00, 11:00-12:30, 14:00-18:00\n- Mon 21 Dec: 09:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 2,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Disponibilités (GMT) :\n- Jeu 17 déc : 13:15-15:00, 16:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 6,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Jeu 17 déc : 13:15-15:00, 16:00-18:00\n- Ven 18 déc : 09:15-10:00, 11:00-12:30, 14:00-18:00\n- Lun 21 déc : 09:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 2,
+          "lang": "en",
+          "mode": "day",
+          "text": "Availability (GMT):\n- Thu 17 Dec: 13:15-15:00, 16:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 6,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Thu 17 Dec: 13:15-15:00, 16:00-18:00\n- Fri 18 Dec: 09:15-10:00, 11:00-12:30, 14:00-18:00\n- Mon 21 Dec: 09:00-18:00"
+        },
+        {
+          "at": "19:00",
+          "count": 0,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Aucun créneau libre sur cette période."
+        },
+        {
+          "at": "19:00",
+          "count": 5,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Ven 18 déc : 09:15-10:00, 11:00-12:30, 14:00-18:00\n- Lun 21 déc : 09:00-18:00\n- Mar 22 déc : 09:00-18:00"
+        },
+        {
+          "at": "19:00",
+          "count": 0,
+          "lang": "en",
+          "mode": "day",
+          "text": "No free slots in this period."
+        },
+        {
+          "at": "19:00",
+          "count": 5,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Fri 18 Dec: 09:15-10:00, 11:00-12:30, 14:00-18:00\n- Mon 21 Dec: 09:00-18:00\n- Tue 22 Dec: 09:00-18:00"
+        }
+      ]
+    },
+    {
+      "agenda": [
+        {
+          "date": "2026-12-18",
+          "ids": [
+            "ad1",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        }
+      ],
+      "allDay": [
+        "ad1"
+      ],
+      "date": "2026-12-18",
+      "dates": {
+        "en": [
+          "Friday 18 December",
+          "Friday 18 Dec",
+          "Fri 18 Dec",
+          "Fri 18 Dec",
+          "December 2026",
+          "Fri 18 Dec"
+        ],
+        "es": [
+          "Viernes, 18 de diciembre",
+          "Viernes, 18 dic",
+          "Vie, 18 dic",
+          "vie, 18 dic",
+          "Diciembre de 2026",
+          "Vie, 18 dic"
+        ],
+        "fr": [
+          "Vendredi 18 décembre",
+          "Vendredi 18 déc.",
+          "Ven. 18 déc.",
+          "ven. 18 déc.",
+          "Décembre 2026",
+          "Ven 18 déc"
+        ],
+        "nl": [
+          "Vrijdag 18 december",
+          "Vrijdag 18 dec",
+          "Vr 18 dec",
+          "vr 18 dec",
+          "December 2026",
+          "Vr 18 dec"
+        ],
+        "pt": [
+          "Sexta-feira, 18 de dezembro",
+          "Sexta-feira, 18/12",
+          "Sexta, 18/12",
+          "sexta, 18/12",
+          "Dezembro de 2026",
+          "Sexta, 18/12"
+        ]
+      },
+      "next": [
+        {
+          "at": "07:58",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "09:00",
+          "id": "f1",
+          "live": true,
+          "mins": 0
+        },
+        {
+          "at": "09:50",
+          "id": "f2",
+          "live": false,
+          "mins": 10
+        },
+        {
+          "at": "11:53",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "12:59",
+          "id": "f3",
+          "live": true,
+          "mins": 0
+        },
+        {
+          "at": "14:22",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "16:40",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "18:05",
+          "id": null,
+          "live": null,
+          "mins": null
+        }
+      ],
+      "placed": [
+        {
+          "height": 24.0,
+          "id": "f1",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 540.0
+        },
+        {
+          "height": 60.0,
+          "id": "f2",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 600.0
+        },
+        {
+          "height": 90.0,
+          "id": "f3",
+          "lane": 0,
+          "lanes": 1,
+          "span": 1,
+          "top": 750.0
+        }
+      ],
+      "slots": [
+        {
+          "at": "08:00",
+          "count": 3,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Disponibilités (GMT) :\n- Ven 18 déc : 09:15-10:00, 11:00-12:30, 14:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 5,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Ven 18 déc : 09:15-10:00, 11:00-12:30, 14:00-18:00\n- Lun 21 déc : 09:00-18:00\n- Mar 22 déc : 09:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 3,
+          "lang": "en",
+          "mode": "day",
+          "text": "Availability (GMT):\n- Fri 18 Dec: 09:15-10:00, 11:00-12:30, 14:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 5,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Fri 18 Dec: 09:15-10:00, 11:00-12:30, 14:00-18:00\n- Mon 21 Dec: 09:00-18:00\n- Tue 22 Dec: 09:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 1,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Disponibilités (GMT) :\n- Ven 18 déc : 14:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 3,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Ven 18 déc : 14:00-18:00\n- Lun 21 déc : 09:00-18:00\n- Mar 22 déc : 09:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 1,
+          "lang": "en",
+          "mode": "day",
+          "text": "Availability (GMT):\n- Fri 18 Dec: 14:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 3,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Fri 18 Dec: 14:00-18:00\n- Mon 21 Dec: 09:00-18:00\n- Tue 22 Dec: 09:00-18:00"
+        },
+        {
+          "at": "19:00",
+          "count": 0,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Aucun créneau libre sur cette période."
+        },
+        {
+          "at": "19:00",
+          "count": 3,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Lun 21 déc : 09:00-18:00\n- Mar 22 déc : 09:00-18:00\n- Mer 23 déc : 09:00-18:00"
+        },
+        {
+          "at": "19:00",
+          "count": 0,
+          "lang": "en",
+          "mode": "day",
+          "text": "No free slots in this period."
+        },
+        {
+          "at": "19:00",
+          "count": 3,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Mon 21 Dec: 09:00-18:00\n- Tue 22 Dec: 09:00-18:00\n- Wed 23 Dec: 09:00-18:00"
+        }
+      ]
+    },
+    {
+      "agenda": [],
+      "allDay": [],
+      "date": "2026-12-19",
+      "dates": {
+        "en": [
+          "Saturday 19 December",
+          "Saturday 19 Dec",
+          "Sat 19 Dec",
+          "Sat 19 Dec",
+          "December 2026",
+          "Sat 19 Dec"
+        ],
+        "es": [
+          "Sábado, 19 de diciembre",
+          "Sábado, 19 dic",
+          "Sáb, 19 dic",
+          "sáb, 19 dic",
+          "Diciembre de 2026",
+          "Sáb, 19 dic"
+        ],
+        "fr": [
+          "Samedi 19 décembre",
+          "Samedi 19 déc.",
+          "Sam. 19 déc.",
+          "sam. 19 déc.",
+          "Décembre 2026",
+          "Sam 19 déc"
+        ],
+        "nl": [
+          "Zaterdag 19 december",
+          "Zaterdag 19 dec",
+          "Za 19 dec",
+          "za 19 dec",
+          "December 2026",
+          "Za 19 dec"
+        ],
+        "pt": [
+          "Sábado, 19 de dezembro",
+          "Sábado, 19/12",
+          "Sábado, 19/12",
+          "sábado, 19/12",
+          "Dezembro de 2026",
+          "Sábado, 19/12"
+        ]
+      },
+      "next": [
+        {
+          "at": "07:58",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "09:00",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "09:50",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "11:53",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "12:59",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "14:22",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "16:40",
+          "id": null,
+          "live": null,
+          "mins": null
+        },
+        {
+          "at": "18:05",
+          "id": null,
+          "live": null,
+          "mins": null
+        }
+      ],
+      "placed": [],
+      "slots": [
+        {
+          "at": "08:00",
+          "count": 1,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Disponibilités (GMT) :\n- Sam 19 déc : 09:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 3,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Lun 21 déc : 09:00-18:00\n- Mar 22 déc : 09:00-18:00\n- Mer 23 déc : 09:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 1,
+          "lang": "en",
+          "mode": "day",
+          "text": "Availability (GMT):\n- Sat 19 Dec: 09:00-18:00"
+        },
+        {
+          "at": "08:00",
+          "count": 3,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Mon 21 Dec: 09:00-18:00\n- Tue 22 Dec: 09:00-18:00\n- Wed 23 Dec: 09:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 1,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Disponibilités (GMT) :\n- Sam 19 déc : 13:15-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 3,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Lun 21 déc : 09:00-18:00\n- Mar 22 déc : 09:00-18:00\n- Mer 23 déc : 09:00-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 1,
+          "lang": "en",
+          "mode": "day",
+          "text": "Availability (GMT):\n- Sat 19 Dec: 13:15-18:00"
+        },
+        {
+          "at": "13:07",
+          "count": 3,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Mon 21 Dec: 09:00-18:00\n- Tue 22 Dec: 09:00-18:00\n- Wed 23 Dec: 09:00-18:00"
+        },
+        {
+          "at": "19:00",
+          "count": 0,
+          "lang": "fr",
+          "mode": "day",
+          "text": "Aucun créneau libre sur cette période."
+        },
+        {
+          "at": "19:00",
+          "count": 3,
+          "lang": "fr",
+          "mode": "week",
+          "text": "Disponibilités (GMT) :\n- Lun 21 déc : 09:00-18:00\n- Mar 22 déc : 09:00-18:00\n- Mer 23 déc : 09:00-18:00"
+        },
+        {
+          "at": "19:00",
+          "count": 0,
+          "lang": "en",
+          "mode": "day",
+          "text": "No free slots in this period."
+        },
+        {
+          "at": "19:00",
+          "count": 3,
+          "lang": "en",
+          "mode": "week",
+          "text": "Availability (GMT):\n- Mon 21 Dec: 09:00-18:00\n- Tue 22 Dec: 09:00-18:00\n- Wed 23 Dec: 09:00-18:00"
+        }
+      ]
+    }
+  ],
+  "searches": [
+    {
+      "groups": [],
+      "q": "copilot"
+    },
+    {
+      "groups": [
+        {
+          "date": "2026-12-16",
+          "ids": [
+            "w1",
+            "w2",
+            "w5",
+            "w6"
+          ]
+        },
+        {
+          "date": "2026-12-17",
+          "ids": [
+            "t1",
+            "t3"
+          ]
+        },
+        {
+          "date": "2026-12-18",
+          "ids": [
+            "f1",
+            "f2"
+          ]
+        }
+      ],
+      "q": "teams"
+    },
+    {
+      "groups": [
+        {
+          "date": "2026-12-14",
+          "ids": [
+            "ad1"
+          ]
+        },
+        {
+          "date": "2026-12-16",
+          "ids": [
+            "w1",
+            "w2",
+            "w3",
+            "w4",
+            "w5",
+            "w6",
+            "w7"
+          ]
+        },
+        {
+          "date": "2026-12-17",
+          "ids": [
+            "t1",
+            "t2",
+            "t3"
+          ]
+        },
+        {
+          "date": "2026-12-18",
+          "ids": [
+            "f1",
+            "f2",
+            "f3"
+          ]
+        }
+      ],
+      "q": "a"
+    },
+    {
+      "groups": [],
+      "q": "dé"
+    },
+    {
+      "groups": [],
+      "q": "zzzz"
+    },
+    {
+      "groups": [
+        {
+          "date": "2026-12-14",
+          "ids": [
+            "ad1"
+          ]
+        },
+        {
+          "date": "2026-12-16",
+          "ids": [
+            "w1",
+            "w2",
+            "w3",
+            "w4",
+            "w5",
+            "w6",
+            "w7"
+          ]
+        },
+        {
+          "date": "2026-12-17",
+          "ids": [
+            "t1",
+            "t2",
+            "t3"
+          ]
+        },
+        {
+          "date": "2026-12-18",
+          "ids": [
+            "f1",
+            "f2",
+            "f3"
+          ]
+        }
+      ],
+      "q": "@"
+    }
+  ],
+  "state": {
+    "enabledCalendarIds": [],
+    "minFreeSlotMinutes": 30,
+    "showDeclined": true,
+    "workdayEndHour": 18,
+    "workdayStartHour": 9
+  },
+  "titlesSorted": [
+    "_x",
+    "-x",
+    "(Hold)",
+    "[Hold]",
+    "🎄 tree",
+    "1:1 with Alex",
+    "10:00 sync",
+    "9 sync",
+    "Å",
+    "a b",
+    "a-b",
+    "ab",
+    "bank holiday",
+    "Bank Holiday",
+    "Customer demo · Contoso",
+    "Daily stand-up",
+    "Design review: mobile onboarding",
+    "Docs review deadline",
+    "e",
+    "é",
+    "ete",
+    "Ete",
+    "Été",
+    "Focus time",
+    "Interview: frontend engineer",
+    "Lunch with Jordan",
+    "Product launch week",
+    "Quarterly planning",
+    "Release 2.4 code freeze",
+    "Roadmap sync",
+    "Sprint retro",
+    "Team lunch",
+    "tree 🎄",
+    "zoe",
+    "Zoë"
+  ],
+  "zone": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ]
+}

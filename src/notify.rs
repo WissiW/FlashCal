@@ -9,7 +9,7 @@ use windows::Win32::System::Registry::*;
 /// start-with-Windows entry (Run value "FlashCal") carry over. Data stays in its own folder.
 pub const AUMID: &str = "FlashCal.App";
 const RUN_VALUE: &str = "FlashCal";
-/// Run value of the 2.0 previews (takeover before the public ids), removed on sight
+/// Run value of the 2.0 previews (before the public ids), removed on sight
 pub const PREVIEW_RUN_VALUE: &str = "FlashCal Native";
 
 /// FLASHCAL_SANDBOX=<name>: every registry write goes under HKCU\Software\FlashCal-Sandbox\<name>
@@ -30,7 +30,7 @@ fn set_str(key: HKEY, name: &str, val: &str) -> bool {
 }
 
 /// HKCU\Software\Classes\AppUserModelId\FlashCal.App so toasts show "FlashCal" and the icon
-/// (v1.3 writes the same key at its start, so a handback re-points the icon to its own file)
+/// (v1.3 writes the same key at its start, so a rollback to 1.3 re-points the icon to its own file)
 pub fn register_aumid() {
     let ico = crate::model::own_dir().join("flashcal.ico");
     if !ico.exists() { let _ = std::fs::create_dir_all(crate::model::own_dir()); let _ = std::fs::write(&ico, include_bytes!("../assets/flashcal.ico")); }
@@ -58,6 +58,7 @@ pub fn toast(title: &str, sub: &str, action: Option<(&str, &str)>) -> windows::c
 
 /// Builds the notifier and a reminder toast without showing it (self-test). Registers nothing:
 /// the self-test must not write the shared FlashCal.App key.
+#[cfg(feature = "proof")]
 pub fn check() -> windows::core::Result<()> {
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(r#"<toast scenario="reminder"><visual><binding template="ToastGeneric"><text>a</text><text>b</text></binding></visual><actions><action content="Join" activationType="protocol" arguments="https://teams.microsoft.com/" /></actions></toast>"#))?;
@@ -74,7 +75,7 @@ pub fn autostart_enabled() -> bool {
 
 /// v1.3 AutoStartManager.Apply, run at every start: the entry follows the setting and points
 /// at this exe (so a zip over the 1.3 folder keeps the same entry). The preview entry goes.
-/// Off only removes an entry that points at this exe: after a handback, the entry is v1.3's.
+/// Off only removes an entry that points at this exe: after a rollback to 1.3, the entry is v1.3's.
 pub fn apply_autostart(on: bool) -> bool {
     set_run_value(PREVIEW_RUN_VALUE, None);
     let me = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
@@ -104,14 +105,14 @@ pub fn set_autostart(on: bool) -> bool {
     }
 }
 
-// ---- registry helpers for the switch from v1.3 (takeover / handback) ----
+// ---- start-with-Windows entry ----
 /// A Run value read: Ok(true) found, Ok(false) really absent, Err for any other failure
 pub fn run_read(code: windows::Win32::Foundation::WIN32_ERROR) -> Result<bool, String> {
     if code == windows::Win32::Foundation::ERROR_SUCCESS { Ok(true) } else if code == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND { Ok(false) } else { Err(format!("start entry not readable (error {})", code.0)) }
 }
 
 /// A Run value, None when absent; a value that cannot be read (access, too long) is an error,
-/// never "absent" (takeover and handback decide on it)
+/// never "absent"
 pub fn run_value_checked(name: &str) -> Result<Option<String>, String> {
     let k = wide(&run_key());
     let v = wide(name);
@@ -137,4 +138,3 @@ pub fn set_run_value(name: &str, val: Option<&str>) -> bool {
         ok
     }
 }
-pub const OWN_RUN_VALUE: &str = RUN_VALUE;

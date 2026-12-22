@@ -1,6 +1,6 @@
 //! Work IQ MCP client (persistent `workiq.exe mcp` stdio session, JSON-RPC 2.0), same
-//! zero-friction strategy as v1.3 WorkIqMcpClient: no Entra app, silent child process,
-//! 10-minute idle shutdown, EULA auto-accept. Adds a wait for the `fetch` tool after a
+//! zero-friction strategy as v1.3 WorkIqMcpClient: no Entra app, silent child process, EULA
+//! auto-accept. The child stays only while the user can act (keep_child), 10 minutes at most. Adds a wait for the `fetch` tool after a
 //! (re)start, because the server announces its tools late (tools.listChanged).
 
 use crate::model::{Attendee, Cache, Calendar, Event, Settings, log};
@@ -571,6 +571,17 @@ pub fn apply_settings(st: &mut Settings, mut s: Settings, pending: &mut Vec<Stri
     gone
 }
 
+/// The flyout is on screen (set by the UI thread): the Work IQ child stays warm for clicks
+pub static UI_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// After an RSVP or a new event, the child stays warm this long (a second click, the quick sync)
+pub const WARM_AFTER_WRITE: StdDuration = StdDuration::from_secs(90);
+/// Keep the Work IQ child between commands? Only while the user can act: the flyout on screen,
+/// or a write just done. Hidden, it closes after each sync (the next sync pays its start, unseen):
+/// a 10-minute idle stop never fired, the 3-minute sync kept 40 to 100 MB resident all day.
+pub fn keep_child(visible: bool, warm_until: Option<Instant>, now: Instant) -> bool {
+    visible || warm_until.map(|t| now < t).unwrap_or(false)
+}
+
 /// Background worker owning the MCP child. Results go to `out` and the UI is woken by `wake`.
 pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>>, wake: impl Fn() + Send + 'static) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
@@ -581,6 +592,8 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
         let mut client: Option<Mcp> = None;
         let mut http: Option<crate::net::WinHttp> = None;
         let idle = StdDuration::from_secs(600);
+        let mut warm_until: Option<Instant> = None;
+        let visible = || UI_VISIBLE.load(std::sync::atomic::Ordering::SeqCst);
         let mut links = crate::links::load();
         // commands that arrived while invitations were being read: they run first
         let mut stash: std::collections::VecDeque<Cmd> = Default::default();
@@ -601,6 +614,10 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                 Err(RecvTimeoutError::Timeout) => {
                     if client.as_ref().map(|c| c.last_use.elapsed() > idle).unwrap_or(false) {
                         log("[mcp] stopping idle workiq mcp child after 10m");
+                        client = None;
+                    } else if client.is_some() && !keep_child(visible(), warm_until, Instant::now()) {
+                        // hidden since the last command, or the warm time after a write is over
+                        log("[mcp] workiq closed (flyout hidden)");
                         client = None;
                     }
                     continue;
@@ -698,6 +715,10 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                             out.lock().unwrap().push(Msg::Failed(e));
                         }
                     }
+                    if client.is_some() && !keep_child(visible(), warm_until, Instant::now()) {
+                        log("[mcp] workiq closed after a hidden sync");
+                        client = None;
+                    }
                     wake();
                 }
                 Cmd::FindLink(id) => {
@@ -752,6 +773,7 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     wake();
                 }
                 Cmd::Create(path, body, cal, session) => {
+                    warm_until = Some(Instant::now() + WARM_AFTER_WRITE);
                     let r = ensure(&mut client).and_then(|_| create(client.as_mut().unwrap(), &path, body, &cal));
                     log(&format!("[mcp] create event: {}", match &r { Ok(_) => "ok", Err(e) => e.as_str() }));
                     if let Ok(ev) = &r { cache.events.push(ev.clone()); cache.finalize(); let _ = crate::model::save_cache(&cache); }
@@ -759,6 +781,7 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     wake();
                 }
                 Cmd::Rsvp(id, verb) => {
+                    warm_until = Some(Instant::now() + WARM_AFTER_WRITE);
                     let r = ensure(&mut client).and_then(|_| rsvp(client.as_mut().unwrap(), &id, &verb));
                     out.lock().unwrap().push(Msg::RsvpDone(id, verb, r));
                     wake();
@@ -772,6 +795,17 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workiq_stays_warm_only_while_the_user_can_act() {
+        let now = Instant::now();
+        assert!(keep_child(true, None, now), "flyout on screen: warm for a click");
+        assert!(!keep_child(false, None, now), "hidden, nothing written: closed after the sync");
+        assert!(keep_child(false, Some(now + StdDuration::from_secs(30)), now), "hidden right after an RSVP or a new event");
+        assert!(!keep_child(false, Some(now), now), "the warm time is over");
+        assert!(!keep_child(false, Some(now - StdDuration::from_secs(1)), now));
+        assert_eq!(WARM_AFTER_WRITE, StdDuration::from_secs(90));
+    }
 
     #[test]
     fn bug10_x64_build_picks_the_x64_workiq_first() {

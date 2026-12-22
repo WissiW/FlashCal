@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # Full proof run for one architecture, in a sandboxed data folder (copies of the v1.3 data and of
 # the FlashCal 2 settings; the running app's own files are never written):
-#   unit tests (native or emulated x64), real Work IQ sync, self-test, crash recovery, layout parity
-#   with v1.3's layout.js, layered = one-pass pixels, ICS parity with v1.3's parser, benches (5 runs).
-# usage: scripts/prove_arch.sh arm64|x64        (results in docs/metrics/<arch>/)
+#   unit tests (native or emulated x64), real Work IQ sync, self-test, crash recovery, v1.3 parity
+#   (frozen layout and ICS goldens), layered = one-pass pixels, snapshots, benches (5 runs).
+# Default run: every functional check, a 2-round self-test (1 round for x64 under emulation, whose
+# memory checks are not judged). --full (or FCR_PROOF_FULL=1) adds the 40-round ARM64 soak (memory
+# drift) and the benches: before a release, and whenever the render path changed (prove_all.sh).
+# usage: scripts/prove_arch.sh arm64|x64 [--full]        (results in docs/metrics/<arch>/)
 # Set FCR_PROOF_INJECT_FAIL=layered to verify a failing pixel check survives tee and fails the run.
 set -u
 set -o pipefail
 cd "$(dirname "$0")/.." || exit 1
-V13_REPO=${V13_REPO:-../FlashCal}
 ARCH=${1:-arm64}
+FULL=${FCR_PROOF_FULL:-0}; [ "${2:-}" = --full ] && FULL=1
 if [ -n "${RUST_ENV:-}" ]; then source "$RUST_ENV"; fi
-# same flags as package.sh, so the exe proven here is the one shipped
+# same flags as package.sh; the proven exe adds the test modes (cargo feature `proof`), the
+# shipped one is built without them by package.sh
 source scripts/release_flags.sh || exit 1
 case $ARCH in
   arm64) TGT="--target aarch64-pc-windows-gnullvm"; BIN=target/aarch64-pc-windows-gnullvm/release/FlashCalRs.exe ;;
@@ -27,10 +31,12 @@ cp "$REAL13/settings.json" "$REAL13/cache.json" "$S/Local/FlashCal/" || exit 1
 cp "$REAL2/settings.json" "$S/Local/FlashCal-Rust/" 2>/dev/null || true
 [ -f "$REAL2/backdrop.png" ] && cp "$REAL2/backdrop.png" "$S/Local/FlashCal-Rust/"
 # the exe under test is a copy (cargo cannot overwrite a running exe, and nothing locks target/)
-if ! cargo build --release $TGT > "$S/build.log" 2>&1; then
+T0=$SECONDS
+if ! cargo build --release $TGT --features proof > "$S/build.log" 2>&1 || ! cargo test --release $TGT --features proof --no-run >> "$S/build.log" 2>&1; then
   grep -i error "$S/build.log" >&2 || tail -20 "$S/build.log" >&2
   exit 1
 fi
+BUILD_S=$((SECONDS - T0))
 E="$S/FlashCalRs.exe"; cp "$BIN" "$E" || exit 1
 LOCALAPPDATA=$(cygpath -w "$S/Local") || exit 1
 export LOCALAPPDATA FLASHCAL_SANDBOX="proof-$ARCH"
@@ -40,7 +46,7 @@ py() { python -c "$1" || fail=1; }
 
 step "unit tests ($ARCH)"
 rm -f "$M/unit-tests.txt" || exit 1
-cargo test --release $TGT 2>&1 | grep -E "test result|FAILED|panicked" | tee "$M/unit-tests.txt" || fail=1
+cargo test --release $TGT --features proof 2>&1 | grep -E "test result|FAILED|panicked" | tee "$M/unit-tests.txt" || fail=1
 if ! grep -q "test result: ok" "$M/unit-tests.txt" || grep -q FAILED "$M/unit-tests.txt"; then fail=1; fi
 
 step "real Work IQ sync (fast 8 days, then full 42 days)"
@@ -49,24 +55,24 @@ rm -f "$M/sync-once.json" || exit 1
 py "import json; d=json.load(open('$M/sync-once.json')); print({k: d.get(k) for k in ('ok','mcpStartMs','fastSyncMs','fullSyncMs','events','calendars','withJoin')}); assert d['ok']"
 py "import os, json; p=os.path.join(os.environ['LOCALAPPDATA'],'FlashCal-Rust','cache.json'); c=json.load(open(p,encoding='utf-8-sig')); m=max((len(e.get('attendees') or []) for e in c['events']), default=0); print('cache', os.path.getsize(p), 'bytes,', len(c['events']), 'events, max stored attendees', m); assert m <= 25"
 
-step "self-test"
-# WARP and DirectWrite caches warm up over 7 to 18 rounds. Judge drift on the second half of 40 rounds.
+# WARP and DirectWrite caches warm up over 7 to 18 rounds: drift is judged on the second half of
+# 40 rounds, in a full run on ARM64 only. Every functional check runs from round 1.
+ROUNDS=2; [ "$FULL" = 1 ] && ROUNDS=40; [ "$ARCH" = x64 ] && ROUNDS=1
+step "self-test ($ROUNDS rounds)"
 rm -f "$M/selftest.json" || exit 1
-FCR_ST_ROUNDS=40 "$E" --selftest "$M/selftest.json" || fail=1
+FCR_ST_ROUNDS=$ROUNDS "$E" --selftest "$M/selftest.json" || fail=1
 py "import json; d=json.load(open('$M/selftest.json')); print('ok', d['ok'], 'renders', d['renders'], 'actions', d['actions'], 'mem per round', d['privateMB_afterEachRound'][:3], '...', d['privateMB_afterEachRound'][-2:], 'hidden', d['privateMB_afterHide'], 'released', d['privateMB_afterRelease']); [print('  FAIL', c['check']) for c in d['checks'] if not c['pass']]; assert d['ok']"
 
-step "crash recovery (workiq killed mid-session)"
+step "crash recovery (workiq killed mid-session), then the child closed after a hidden sync"
 rm -f "$M/recovery.json" || exit 1
 "$E" --test-recovery "$M/recovery.json" || fail=1
 py "import json; d=json.load(open('$M/recovery.json')); print(d); assert d.get('pass')"
 
-step "layout parity with v1.3 layout.js (both caches)"
-for c in "$LOCALAPPDATA\\FlashCal\\cache.json" "$LOCALAPPDATA\\FlashCal-Rust\\cache.json"; do
-  rm -f "$M/parity-report.json" "$M/parity-rust.json" || exit 1
-  if ! "$E" --dump-layout "$M/parity-rust.json" --cache "$c"; then fail=1; continue; fi
-  node scripts/parity.mjs "$V13_REPO/src/FlashCal.App/wwwroot" "$c" "$M/parity-rust.json" "$M/parity-report.json" | tail -2 || fail=1
-  py "import json; d=json.load(open('$M/parity-report.json')); assert d['diffCount'] == 0 and d['checks'] > 1000, d['kinds']"
-done
+step "v1.3 parity, frozen (layout and ICS goldens, tests/golden/)"
+rm -f "$M/golden.txt" || exit 1
+FCR_GOLDEN_STRICT=1 cargo test --release $TGT --features proof golden -- --nocapture --test-threads=1 2>&1 | grep -E "golden (ICS|layout)|test result|FAILED|panicked" | tee "$M/golden.txt" || fail=1
+grep -q "test result: ok. 2 passed" "$M/golden.txt" || fail=1
+[ "$(grep -c "differences 0" "$M/golden.txt")" -eq 6 ] || fail=1
 
 step "layered window = one-pass render"
 rm -f "$M/layered.txt" || exit 1
@@ -76,10 +82,6 @@ if [ "${FCR_PROOF_INJECT_FAIL:-}" = layered ]; then
 fi
 FCR_EXE=$(cygpath -w "$E") FCR_CACHE="$LOCALAPPDATA\\FlashCal\\cache.json" python "${layered[@]}" | tee "$M/layered.txt" || fail=1
 [ -s "$M/layered.txt" ] || fail=1
-
-step "ICS parity with v1.3 Ical.Net parser"
-rm -f "$M/ics-parity.txt" || exit 1
-scripts/ics_parity.sh "$E" "$(cygpath -m "$S")/ics-parity" | tee "$M/ics-parity.txt" |  grep -E "==|differ|missing|extra|failed|  " | sed -n '1,20p' || fail=1
 
 step "snapshots"
 rm -f "$M"/snap-*.png || exit 1
@@ -95,10 +97,14 @@ n=$(find "$M" -maxdepth 1 -name 'snap-*.png' -size +0 | wc -l)
 echo "$n snapshots"
 [ "$n" -eq 4 ] || fail=1
 
-step "benches (5 runs + floor)"
-rm -f "$M/bench.txt" || exit 1
-FCR_EXE=$(cygpath -w "$E") FCR_METRICS=$(cygpath -w "$PWD/$M") python scripts/bench_all.py 5 | tee "$M/bench.txt" || fail=1
-[ -s "$M/bench.txt" ] || fail=1
+if [ "$FULL" = 1 ]; then
+  step "benches (5 runs + floor)"
+  rm -f "$M/bench.txt" || exit 1
+  FCR_EXE=$(cygpath -w "$E") FCR_METRICS=$(cygpath -w "$PWD/$M") python scripts/bench_all.py 5 | tee "$M/bench.txt" || fail=1
+  [ -s "$M/bench.txt" ] || fail=1
+else
+  step "benches: not in a default run (--full)"
+fi
 
-echo "== $ARCH: $([ $fail = 0 ] && echo ALL PASS || echo FAILURES)"
+echo "== $ARCH: $([ $fail = 0 ] && echo ALL PASS || echo FAILURES) ($([ "$FULL" = 1 ] && echo full || echo default) run, $((SECONDS - T0 - BUILD_S)) s of checks after $BUILD_S s of cargo build)"
 exit $fail

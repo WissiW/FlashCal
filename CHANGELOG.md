@@ -2,6 +2,22 @@
 
 All notable changes to FlashCal are documented in this file.
 
+## [v2.0.6] - 2026-12-22
+
+Lighter in the background and a smaller exe.
+
+### Changed
+- The Work IQ helper (`workiq.exe`) now runs only while you can use it. It closes after each background sync while the flyout is hidden, and stays ready while the flyout is open and for 90 s after you answer an invitation or create a meeting. Before, its 10-minute idle stop never came, because a sync runs every 3 minutes: the helper kept 40 to 100 MB in memory all day. Hidden, FlashCal and its helper now use 7.7 MB between syncs instead of 97 MB (median over 10 minutes, 2.0.5 and 2.0.6 side by side on the same data). Each background sync starts the helper again: about 2 s that you do not see, and more processor time (8.3 s instead of 3.2 s over the same 10 minutes).
+- The released exe no longer holds the test modes (`--selftest`, `--bench`, `--snapshot`, `--dump-layout`, `--sync-once`, `--test-recovery`, `--ics-dump`, `--ics-probe`): run by hand, they could leave test files in your data folder. They are in a separate test build (`cargo build --features proof`) that runs them only with `LOCALAPPDATA` pointed at a temporary folder, and the release check fails an exe that still holds them. The ARM64 exe goes from 1,189,888 to 1,079,808 bytes (1.13 to 1.03 MB), the x64 exe from 1,386,496 to 1,257,472 bytes (1.32 to 1.20 MB).
+
+### Removed
+- `--takeover` and `--handback`, maintainer tools that moved a PC from the 2.0 previews to 2.0 and back to 1.3. Updating from 1.3 by extracting the zip over the old folder works as before.
+
+### Development
+- The comparisons with FlashCal 1.3 (the layout of every day, free slots, agenda, search, and the ICS parser on the test feeds) are frozen outputs in `tests/golden/`, checked by `cargo test --features proof`. Each one was checked against 1.3 itself before it was frozen, with 0 differences apart from the intentional ones listed in this changelog (2.0.4 meeting links, 2.0.5 UTC offsets of free slots across a clock change), so the proofs no longer need the .NET SDK, Node.js or the 1.3 source tree. A new fictional calendar (`tests/fixtures/layout_synth.json`, 684 meetings over 125 days, the spring clock change included) covers dense days, short meetings and all-day spans.
+- `scripts/prove_all.sh` runs every functional check in about 2 minutes plus the build, instead of about 30 minutes. `--full` adds the 40-round memory soak and the benchmarks, and a run turns full by itself when the rendering code changed since the last full run. The upgrade test waits for the first sync instead of a fixed 45 s.
+- The layout dump used for the 1.3 comparison now applies the flyout's own calendar rule (no calendar selected = the default calendar).
+
 ## [v2.0.5] - 2026-12-22
 
 Fixes from a second strict review (2.0.4).
@@ -155,6 +171,7 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
+[v2.0.6]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.6
 [v2.0.5]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.5
 [v2.0.4]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.4
 [v2.0.3]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.3

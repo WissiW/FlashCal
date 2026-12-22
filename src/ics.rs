@@ -560,6 +560,7 @@ fn occ_bounds(o: &Occ) -> (i64, i64) {
 }
 
 /// v1.3 ExpandCalendarEvents: occurrences overlapping [start, end), 1000 max, mapped to events
+#[cfg(any(feature = "proof", test))]
 pub fn expand(feed: &Feed, cal_id: &str, preset: &str, start: i64, end: i64) -> Vec<Event> { expand_checked(feed, cal_id, preset, start, end).0 }
 
 /// `expand`, whether a work limit cut the feed (its events are then incomplete: the caller

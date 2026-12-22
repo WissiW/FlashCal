@@ -1,10 +1,12 @@
-"""Release gate: no build-machine path in a shipped exe.
+"""Release gate: no build-machine path and no test mode in a shipped exe.
 
 Rust embeds the source path of every panic location. Without --remap-path-prefix those are the
 build PC's folders (user name, cargo registry, repo folder). This fails when one of these terms
 appears in FlashCal.exe, as ASCII or UTF-16 (either byte order), case-insensitive: this PC's user
 name, user folders, OneDrive and every line of the untracked file .private-terms (private host
 names and the like).
+The test modes (--selftest, --bench, ...) live in the `proof` build only: the shipped exe must
+not hold their flags, since run by hand they write test files into the user's data folder.
 usage: python scripts/check_binary.py <FlashCal.exe or release zip>...
 """
 import os, sys, zipfile
@@ -44,17 +46,29 @@ def hits(data, words):
     return out
 
 
+PROOF_FLAGS = ["--selftest", "--bench", "--snapshot", "--dump-layout", "--sync-once", "--test-recovery", "--ics-dump", "--ics-probe"]
+
+
+def proof_flags(data):
+    """test-mode flags found in an exe (ASCII or UTF-16 LE)"""
+    return [f for f in PROOF_FLAGS if f.encode("ascii") in data or f.encode("utf-16-le") in data]
+
+
 def main(paths):
     words = terms()
     bad = 0
     for p in paths:
         for name, data in exes(p):
             h = hits(data, words)
+            pf = proof_flags(data)
+            if pf:
+                bad = 1
+                print(f"FAIL {name}: test modes left in the shipped exe: " + ", ".join(pf))
             if h:
                 bad = 1
                 print(f"FAIL {name}: build-machine traces: " + ", ".join(h))
-            else:
-                print(f"ok   {name}: {len(data)} bytes, no build-machine path ({len(words)} terms, ASCII and UTF-16 LE/BE)")
+            elif not pf:
+                print(f"ok   {name}: {len(data)} bytes, no build-machine path ({len(words)} terms, ASCII and UTF-16 LE/BE), no test mode")
     return bad
 
 

@@ -15,7 +15,7 @@ files = open("dist/.tracked.txt", encoding="utf-8").read().splitlines()
 def public(f):
     if f.startswith("docs/shots/"): return os.path.basename(f).startswith("readme-")  # fictional data only
     if f.startswith("docs/metrics/") or f.startswith("docs/arch"): return False
-    if f in ("docs/why-rust-comparison.original.png", "scripts/visual_check.py", "tests/fixtures/edge_cases.json") or f.endswith(".exe"): return False
+    if f in ("docs/why-rust-comparison.original.png", "scripts/visual_check.py", "tests/fixtures/edge_cases.json", "tests/golden/layout-edge_cases.json") or f.endswith(".exe"): return False
     return True
 keep = [f for f in files if public(f)]
 for f in keep:

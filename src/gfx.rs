@@ -47,6 +47,7 @@ pub struct Gfx {
     backdrop: RefCell<Option<(u32, u32, ID2D1Bitmap1)>>,
     typo: IDWriteTypography,
     icons: HashMap<&'static str, Vec<Icon>>,
+    #[cfg_attr(not(feature = "proof"), allow(dead_code))]
     pub warp: bool,
 }
 
@@ -704,6 +705,7 @@ impl Gfx {
     }
 
     /// Offscreen render to BGRA pixels (premultiplied) for PNG snapshots.
+    #[cfg(any(feature = "proof", test))]
     pub fn render_offscreen(&self, w: u32, h: u32, dpi: f32, draw: &mut dyn FnMut(&Gfx)) -> Result<Vec<u8>> {
         unsafe {
             let pf = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
