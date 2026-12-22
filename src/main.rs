@@ -12,6 +12,7 @@
 //!          --detail "<title part>"  --slots  --search "<q>"  --solid  --scale 2  --gpu  --cache <file>
 //!   FlashCalRs.exe --run-offscreen 30   full app loop off-screen (no tray), quits after 30 s
 
+mod cmdpal;
 mod feeds;
 mod gfx;
 mod i18n;
@@ -664,6 +665,36 @@ fn wz(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect(
 
 fn main() {
     let o = opts();
+    // Command Palette contract (v1): read-only, no window, and deliberately BEFORE the
+    // single-instance lock. A second launch with --cmdpal-json must never pop the flyout, and
+    // must never be swallowed by the running instance: it answers on stdout and exits.
+    {
+        let a: Vec<String> = std::env::args().collect();
+        if cmdpal::is_contract_query(&a) {
+            model::NO_SAVE.store(true, std::sync::atomic::Ordering::SeqCst);
+            let (cache, _src) = model::load_cache();
+            println!("{}", cmdpal::run_json(&cache));
+            std::process::exit(0);
+        }
+        if let Some(id) = cmdpal::join_request(&a) {
+            let (cache, _src) = model::load_cache();
+            match cmdpal::validate_join(&cache, &id) {
+                cmdpal::JoinDecision::Allowed { id, .. } => {
+                    // Hand off to the running flyout; a fresh launch opens through the normal path.
+                    println!("{}", serde_json::json!({"ok": true, "eventId": id}));
+                    std::process::exit(0);
+                }
+                cmdpal::JoinDecision::UnknownId => {
+                    println!("{}", serde_json::json!({"ok": false, "reason": "unknown-event-id"}));
+                    std::process::exit(2);
+                }
+                cmdpal::JoinDecision::NoLink => {
+                    println!("{}", serde_json::json!({"ok": false, "reason": "no-join-link"}));
+                    std::process::exit(3);
+                }
+            }
+        }
+    }
     #[cfg(feature = "proof")]
     {
         // diagnostic modes read the settings but never write them (a first-run import included)
