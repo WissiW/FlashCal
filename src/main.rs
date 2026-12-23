@@ -696,9 +696,10 @@ enum Tick { Full, Ring, Nothing }
 fn ring_tick(phase_now: u64, phase_drawn: u64, live: bool, inline: bool) -> Tick {
     if phase_now != phase_drawn || inline { Tick::Full } else if live { Tick::Ring } else { Tick::Nothing }
 }
-/// 2.0.7: the timer that turns the answer ring, in ms (None: stopped). It runs only while an
-/// answer is on its way and the flyout is on screen; with Windows animations off, one slow tick
-/// is enough to show the static mark.
+/// 2.0.7: the timer that turns the answer ring, in ms (None: stopped). It runs only while a
+/// ring can be seen (2.0.9: the detail sheet of a meeting whose answer is on its way, App::
+/// ring_on_screen) and the flyout is on screen; with Windows animations off, one slow tick is
+/// enough to show the static mark.
 fn spin_timer_ms(pending: bool, visible: bool, reduce_motion: bool) -> Option<u32> {
     if !pending || !visible { None } else if reduce_motion { Some(250) } else { Some(SPIN_TICK_MS) }
 }
@@ -1051,7 +1052,8 @@ fn main() {
                         // a lost wake: the answers waiting in the inbox are read anyway
                         if id == 4 && !inbox.lock().unwrap().is_empty() { push(Ev::Sync); }
                         if id == 4 && app.busy_watchdog(Instant::now()) { let m = app.tr.x.workiq_failed; app.toast(m); }
-                        // an answer with no reply in 30 s: its buttons come back with the error
+                        // an answer with no reply in 30 s says "still waiting" once and keeps its buttons
+                        // locked; with no result in 10 min (BUSY_LIMIT) they come back, "not confirmed"
                         if id == 4 { if let Some(m) = app.rsvp_watchdog(Instant::now()) { app.toast(m); model::log(if m == app.tr.x.rsvp_still_waiting { "[ui] an answer got no reply in 30 s: still waiting" } else { "[ui] an answer got no reply in 10 min: its buttons are free again" }); } }
                         if id == 4 && !tray_ok { nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; tray_ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool(); if tray_ok { model::log("[ui] tray icon added"); } }
                         if id == 4 && !win.visible && win.gpu.is_some() && win.hidden_at.elapsed().as_secs() >= RELEASE_AFTER_S { win.release_gpu(); model::log("[ui] hidden 60 s: graphics released"); }
@@ -1166,8 +1168,9 @@ fn main() {
             // does not wait for it (it still closes once hidden, mcp::keep_child)
             if warm_on_show(was_visible, win.visible, offscreen, app.has_workiq) { let _ = worker.send(mcp::Cmd::Warm); }
             was_visible = win.visible;
-            // the answer ring turns only while an answer is awaited on screen (timer 7)
-            let spin = spin_timer_ms(!app.rsvp_pending.is_empty(), win.visible, app.reduce_motion);
+            // the answer ring turns only while it can be seen (timer 7); it starts again when the
+            // sheet of a meeting whose answer still waits opens again
+            let spin = spin_timer_ms(app.ring_on_screen(), win.visible, app.reduce_motion);
             if spin != spin_on {
                 match spin { Some(ms) => { SetTimer(Some(hwnd), 7, ms, None); } None => { let _ = KillTimer(Some(hwnd), 7); } }
                 spin_on = spin;
@@ -1375,7 +1378,8 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
         Act::CreateDate => { app.month_view = app.form.date; app.month_for_create = true; app.pop = ui::Pop::Month; app.pop_t0 = Instant::now() - std::time::Duration::from_millis(400); }
         Act::MoreInOutlook => { let _ = open_url("https://outlook.office.com/calendar/deeplink/compose"); }
         Act::Create => submit_create(app, worker),
-        Act::Refresh => { app.want_sync = Some(mcp::Trigger::Manual); }
+        // 2.0.9: by hand, Work IQ is tried again even inside its 60 s back-off after a failed start
+        Act::Refresh => { let _ = worker.send(mcp::Cmd::Retry); app.want_sync = Some(mcp::Trigger::Manual); }
         Act::Pin => {
             // v1.3 setPinned: saved, and the current place becomes the detached position
             app.pinned = !app.pinned;
@@ -1435,7 +1439,7 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
             if app.rsvp_waiting(&k.0).is_some() { return; }
             let id = app.cache.events[i].id.clone();
             let seq = app.rsvp_next_seq();
-            if worker.send(mcp::Cmd::Rsvp(id, verb.to_string(), k.1, Instant::now(), seq)).is_err() { let m = app.tr.x.workiq_failed; app.toast(m); }
+            if worker.send(mcp::Cmd::Rsvp(id, verb.to_string(), k.1, Instant::now(), seq)).is_err() { let m = app.tr.x.rsvp_no_start; app.toast(m); }
             else { app.rsvp_begin(k, verb, Instant::now(), seq); }
         }
         Act::WorkStart => { app.st.workday_start_hour = if app.st.workday_start_hour >= 10 { 7 } else { app.st.workday_start_hour + 1 }; }
@@ -1517,11 +1521,19 @@ fn on_rsvp_done(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>, queue
             e.response_status = Some(match verb { "accept" => "accepted", "decline" => "declined", _ => "tentativelyAccepted" }.into());
         }
         app.refresh_visible();
-        let msg = app.tr.rsvp_sent; app.toast(msg);
+        let msg = app.tr.x.rsvp_sent; app.toast(msg);
         request_sync(app, worker, mcp::Trigger::Rsvp, queued);
     } else {
-        // 2.0.8: refused before sending (the meeting changed while the answer waited): say why
-        let m = match r.as_ref().map_err(|e| e.as_str()) { Err("rsvp:moved") => app.tr.x.rsvp_moved, Err("rsvp:cancelled" | "rsvp:gone") => app.tr.x.rsvp_cancelled, _ => app.tr.x.workiq_failed };
+        // say why, plainly (2.0.9): refused before sending (the meeting changed while the answer
+        // waited, or it waited too long), Work IQ did not start (nothing sent), or any other
+        // error (it may have gone out: check in Outlook)
+        let x = app.tr.x;
+        let m = match r.as_ref().map_err(|e| e.as_str()) {
+            Err("rsvp:moved") => x.rsvp_moved, Err("rsvp:cancelled") => x.rsvp_cancelled,
+            Err("rsvp:gone") => x.rsvp_gone, Err("rsvp:unchecked") => x.rsvp_unchecked,
+            Err("rsvp:expired") => x.rsvp_expired, Err("rsvp:no-start") => x.rsvp_no_start,
+            _ => x.rsvp_unconfirmed,
+        };
         app.toast(m);
     }
 }
@@ -3084,7 +3096,7 @@ mod rsvp_207 {
         let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Ok(()));
         assert!(app.rsvp_waiting("A").is_none(), "the ring stops");
         assert_eq!(app.cache.events[0].response_status.as_deref(), Some("accepted"));
-        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.rsvp_sent));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.x.rsvp_sent));
     }
 
     #[test]
@@ -3096,7 +3108,7 @@ mod rsvp_207 {
         let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Err("workiq:x".into()));
         assert!(app.rsvp_waiting("A").is_none());
         assert_eq!(app.cache.events[0].response_status.as_deref(), Some("notResponded"), "nothing changed");
-        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.x.workiq_failed));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.x.rsvp_unconfirmed));
     }
 
     #[test]
@@ -3175,7 +3187,8 @@ mod rsvp_208 {
 
     #[test]
     fn r208_an_answer_refused_by_the_worker_says_why_and_changes_nothing() {
-        for (code, want) in [("rsvp:cancelled", 0), ("rsvp:gone", 0), ("rsvp:moved", 1)] {
+        // 2.0.9: "rsvp:gone" has its own toast (r209_each_way_an_answer_ends_has_its_own_plain_toast)
+        for (code, want) in [("rsvp:cancelled", 0), ("rsvp:moved", 1)] {
             let (mut app, mut win, tx, _rx) = invited();
             handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
             let mut queued = None;
@@ -3186,6 +3199,98 @@ mod rsvp_208 {
             assert_eq!(app.cache.events[0].response_status.as_deref(), Some("notResponded"), "{code}");
             assert!(queued.is_none() && !app.syncing, "{code}: nothing was sent, no sync for it");
         }
+    }
+
+    // ---- 2.0.9: one plain toast per way an answer ends ----------------------------------------
+
+    #[test]
+    fn r209_each_way_an_answer_ends_has_its_own_plain_toast() {
+        let x = |app: &App| app.tr.x;
+        let cases: [(&str, fn(&i18n::X) -> &'static str); 8] = [
+            ("rsvp:cancelled", |x| x.rsvp_cancelled), ("rsvp:moved", |x| x.rsvp_moved),
+            // 2.0.8 said "cancelled or removed" for these two
+            ("rsvp:gone", |x| x.rsvp_gone), ("rsvp:unchecked", |x| x.rsvp_unchecked),
+            // 2.0.8 said "Microsoft 365 sync failed" for these four
+            ("rsvp:expired", |x| x.rsvp_expired), ("rsvp:no-start", |x| x.rsvp_no_start),
+            ("workiq:timeout:tools/call", |x| x.rsvp_unconfirmed), ("workiq:http:500", |x| x.rsvp_unconfirmed),
+        ];
+        for (code, want) in cases {
+            let (mut app, mut win, tx, _rx) = invited();
+            handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+            let mut queued = None;
+            let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Err(code.into()));
+            assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(want(x(&app))), "{code}");
+            assert!(app.rsvp_waiting("A").is_none(), "{code}: the buttons are free");
+            assert_eq!(app.cache.events[0].response_status.as_deref(), Some("notResponded"), "{code}");
+        }
+        let (mut app, mut win, tx, _rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        let mut queued = None;
+        let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Ok(()));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.x.rsvp_sent), "sent, not only saved");
+    }
+
+    #[test]
+    fn r209_no_result_in_10_minutes_says_unconfirmed_not_sync_failed() {
+        use std::time::Duration as D;
+        let (mut app, mut win, tx, _rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        let t0 = app.rsvp_waiting("A").unwrap().t0;
+        assert_eq!(app.rsvp_watchdog(t0 + ui::BUSY_LIMIT + D::from_secs(1)), Some(app.tr.x.rsvp_unconfirmed), "it may have gone out");
+    }
+
+    #[test]
+    fn r209_a_refresh_by_hand_lifts_the_work_iq_back_off() {
+        let (mut app, mut win, tx, rx) = invited();
+        handle(Act::Refresh, &mut app, &mut win, &tx);
+        assert!(rx.try_iter().any(|c| matches!(c, mcp::Cmd::Retry)), "the worker is told before the sync");
+        assert_eq!(app.want_sync, Some(mcp::Trigger::Manual));
+    }
+
+    #[test]
+    fn r209_the_ring_timer_runs_only_while_the_ring_can_be_seen() {
+        // 2.0.8 review: with the sheet closed, the 33 ms timer woke the UI thread until the
+        // reply came (10 min at most) for a ring nobody could see
+        let (mut app, mut win, tx, _rx) = invited();
+        app.detail = Some(0);
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert_eq!(spin_timer_ms(app.ring_on_screen(), true, false), Some(SPIN_TICK_MS), "sheet open on the meeting");
+        app.detail = None;
+        assert_eq!(spin_timer_ms(app.ring_on_screen(), true, false), None, "sheet closed: no ring to turn");
+        app.detail = Some(1);
+        assert_eq!(spin_timer_ms(app.ring_on_screen(), true, false), None, "the sheet of another meeting");
+        app.detail = Some(0);
+        assert_eq!(spin_timer_ms(app.ring_on_screen(), true, false), Some(SPIN_TICK_MS), "reopened while the answer still waits");
+        assert_eq!(spin_timer_ms(app.ring_on_screen(), false, false), None, "flyout hidden");
+        let mut queued = None;
+        let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Ok(()));
+        assert_eq!(spin_timer_ms(app.ring_on_screen(), true, false), None, "answered");
+    }
+
+    #[test]
+    fn r209_an_answer_the_sync_thread_cannot_take_says_not_sent() {
+        let (mut app, mut win, tx, rx) = invited();
+        drop(rx);
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.x.rsvp_no_start));
+    }
+
+    #[test]
+    fn r209_every_answer_toast_fits_the_flyout_in_every_language() {
+        // the toast is one line as wide as its text: a longer one is cut by the flyout's edges
+        let g = Gfx::new(false).expect("gfx");
+        let (app, ..) = invited();
+        let room = app.w - 2.0 * 12.0 - 24.0;
+        let mut long = vec![];
+        for lang in i18n::LANGS {
+            let tr = i18n::tr(lang);
+            let x = tr.x;
+            for s in [x.rsvp_cancelled, x.rsvp_moved, x.rsvp_gone, x.rsvp_unchecked, x.rsvp_expired, x.rsvp_no_start, x.rsvp_unconfirmed, x.rsvp_still_waiting, x.rsvp_sent] {
+                let w = g.measure(s, 12.0, 500);
+                if w > room { long.push(format!("{lang}: {w:.0} > {room:.0} DIP: {s}")); }
+            }
+        }
+        assert!(long.is_empty(), "{}", long.join("\n"));
     }
 
     #[test]
@@ -3219,7 +3324,7 @@ mod rsvp_208 {
         let t0 = app.rsvp_waiting("A").unwrap().t0;
         let _ = app.rsvp_watchdog(t0 + D::from_secs(31));
         assert_eq!(app.rsvp_watchdog(t0 + ui::BUSY_LIMIT - D::from_secs(1)), None);
-        assert_eq!(app.rsvp_watchdog(t0 + ui::BUSY_LIMIT + D::from_secs(1)), Some(app.tr.x.workiq_failed), "never stuck busy");
+        assert_eq!(app.rsvp_watchdog(t0 + ui::BUSY_LIMIT + D::from_secs(1)), Some(app.tr.x.rsvp_unconfirmed), "never stuck busy");
         assert!(app.rsvp_waiting("A").is_none());
         let _ = rx.try_iter().count();
         handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
@@ -3241,7 +3346,7 @@ mod rsvp_208 {
         handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
         let first = seq_of(&app, "A");
         let t0 = app.rsvp_waiting("A").unwrap().t0;
-        assert_eq!(app.rsvp_watchdog(t0 + ui::BUSY_LIMIT + D::from_secs(1)), Some(app.tr.x.workiq_failed));
+        assert_eq!(app.rsvp_watchdog(t0 + ui::BUSY_LIMIT + D::from_secs(1)), Some(app.tr.x.rsvp_unconfirmed));
         handle(Act::Rsvp(app.ek(0), "decline"), &mut app, &mut win, &tx);
         let second = seq_of(&app, "A");
         assert_eq!(rx.try_iter().filter_map(|c| match c { mcp::Cmd::Rsvp(.., n) => Some(n), _ => None }).collect::<Vec<_>>(), vec![first, second], "each request has its number");

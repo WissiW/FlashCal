@@ -321,11 +321,6 @@ impl App {
         })
     }
 
-    /// A request the sync thread accepted but never answered (its answer lost, the thread
-    /// stuck) frees its button after BUSY_LIMIT: the refresh, ICS add or update check can be
-    /// tried again. A late answer is still applied. True when one was freed. A meeting being
-    /// created is never freed: a slow worker may still send it, and a second Create would invite
-    /// everyone twice. Its form can be closed, and a new form is a new request.
     /// A request was just sent: its own BUSY_LIMIT starts now (an earlier request's clock,
     /// sampled by the 1 s tick, never carries over to it)
     pub fn sent(&mut self, k: usize) { self.busy_t[k] = Some(Instant::now()); }
@@ -342,12 +337,12 @@ impl App {
     pub fn rsvp_end(&mut self, id: &str) { self.rsvp_pending.retain(|p| p.key.0 != id); }
     /// The 1 s check of the answers on their way: the toast to show, if any. After RSVP_TIMEOUT
     /// "still waiting" (once, the buttons stay locked); after BUSY_LIMIT the buttons are free
-    /// again with the error (a worker that never replies).
+    /// again with "not confirmed" (a worker that never replies: the answer may have gone out).
     pub fn rsvp_watchdog(&mut self, now: Instant) -> Option<&'static str> {
         let age = |p: &RsvpPending| now.saturating_duration_since(p.t0);
         let n = self.rsvp_pending.len();
         self.rsvp_pending.retain(|p| age(p) <= BUSY_LIMIT);
-        if self.rsvp_pending.len() != n { return Some(self.tr.x.workiq_failed); }
+        if self.rsvp_pending.len() != n { return Some(self.tr.x.rsvp_unconfirmed); }
         let mut say = false;
         for p in self.rsvp_pending.iter_mut().filter(|p| !p.told && age(p) > RSVP_TIMEOUT) { p.told = true; say = true; }
         say.then_some(self.tr.x.rsvp_still_waiting)
@@ -362,10 +357,20 @@ impl App {
         }
         h
     }
+    /// 2.0.9: an answer ring is on screen, or will be once RSVP_RING_AFTER passes: the detail
+    /// sheet shows a meeting whose answer is on its way (the ring timer runs only then)
+    pub fn ring_on_screen(&self) -> bool {
+        self.detail.and_then(|i| self.cache.events.get(i)).map(|e| self.rsvp_waiting(&e.id).is_some()).unwrap_or(false)
+    }
     /// The button of this meeting that shows the ring now (only once RSVP_RING_AFTER passed)
     pub fn rsvp_ring(&self, id: &str, now: Instant) -> Option<&'static str> {
         self.rsvp_waiting(id).filter(|p| now.saturating_duration_since(p.t0) >= RSVP_RING_AFTER).map(|p| p.verb)
     }
+    /// A request the sync thread accepted but never answered (its answer lost, the thread
+    /// stuck) frees its button after BUSY_LIMIT: the refresh, ICS add or update check can be
+    /// tried again. A late answer is still applied. True when one was freed. A meeting being
+    /// created is never freed: a slow worker may still send it, and a second Create would invite
+    /// everyone twice. Its form can be closed, and a new form is a new request.
     pub fn busy_watchdog(&mut self, now: Instant) -> bool {
         let mut freed = false;
         let flags = [self.syncing, self.form.busy, self.ics.busy, self.update_busy];

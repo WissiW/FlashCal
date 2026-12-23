@@ -6,8 +6,20 @@ All notable changes to FlashCal are documented in this file.
 
 - Only the answer ring follows the Windows setting that turns animations off; the sheets, menus and smooth scrolling still animate.
 - When the flyout hides, the Work IQ helper closes at the next once-a-minute check, so it can stay up to 60 s longer than needed.
-- An answer dropped because it waited more than 3 minutes says "Microsoft 365 sync failed" rather than why.
-- For 60 s after Work IQ failed to start, a refresh fails at once instead of trying again.
+- The answer ring sits in its own layer, which Windows may show one frame after or before the rest of the flyout when the sheet closes or a message appears. A fix draws that view in a layer too, a change to the drawing code.
+
+## [v2.0.9] - 2026-12-23
+
+Clearer messages when an answer to an invitation can't be sent.
+
+### Changed
+- Each way an answer can end now has its own plain message, in the 5 languages:
+  - "Answer sent" when Outlook confirms it (before: "Response saved").
+  - A meeting that is no longer in the calendar after a complete sync says "the meeting may have moved or been removed". After a sync that missed some weeks, it says "calendar could not be checked, refresh and try again": the meeting may have moved into one of those weeks. Before, both said "cancelled or removed". A cancelled meeting says "the meeting was cancelled".
+  - An answer that waited more than 3 minutes behind other work says "it waited too long, try again", and one that could not go out because Work IQ did not start says "Microsoft 365 could not be reached, try again". Before, both said "Microsoft 365 sync failed".
+  - Any other error, or no result after 10 minutes, says "Answer not confirmed: check the meeting in Outlook", since the answer may have gone out.
+- A refresh by hand, or a new Work IQ path in Settings, tries Work IQ again at once. Before, for 60 s after a failed start, they failed at once.
+- The answer ring's timer runs only while its ring can be seen. Before, with the meeting's sheet closed, it woke FlashCal 30 times a second until the reply (10 minutes at most).
 
 ## [v2.0.8] - 2026-12-23
 
@@ -205,7 +217,8 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
-[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.8...HEAD
+[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.9...HEAD
+[v2.0.9]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.9
 [v2.0.8]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.8
 [v2.0.7]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.7
 [v2.0.6]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.6

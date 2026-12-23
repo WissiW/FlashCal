@@ -505,9 +505,6 @@ pub fn plan(t: Trigger, s: &SyncState, now: i64) -> Option<bool> {
     }
 }
 
-/// 2.0.8: an answer that waited in the queue (behind a sync) goes out only to the meeting the
-/// button was drawn for, as the last sync left it: still there, not cancelled, same start.
-/// Errors: rsvp:gone, rsvp:cancelled, rsvp:moved (the UI says why nothing was sent)
 /// 2.0.8: an answer that waited longer than this in the queue (behind syncs, or Work IQ starts
 /// that hang) is not sent: the flyout frees its buttons after ui::BUSY_LIMIT, and a send after
 /// that could meet a second click
@@ -518,9 +515,15 @@ pub const RSVP_QUEUE_LIMIT: StdDuration = StdDuration::from_secs(3 * 60);
 #[cfg_attr(not(test), allow(dead_code))]
 pub const WORST_WRITE: StdDuration = StdDuration::from_secs(45 + 50 + 60 + 50 + 60 + 60 + 60);
 
+/// 2.0.8: an answer that waited in the queue (behind a sync) goes out only to the meeting the
+/// button was drawn for, as the last sync left it: still there, not cancelled, same start.
+/// Errors (the UI says why nothing was sent): rsvp:cancelled, rsvp:moved, rsvp:gone (not in
+/// the calendar: removed, or moved out of the synced days) and, 2.0.9, rsvp:unchecked (not in
+/// the calendar after a Work IQ sync that missed weeks: it may have moved into one of them)
 pub fn rsvp_check(cache: &Cache, id: &str, start: i64) -> Result<(), String> {
     let same = || cache.events.iter().filter(|e| !id.is_empty() && e.id == id);
-    if same().next().is_none() { return Err("rsvp:gone".into()); }
+    let partial = || cache.last_error.as_deref().map(|e| e.split(" | ").any(|p| p.starts_with("workiq:"))).unwrap_or(false);
+    if same().next().is_none() { return Err(if partial() { "rsvp:unchecked" } else { "rsvp:gone" }.into()); }
     if !same().any(|e| !e.is_cancelled) { return Err("rsvp:cancelled".into()); }
     if !same().any(|e| !e.is_cancelled && e.s == start) { return Err("rsvp:moved".into()); }
     Ok(())
@@ -537,6 +540,8 @@ pub fn rsvp(m: &mut Mcp, event_id: &str, verb: &str) -> Result<(), String> {
 pub enum Cmd { Sync(bool), FindLink(String), Rsvp(String, String, i64, Instant, u64), Create(String, Value, String, u64), Settings(Box<Settings>), AddIcs(String, String, String, u64), CheckUpdate,
     /// the flyout opened: start Work IQ if it is closed, no request (2.0.7)
     Warm,
+    /// 2.0.9: a refresh by hand: the next request may start Work IQ again at once
+    Retry,
     /// stop; the sender (if any) is told once the cache is saved
     Quit(Option<Sender<()>>) }
 /// a validated feed, its events, its calendar and the local dates it is known for (None: a
@@ -729,7 +734,14 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                         // deleted meanwhile stays deleted, in the file too
                         let mut gone: Vec<String> = vec![];
                         while let Ok(x) = rx.try_recv() {
-                            match x { Cmd::Settings(s) => gone.extend(apply_settings(&mut st, *s, &mut pending_adds)), other => stash.push_back(other) }
+                            match x {
+                                Cmd::Settings(s) => {
+                                    let path0 = st.work_iq_path.clone();
+                                    gone.extend(apply_settings(&mut st, *s, &mut pending_adds));
+                                    if st.work_iq_path != path0 { start_failed = None; }
+                                }
+                                other => stash.push_back(other),
+                            }
                         }
                         deleted.extend(gone.iter().cloned());
                         if settings_ok { crate::model::reconcile_feeds(c, &st.ics_feeds); }
@@ -784,7 +796,10 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                 Cmd::Settings(s) => {
                     // this worker owns cache.json (one writer): removed feeds and new colours
                     // land here, then the file is saved
+                    let path0 = st.work_iq_path.clone();
                     let gone = apply_settings(&mut st, *s, &mut pending_adds);
+                    // 2.0.9: a Work IQ path changed in Settings is tried at once
+                    if st.work_iq_path != path0 { start_failed = None; }
                     deleted.extend(gone.iter().cloned());
                     if !settings_ok { continue; }
                     crate::model::reconcile_feeds(&mut cache, &st.ics_feeds);
@@ -834,6 +849,8 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                         match ensure(&mut client, &mut start_failed) { Ok(()) => log("[mcp] workiq started for the open flyout"), Err(e) => log(&format!("[mcp] warm-up: {e}")) }
                     }
                 }
+                // 2.0.9: a refresh by hand tries Work IQ again at once
+                Cmd::Retry => { start_failed = None; }
                 Cmd::Rsvp(id, verb, start, clicked, seq) => {
                     // checked against the last sync right before sending (it may have run while
                     // this answer waited behind it): nothing goes to a cancelled or moved meeting,
@@ -841,7 +858,9 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     let fresh = if clicked.elapsed() > RSVP_QUEUE_LIMIT { Err("rsvp:expired".to_string()) } else { Ok(()) };
                     let r = fresh.and_then(|_| rsvp_check(&cache, &id, start)).and_then(|_| {
                         warm_until = Some(Instant::now() + WARM_AFTER_WRITE);
-                        ensure(&mut client, &mut start_failed).and_then(|_| rsvp(client.as_mut().unwrap(), &id, &verb))
+                        // 2.0.9: a Work IQ that did not start sent nothing, and the UI says so
+                        ensure(&mut client, &mut start_failed).map_err(|e| { log(&format!("[mcp] workiq not started: {e}")); "rsvp:no-start".to_string() })
+                            .and_then(|_| rsvp(client.as_mut().unwrap(), &id, &verb))
                     });
                     if let Err(e) = &r { if e.starts_with("rsvp:") { log(&format!("[mcp] answer not sent: {e}")); } }
                     out.lock().unwrap().push(Msg::RsvpDone(id, verb, seq, r));
@@ -1393,6 +1412,88 @@ mod tests {
         }
         let _ = tx.send(Cmd::Quit(None));
         assert_eq!(got, vec![("C".into(), Err("rsvp:cancelled".into())), ("M".into(), Err("rsvp:moved".into())), ("G".into(), Err("rsvp:gone".into()))], "refused at once, in order");
+    }
+
+    // ---- 2.0.9 -------------------------------------------------------------------------------
+
+    #[test]
+    fn r209_a_meeting_missing_after_a_partial_sync_is_unchecked_not_gone() {
+        // 2.0.8 review: a meeting moved into a week that failed to sync vanishes from the cache
+        // like a removed one, and the toast said "cancelled or removed". When the last Work IQ
+        // sync missed weeks, nobody knows: the calendar could not be checked.
+        let mut c = Cache::default();
+        c.events = vec![ev208("K", "2026-12-16T12:00:00Z", false)];
+        c.last_error = Some("workiq:pages:1".into());
+        assert_eq!(rsvp_check(&c, "G", ts("2026-12-16T09:00:00Z")), Err("rsvp:unchecked".into()), "a week failed: may be there");
+        assert_eq!(rsvp_check(&c, "K", ts("2026-12-16T12:00:00Z")), Ok(()), "a meeting that is there is still answered");
+        // an ICS feed error says nothing about the Outlook calendar
+        c.last_error = Some("Team (example.com): ics:http:500".into());
+        assert_eq!(rsvp_check(&c, "G", ts("2026-12-16T09:00:00Z")), Err("rsvp:gone".into()));
+        c.last_error = Some("Team (example.com): ics:http:500 | workiq:pages:2".into());
+        assert_eq!(rsvp_check(&c, "G", ts("2026-12-16T09:00:00Z")), Err("rsvp:unchecked".into()));
+        c.last_error = None;
+        assert_eq!(rsvp_check(&c, "G", ts("2026-12-16T09:00:00Z")), Err("rsvp:gone".into()), "a clean sync: moved out of the window or removed");
+    }
+
+    /// Syncs on a worker whose Work IQ start times out (1 s): the number of starts of `exe`
+    fn starts_of(exe: &str) -> usize { STARTS.lock().unwrap().get_or_insert_with(HashMap::new).get(exe).copied().unwrap_or(0) }
+    fn sync_fails(tx: &Sender<Cmd>, out: &std::sync::Arc<std::sync::Mutex<Vec<Msg>>>) {
+        tx.send(Cmd::Sync(false)).unwrap();
+        let t0 = Instant::now();
+        while t0.elapsed() < StdDuration::from_secs(10) {
+            if out.lock().unwrap().drain(..).any(|m| matches!(m, Msg::Failed(_))) { return; }
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+        panic!("no sync result");
+    }
+
+    #[test]
+    fn r209_a_new_work_iq_path_is_tried_at_once_after_a_failed_start() {
+        // 2.0.8 review: after a failed start, the 60 s back-off also refused the path the user
+        // just fixed in Settings
+        let (a, b) = (r"C:\Windows\System32\..\System32\.\findstr.exe", r"C:\Windows\.\System32\findstr.exe");
+        let out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>> = Default::default();
+        let tx = spawn_worker(Settings { work_iq_path: Some(a.into()), ..Default::default() }, Cache::default(), out.clone(), || {});
+        sync_fails(&tx, &out);
+        assert!(starts_of(a) >= 1);
+        tx.send(Cmd::Settings(Box::new(Settings { work_iq_path: Some(b.into()), ..Default::default() }))).unwrap();
+        sync_fails(&tx, &out);
+        let _ = tx.send(Cmd::Quit(None));
+        assert!(starts_of(b) >= 1, "the new path was started");
+    }
+
+    #[test]
+    fn r209_a_refresh_by_hand_tries_work_iq_again_after_a_failed_start() {
+        let a = r"C:\Windows\..\Windows\System32\findstr.exe";
+        let out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>> = Default::default();
+        let tx = spawn_worker(Settings { work_iq_path: Some(a.into()), ..Default::default() }, Cache::default(), out.clone(), || {});
+        sync_fails(&tx, &out);
+        let first = starts_of(a);
+        sync_fails(&tx, &out);
+        assert_eq!(starts_of(a), first, "a timer sync inside the back-off does not start it");
+        tx.send(Cmd::Retry).unwrap();
+        sync_fails(&tx, &out);
+        let _ = tx.send(Cmd::Quit(None));
+        assert!(starts_of(a) > first, "a refresh by hand does");
+    }
+
+    #[test]
+    fn r209_an_answer_whose_work_iq_did_not_start_says_it_was_not_sent() {
+        // a start that failed sends nothing: the UI can say "not sent" (other Work IQ errors
+        // may come after the answer went out, and keep their code)
+        let mut c = Cache::default();
+        c.events = vec![ev208("K", "2026-12-16T12:00:00Z", false)];
+        let out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>> = Default::default();
+        let tx = spawn_worker(silent_workiq(), c, out.clone(), || {});
+        tx.send(Cmd::Rsvp("K".into(), "accept".into(), ts("2026-12-16T12:00:00Z"), Instant::now(), 1)).unwrap();
+        let t0 = Instant::now();
+        let mut got = None;
+        while got.is_none() && t0.elapsed() < StdDuration::from_secs(10) {
+            got = out.lock().unwrap().drain(..).find_map(|m| match m { Msg::RsvpDone(_, _, _, r) => Some(r), _ => None });
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+        let _ = tx.send(Cmd::Quit(None));
+        assert_eq!(got, Some(Err("rsvp:no-start".into())));
     }
 
 }
