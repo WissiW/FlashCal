@@ -1,12 +1,17 @@
 # FlashCal
 
-A fast, compact Windows 11 taskbar calendar flyout for Microsoft 365 (through the Work IQ CLI) and live ICS calendars.
+Your calendar, one click away on the Windows 11 taskbar. See your day, join a meeting, answer an invite or copy your free slots without opening Outlook.
 
-Version 2 is a native rewrite in Rust: Win32, Direct2D, DirectWrite and DirectComposition. No WebView2, no .NET, one exe of about 1 MB with nothing to install next to it. It looks and behaves like 1.3, and an update from 1.3 keeps your settings, calendars, ICS feeds, shortcut and reminders.
+FlashCal works with Microsoft 365 through the Work IQ CLI, and with any calendar you can subscribe to with an ICS link: Google, iCloud, Outlook.com, Proton or Nextcloud. It's one exe of about 1 MB, with nothing else to install.
+
+![What you get with FlashCal](docs/what-you-get.png)
+
+## The road so far
+FlashCal started as a C# app built on WebView2. Version 2 is a native rewrite in Rust (Win32, Direct2D, DirectWrite and DirectComposition): same look, a fraction of the weight. Updating from 1.3 keeps your settings, calendars, ICS feeds, shortcut and reminders. Since then, a release every day or two:
+
+![The road so far, release by release](docs/road-so-far.png)
 
 ![Why we rebuilt FlashCal in Rust](docs/why-rust-comparison.png)
-
-<img src="docs/shots/readme-day-dark.png" alt="FlashCal 2: day view" width="340">
 
 ## Features
 - Flyout above the taskbar of the active monitor, hidden on click outside or Escape, pin to keep it on top and drag it anywhere. Global shortcut, `Ctrl+Alt+C` by default, editable in Settings.
@@ -51,11 +56,11 @@ If you installed 1.x with Scoop, `scoop update flashcal` does the same (manifest
 Later updates: Settings > Check opens the latest release.
 
 ## Numbers
-Same Windows 11 ARM64 laptop, median of 5 runs, warm disk cache. FlashCal 2.0.7 sizes measured on 22 December 2026, hidden memory with 2.0.6 and checked again with 2.0.7, times on 22 December 2026 with 2.0.5 (see the method), 1.3 on 16 December 2026.
+Same Windows 11 ARM64 laptop, median of 5 runs, warm disk cache. FlashCal 2.0.8 sizes measured on 23 December 2026, hidden memory with 2.0.6 and checked again with 2.0.7, times on 22 December 2026 with 2.0.5 (see the method), 1.3 on 16 December 2026.
 
-| | 1.3 (C# + WebView2) | 2.0.7 ARM64 | 2.0.7 x64 |
+| | 1.3 (C# + WebView2) | 2.0.8 ARM64 | 2.0.8 x64 |
 |---|---|---|---|
-| App folder | 28.8 MB, 27 files, plus the .NET runtime | 1.03 MB, 1 exe | 1.21 MB, 1 exe |
+| App folder | 28.8 MB, 27 files, plus the .NET runtime | 1.04 MB, 1 exe | 1.21 MB, 1 exe |
 | Start to first frame | about 540 ms | 65 ms | 90 ms (emulated) |
 | Open from the tray | not measured | 13 ms, 24 ms after 60 s hidden | 13 ms, 24 ms (emulated) |
 | Private memory, first frame | 235 MB, 8 processes | 24 MB, 1 process | 37 MB (emulated) |
@@ -68,8 +73,8 @@ Method:
 - Hidden with the Work IQ helper: 2.0.5 and 2.0.6 started side by side with `--run-offscreen --background` in two sandboxed copies of the same settings and cache, the whole process tree sampled every second for 10 minutes (4 syncs each), median. The helper's own size varies with Microsoft 365 data and over the day (40 to 100 MB). 2.0.7 starts the helper when the flyout opens: the installed app, opened for 5 s and then hidden, used 8.7 MB (median over the next 10 minutes; 2.0.6 with the same steps: 9.9 MB).
 - 1.3 start time and first-frame memory: a WinForms + WebView2 host with the same HTML and data, runs 2 to 5 (run 1 was disk-cold). 1.3 hidden memory: the real 1.3 running in the tray. 2.0: `FlashCal.exe --bench`, a real window placed off screen. Idle is 2 s after the first frame.
 - Open from the tray is the time from the show call to the frame on screen, after a normal hide (drawing surfaces dropped, graphics device kept: `openFromHiddenWarmMs`) and after 60 s hidden (the device is released and created again: `openFromReleasedMs`). Both include the wait for the next screen refresh. Showing it again right after a hide, before anything is dropped, takes 9 ms (`toggleShowMs`).
-- The infographic uses the ARM64 values above, rounded: 1.03 MB, 65 ms cold start, 13 ms open from the tray, 21 MB idle, 7 MB asleep (after 60 s hidden).
-- Times and the other memory values come from the last bench run on a quiet PC (22 December, 2.0.5 before its last fixes, which do not change the cost of start-up or drawing). 2.0.6 does not change start-up or drawing either (it removes code and closes the Work IQ helper when hidden). Its proof run ran with the screen at 60 Hz, where every time that waits for the screen moves to steps of 16.7 ms. There, the 2.0.5 exe and the 2.0.6 test build, run in turn 10 times each, gave matching values: first frame 75 and 75.5 ms, open from the tray 20.5 and 20.6 ms, idle 19.9 and 19.7 MB, 8.3 and 8.4 MB after 60 s hidden. 2.0.7 adds a ring that is drawn only while an answer to an invitation is on its way, so start-up, drawing and idle use do not change either (2.0.6 and 2.0.7 shown side by side for 2 minutes, twice: 0.02 to 0.08 s of processor time each, 22 to 24 MB). The 2.0.7 proof run ran while other jobs kept the processor at 100 %, so its bench files are not used. Once the PC was quiet, the 2.0.6 and 2.0.7 test builds, run in turn 10 times each, gave first frame 78.9 and 79.7 ms, open from the tray 20.4 and 20.2 ms, idle 20.1 and 20.1 MB, 8.0 and 8.0 MB after 60 s hidden. The exe sizes are those of the 2.0.7 release build.
+- The infographic uses the ARM64 values above, rounded: 1.04 MB, 65 ms cold start, 13 ms open from the tray, 21 MB idle, 7 MB asleep (after 60 s hidden).
+- Times and the other memory values come from the last bench run on a quiet PC (22 December, 2.0.5 before its last fixes, which do not change the cost of start-up or drawing). 2.0.6 does not change start-up or drawing either (it removes code and closes the Work IQ helper when hidden). Its proof run ran with the screen at 60 Hz, where every time that waits for the screen moves to steps of 16.7 ms. There, the 2.0.5 exe and the 2.0.6 test build, run in turn 10 times each, gave matching values: first frame 75 and 75.5 ms, open from the tray 20.5 and 20.6 ms, idle 19.9 and 19.7 MB, 8.3 and 8.4 MB after 60 s hidden. 2.0.7 adds a ring that is drawn only while an answer to an invitation is on its way, so start-up, drawing and idle use do not change either (2.0.6 and 2.0.7 shown side by side for 2 minutes, twice: 0.02 to 0.08 s of processor time each, 22 to 24 MB). The 2.0.7 proof run ran while other jobs kept the processor at 100 %, so its bench files are not used. Once the PC was quiet, the 2.0.6 and 2.0.7 test builds, run in turn 10 times each, gave first frame 78.9 and 79.7 ms, open from the tray 20.4 and 20.2 ms, idle 20.1 and 20.1 MB, 8.0 and 8.0 MB after 60 s hidden. 2.0.8 draws only the ring while an answer waits, instead of the whole flyout: 3.1 % of one processor core instead of 38.5 % (test builds off screen at 150 %, median of 3 runs each; idle 1.8 to 2.3 %). Start-up, drawing and idle do not change. The exe sizes are those of the 2.0.8 release build.
 - The x64 build was measured on the same ARM64 PC under the x64 emulator, which is slower and uses more memory than a real x64 PC. Its sizes are exact, its times and memory are upper bounds.
 - The floor, the same exe drawing a plain colour only, is 50 ms to first frame and 5.3 MB after 60 s hidden on ARM64: what is left above it is the cost of Windows itself.
 

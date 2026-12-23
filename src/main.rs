@@ -234,7 +234,7 @@ fn apply_overrides(app: &mut App, o: &Opts) {
         if let (Ok(v), Some(i)) = (std::env::var("FCR_SNAP_RSVP"), app.detail) {
             let verb = ["accept", "tentativelyAccept", "decline"].into_iter().find(|x| *x == v).unwrap_or("accept");
             let k = app.ek(i);
-            app.rsvp_begin(k, verb, Instant::now() - std::time::Duration::from_secs(1));
+            app.rsvp_begin(k, verb, Instant::now() - std::time::Duration::from_secs(1), 1);
         }
         app.reduce_motion = std::env::var("FCR_SNAP_REDUCED").is_ok();
     }
@@ -358,13 +358,18 @@ struct Win {
     resize_pending: Option<(u32, u32)>,
     /// the last layered frame's targets (None after an immediate frame: `hits` then)
     layered_hits: Option<LayeredHits>,
+    /// 2.0.8: the answer ring of the last frame: in its own surface (`ring`), drawn in the frame
+    /// (`ring_inline`), and the ring phase the frame was drawn for (ui::App::ring_phase)
+    ring: Option<ui::RingSpec>,
+    ring_inline: bool,
+    ring_phase: u64,
 }
 
 impl Win {
     fn new(hwnd: HWND, dpi: u32, want_gpu: bool) -> Win {
         Win { hwnd, dpi, gpu: None, want_gpu, anchor: None, layered: std::env::var("FCR_IMMEDIATE").is_err(), visible: false, hidden_at: Instant::now(), deact_hide: None, layout_sig: 0, fails: 0, hidden_wall: None, last_frame: Instant::now(),
             mouse: (-1.0, -1.0), hits: vec![], base_hits: vec![], content_hits: vec![], base_key: 0, content_key: 0, s0: 0.0, win_h: 0.0, top: 0.0, content_h: 0.0, view_h: 0.0,
-            dirty: true, animating: false, immediate_last: false, resize_pending: None, layered_hits: None }
+            dirty: true, animating: false, immediate_last: false, resize_pending: None, layered_hits: None, ring: None, ring_inline: false, ring_phase: 0 }
     }
     fn px(&self, v: f32) -> u32 { (v * self.dpi as f32 / 96.0).round() as u32 }
     /// Create device, swap chain and composition tree if released.
@@ -383,6 +388,7 @@ impl Win {
     fn release_gpu(&mut self) {
         // the last frame's targets (event ids) go with the device; the next frame rebuilds them
         self.hits = vec![]; self.base_hits = vec![]; self.content_hits = vec![]; self.layered_hits = None;
+        self.ring = None;
         if let Some(mut gp) = self.gpu.take() {
             gp.g.teardown_target(&mut gp.t);
             let Gpu { g, t } = gp;
@@ -508,6 +514,8 @@ fn apply_backdrop(hwnd: HWND, dark: bool, mica: bool) {
 
 fn render(w: &mut Win, app: &mut App) -> f64 {
     let t0 = Instant::now();
+    #[cfg(feature = "proof")]
+    DRAWN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dt = w.last_frame.elapsed().as_secs_f32().min(0.05);
     w.last_frame = Instant::now();
     // the last frame's size only counts for the same layout (day, view, search)
@@ -522,6 +530,9 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
     let dpi = w.dpi as f32;
     let mut animating = scrolling;
     let mut drawn_ok = resize_step(&mut w.resize_pending, &mut |pw, ph| g.resize(t, pw, ph).is_ok());
+    // the ring phase this frame is drawn for, read before drawing: a ring that appears while it
+    // is drawn makes the next tick a full frame, never a missed one
+    w.ring_phase = app.ring_phase(Instant::now());
     if !w.layered || app.overlay_active() {
         // one immediate pass (sheet, popover, toast are modal and short)
         let mut f = Frame::new(w.mouse);
@@ -530,6 +541,11 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
         app.draw(g, &mut f);
         if g.end().is_err() { g.unbind(); drawn_ok = false; }
         unsafe { drawn_ok &= t.swap.Present(1, DXGI_PRESENT(0)).is_ok(); }
+        // 2.0.8: the answer ring goes to its own surface on top (or away)
+        let spec = f.ring;
+        drawn_ok &= g.set_ring(t, dpi, spec.map(|s| (s.x, s.y)), ui::RING_BOX, &mut |g, dx, dy| if let Some(s) = spec { app.draw_ring(g, dx, dy, s.c, s.t0) }).is_ok();
+        w.ring = spec;
+        w.ring_inline = f.ring_inline;
         drawn_ok &= hide_step(&mut w.immediate_last, &mut || g.hide_layers(t).is_ok());
         w.hits = f.hits;
         w.layered_hits = None;
@@ -539,6 +555,9 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
         w.base_key = 0;
         w.content_key = 0;
     } else {
+        drawn_ok &= g.set_ring(t, dpi, None, ui::RING_BOX, &mut |_, _, _| {}).is_ok();
+        w.ring = None;
+        w.ring_inline = false;
         // base: chrome, redrawn only when its key changes
         let bh = w.base_hits.iter().rposition(|(r, _)| r.has(w.mouse.0, w.mouse.1));
         let bk = app.base_key(bh);
@@ -595,6 +614,18 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
     cpu
 }
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
+
+/// proof builds: full frames and ring turns drawn (logged when an offscreen run ends)
+#[cfg(feature = "proof")]
+static DRAWN: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// 2.0.8: one turn of the answer ring: only its own surface is drawn and composed
+fn ring_turn(w: &mut Win, app: &App) {
+    let dpi = w.dpi as f32;
+    let (Some(s), Some(Gpu { g, t })) = (w.ring, w.gpu.as_mut()) else { return };
+    #[cfg(feature = "proof")]
+    DRAWN[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if g.set_ring(t, dpi, Some((s.x, s.y)), ui::RING_BOX, &mut |g, dx, dy| app.draw_ring(g, dx, dy, s.c, s.t0)).is_err() { w.dirty = true; }
+}
 
 /// A resize that failed leaves the swap chain at its old size: it stays pending, is tried again
 /// before each frame, and every frame until it works counts as failed
@@ -655,6 +686,15 @@ fn client_area_animation() -> bool {
     let mut on = windows::core::BOOL(1);
     let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut windows::core::BOOL as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok();
     !ok || on.as_bool()
+}
+/// 2.0.8: what a tick of the ring timer redraws
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tick { Full, Ring, Nothing }
+/// Full frame only when a ring appeared or went since the last frame (its phase) or when the
+/// last frame drew it in place; else only the ring's own surface turns, or nothing (a static
+/// mark with animations off)
+fn ring_tick(phase_now: u64, phase_drawn: u64, live: bool, inline: bool) -> Tick {
+    if phase_now != phase_drawn || inline { Tick::Full } else if live { Tick::Ring } else { Tick::Nothing }
 }
 /// 2.0.7: the timer that turns the answer ring, in ms (None: stopped). It runs only while an
 /// answer is on its way and the flyout is on screen; with Windows animations off, one slow tick
@@ -784,6 +824,8 @@ fn main() {
         let (cache, reconciled) = model::startup_cache(cache, &st, !model::SETTINGS_READ_ONLY.load(std::sync::atomic::Ordering::SeqCst));
         let t_data = since_process_start_ms();
         let mut app = App::new(cache, src, st.clone(), dark0);
+        // 2.0.8: the answer ring turns in its own surface (gfx::set_ring), not by redrawing all
+        app.ring_split = true;
         app.has_workiq = mcp::resolve_exe(&st).is_some();
         apply_overrides(&mut app, &o);
 
@@ -857,7 +899,8 @@ fn main() {
             if app.quit { break 'outer; }
             let evs: Vec<Ev> = QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
             for ev in evs {
-                win.dirty = true;
+                // the ring timer redraws the frame only when it must (ring_tick)
+                if !matches!(ev, Ev::Timer(7)) { win.dirty = true; }
                 match ev {
                     Ev::Move(x, y) => {
                         if win.mouse.0 < 0.0 { let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 }; let _ = TrackMouseEvent(&mut tme); }
@@ -1009,13 +1052,20 @@ fn main() {
                         if id == 4 && !inbox.lock().unwrap().is_empty() { push(Ev::Sync); }
                         if id == 4 && app.busy_watchdog(Instant::now()) { let m = app.tr.x.workiq_failed; app.toast(m); }
                         // an answer with no reply in 30 s: its buttons come back with the error
-                        if id == 4 && app.rsvp_watchdog(Instant::now()) { let m = app.tr.x.workiq_failed; app.toast(m); model::log("[ui] an answer got no reply in 30 s: its buttons are free again"); }
+                        if id == 4 { if let Some(m) = app.rsvp_watchdog(Instant::now()) { app.toast(m); model::log(if m == app.tr.x.rsvp_still_waiting { "[ui] an answer got no reply in 30 s: still waiting" } else { "[ui] an answer got no reply in 10 min: its buttons are free again" }); } }
                         if id == 4 && !tray_ok { nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; tray_ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool(); if tray_ok { model::log("[ui] tray icon added"); } }
                         if id == 4 && !win.visible && win.gpu.is_some() && win.hidden_at.elapsed().as_secs() >= RELEASE_AFTER_S { win.release_gpu(); model::log("[ui] hidden 60 s: graphics released"); }
                         if id == 2 { request_sync(&mut app, &worker, mcp::Trigger::Timer, &mut queued); }
                         if id == 1 { set_tip(&mut nid, &app, &mut tip_now, !offscreen); }
                         if id == 6 { check_reminders(&app, &mut notified, hwnd, &mut nid); }
                         if id == 3 { if !app.search_focus { let _ = KillTimer(Some(hwnd), 3); } }
+                        if id == 7 && win.visible {
+                            match ring_tick(app.ring_phase(Instant::now()), win.ring_phase, win.ring.is_some(), win.ring_inline) {
+                                Tick::Full => win.dirty = true,
+                                Tick::Ring => ring_turn(&mut win, &app),
+                                Tick::Nothing => {}
+                            }
+                        }
                     }
                     Ev::Sync => {
                         let msgs: Vec<mcp::Msg> = std::mem::take(&mut *inbox.lock().unwrap());
@@ -1066,7 +1116,7 @@ fn main() {
                                     }
                                     if asked.is_some() && app.link_pending == asked { app.link_pending = None; }
                                 }
-                                mcp::Msg::RsvpDone(id, verb, r) => on_rsvp_done(&mut app, &worker, &mut queued, &id, &verb, r),
+                                mcp::Msg::RsvpDone(id, verb, seq, r) => on_rsvp_done(&mut app, &worker, &mut queued, &id, &verb, seq, r),
                             }
                         }
                         if any { set_tip(&mut nid, &app, &mut tip_now, !offscreen); }
@@ -1125,6 +1175,8 @@ fn main() {
             if win.visible && (win.dirty || win.animating) { render(&mut win, &mut app); }
             else if QUEUE.with(|q| q.borrow().is_empty()) { let _ = WaitMessage(); }
         }
+        #[cfg(feature = "proof")]
+        if offscreen { model::log(&format!("[proof] frames {} ring turns {}", DRAWN[0].load(std::sync::atomic::Ordering::Relaxed), DRAWN[1].load(std::sync::atomic::Ordering::Relaxed))); }
         // the shortcut is released explicitly (window teardown would too, but a failure is logged)
         if let Some(o) = owned.take() { release_all(&o, &mut |id| UnregisterHotKey(Some(hwnd), id).is_ok()); }
         if !offscreen { let _ = Shell_NotifyIconW(NIM_DELETE, &nid); }
@@ -1382,8 +1434,9 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
             // one answer at a time per meeting: a double click or another of its buttons does nothing
             if app.rsvp_waiting(&k.0).is_some() { return; }
             let id = app.cache.events[i].id.clone();
-            if worker.send(mcp::Cmd::Rsvp(id, verb.to_string())).is_err() { let m = app.tr.x.workiq_failed; app.toast(m); }
-            else { app.rsvp_begin(k, verb, Instant::now()); }
+            let seq = app.rsvp_next_seq();
+            if worker.send(mcp::Cmd::Rsvp(id, verb.to_string(), k.1, Instant::now(), seq)).is_err() { let m = app.tr.x.workiq_failed; app.toast(m); }
+            else { app.rsvp_begin(k, verb, Instant::now(), seq); }
         }
         Act::WorkStart => { app.st.workday_start_hour = if app.st.workday_start_hour >= 10 { 7 } else { app.st.workday_start_hour + 1 }; }
         Act::WorkEnd => { app.st.workday_end_hour = if app.st.workday_end_hour >= 20 { 16 } else { app.st.workday_end_hour + 1 }; }
@@ -1454,7 +1507,10 @@ fn on_created(app: &mut App, r: Result<Box<model::Event>, String>, session: u64)
 
 /// The answer to an RSVP: the meeting shows the answer at once, and one fast sync brings what
 /// Outlook changed with it (queued behind a sync that is running)
-fn on_rsvp_done(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>, queued: &mut Option<bool>, id: &str, verb: &str, r: Result<(), String>) {
+fn on_rsvp_done(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>, queued: &mut Option<bool>, id: &str, verb: &str, seq: u64, r: Result<(), String>) {
+    // 2.0.8: a late reply to an older request of this meeting never clears the ring of a newer
+    // answer nor shows its old status (the newer reply and the sync after it say what is true)
+    if app.rsvp_waiting(id).map(|p| p.seq != seq).unwrap_or(false) { model::log("[ui] a late reply to an older answer: ignored"); return; }
     app.rsvp_end(id);
     if r.is_ok() {
         if let Some(e) = app.cache.events.iter_mut().find(|e| e.id == id) {
@@ -1463,7 +1519,11 @@ fn on_rsvp_done(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>, queue
         app.refresh_visible();
         let msg = app.tr.rsvp_sent; app.toast(msg);
         request_sync(app, worker, mcp::Trigger::Rsvp, queued);
-    } else { let m = app.tr.x.workiq_failed; app.toast(m); }
+    } else {
+        // 2.0.8: refused before sending (the meeting changed while the answer waited): say why
+        let m = match r.as_ref().map_err(|e| e.as_str()) { Err("rsvp:moved") => app.tr.x.rsvp_moved, Err("rsvp:cancelled" | "rsvp:gone") => app.tr.x.rsvp_cancelled, _ => app.tr.x.workiq_failed };
+        app.toast(m);
+    }
 }
 
 /// The answer to an add-feed request: a validated feed joins the settings and the cache in any
@@ -1857,7 +1917,7 @@ mod fixes_204 {
         c.events.reverse();
         app.set_cache(c);
         handle(act, &mut app, &mut win, &tx);
-        match rx.try_recv() { Ok(mcp::Cmd::Rsvp(id, _)) => assert_eq!(id, "A", "the click goes to the meeting it was drawn for"), _ => panic!("no RSVP sent") }
+        match rx.try_recv() { Ok(mcp::Cmd::Rsvp(id, ..)) => assert_eq!(id, "A", "the click goes to the meeting it was drawn for"), _ => panic!("no RSVP sent") }
         // the meeting left the cache: nothing is sent
         let act = Act::Rsvp(app.ek(0), "accept");
         app.set_cache(model::Cache::default());
@@ -2850,19 +2910,19 @@ mod fixes_last {
         let mut app = app205(&[("a", "2026-12-16T10:00:00Z")]);
         let (tx, rx) = std::sync::mpsc::channel();
         let mut queued = None;
-        on_rsvp_done(&mut app, &tx, &mut queued, "a", "accept", Ok(()));
+        let n = seq_of(&app, "a"); on_rsvp_done(&mut app, &tx, &mut queued, "a", "accept", n, Ok(()));
         let sent: Vec<bool> = rx.try_iter().map(|c| match c { mcp::Cmd::Sync(full) => full, _ => panic!() }).collect();
         assert_eq!(sent, [false], "exactly one fast sync");
         assert!(app.syncing && queued.is_none());
         // answered while that sync runs: one fast sync waits its turn, never two
-        on_rsvp_done(&mut app, &tx, &mut queued, "a", "tentativelyAccept", Ok(()));
-        on_rsvp_done(&mut app, &tx, &mut queued, "a", "decline", Ok(()));
+        let n = seq_of(&app, "a"); on_rsvp_done(&mut app, &tx, &mut queued, "a", "tentativelyAccept", n, Ok(()));
+        let n = seq_of(&app, "a"); on_rsvp_done(&mut app, &tx, &mut queued, "a", "decline", n, Ok(()));
         assert!(rx.try_recv().is_err(), "nothing sent while a sync runs");
         assert_eq!(next_syncs(None, queued), [false], "one fast sync after it");
         // a failed answer changed nothing: no sync
         let mut app = app205(&[("a", "2026-12-16T10:00:00Z")]);
         let mut queued = None;
-        on_rsvp_done(&mut app, &tx, &mut queued, "a", "accept", Err("workiq:x".into()));
+        let n = seq_of(&app, "a"); on_rsvp_done(&mut app, &tx, &mut queued, "a", "accept", n, Err("workiq:x".into()));
         assert!(rx.try_recv().is_err() && queued.is_none() && !app.syncing);
     }
 }
@@ -2986,7 +3046,7 @@ mod rsvp_207 {
         (app, Win::new(HWND::default(), 96, false), tx, rx)
     }
     fn rsvps(rx: &std::sync::mpsc::Receiver<mcp::Cmd>) -> Vec<(String, String)> {
-        rx.try_iter().filter_map(|c| match c { mcp::Cmd::Rsvp(id, v) => Some((id, v)), _ => None }).collect()
+        rx.try_iter().filter_map(|c| match c { mcp::Cmd::Rsvp(id, v, ..) => Some((id, v)), _ => None }).collect()
     }
 
     #[test]
@@ -3009,7 +3069,7 @@ mod rsvp_207 {
         let (mut app, ..) = invited();
         let t0 = Instant::now();
         let k = app.ek(0);
-        app.rsvp_begin(k, "tentativelyAccept", t0);
+        app.rsvp_begin(k, "tentativelyAccept", t0, 1);
         assert_eq!(app.rsvp_ring("A", t0 + D::from_millis(100)), None, "a quick answer never flickers");
         assert_eq!(app.rsvp_ring("A", t0 + D::from_millis(300)), Some("tentativelyAccept"));
         assert_eq!(app.rsvp_ring("B", t0 + D::from_millis(300)), None, "only on its own meeting");
@@ -3021,7 +3081,7 @@ mod rsvp_207 {
         handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
         assert!(app.rsvp_waiting("A").is_some());
         let mut queued = None;
-        on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", Ok(()));
+        let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Ok(()));
         assert!(app.rsvp_waiting("A").is_none(), "the ring stops");
         assert_eq!(app.cache.events[0].response_status.as_deref(), Some("accepted"));
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.rsvp_sent));
@@ -3033,24 +3093,10 @@ mod rsvp_207 {
         handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
         assert!(app.rsvp_waiting("A").is_some());
         let mut queued = None;
-        on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", Err("workiq:x".into()));
+        let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Err("workiq:x".into()));
         assert!(app.rsvp_waiting("A").is_none());
         assert_eq!(app.cache.events[0].response_status.as_deref(), Some("notResponded"), "nothing changed");
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.x.workiq_failed));
-    }
-
-    #[test]
-    fn r207_no_answer_in_30_s_frees_the_buttons() {
-        let (mut app, mut win, tx, rx) = invited();
-        let t0 = Instant::now();
-        let k = app.ek(0);
-        app.rsvp_begin(k, "accept", t0);
-        assert!(!app.rsvp_watchdog(t0 + D::from_secs(29)) && app.rsvp_waiting("A").is_some(), "still awaited");
-        assert!(app.rsvp_watchdog(t0 + D::from_secs(31)), "freed: the caller shows the error");
-        assert!(app.rsvp_waiting("A").is_none());
-        assert!(!app.rsvp_watchdog(t0 + D::from_secs(32)), "freed once");
-        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
-        assert_eq!(rsvps(&rx).len(), 1, "the buttons work again");
     }
 
     #[test]
@@ -3081,7 +3127,7 @@ mod rsvp_207 {
         handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
         assert_eq!(hits_of(&app).iter().filter(|(_, a)| matches!(a, Act::Rsvp(..))).count(), 0, "dimmed buttons take no click");
         let mut queued = None;
-        on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", Ok(()));
+        let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Ok(()));
         assert_eq!(hits_of(&app).iter().filter(|(_, a)| matches!(a, Act::Rsvp(..))).count(), 3, "back after the answer");
     }
 
@@ -3100,5 +3146,217 @@ mod rsvp_207 {
         assert!(!warm_on_show(false, false, false, true), "still hidden");
         assert!(!warm_on_show(false, true, true, true), "offscreen runs (benches, self-tests) unchanged");
         assert!(!warm_on_show(false, true, false, false), "ICS only: no Work IQ to start");
+    }
+}
+
+/// the request number of the answer this meeting waits for (0: none), as a reply names it
+#[cfg(test)]
+fn seq_of(app: &App, id: &str) -> u64 { app.rsvp_waiting(id).map(|p| p.seq).unwrap_or(0) }
+
+#[cfg(test)]
+mod rsvp_208 {
+    use super::*;
+    use super::fixes_205::app205;
+
+    fn invited() -> (App, Win, std::sync::mpsc::Sender<mcp::Cmd>, std::sync::mpsc::Receiver<mcp::Cmd>) {
+        let mut app = app205(&[("A", "2026-12-16T10:00:00Z"), ("B", "2026-12-16T10:00:00Z")]);
+        for e in app.cache.events.iter_mut() { e.response_status = Some("notResponded".into()); }
+        let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        (app, Win::new(HWND::default(), 96, false), tx, rx)
+    }
+
+    #[test]
+    fn r208_the_answer_names_the_start_its_button_was_drawn_for() {
+        let (mut app, mut win, tx, rx) = invited();
+        let start = app.cache.events[0].s;
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        match rx.try_recv() { Ok(mcp::Cmd::Rsvp(id, v, s, ..)) => assert_eq!((id.as_str(), v.as_str(), s), ("A", "accept", start)), _ => panic!("no answer sent") }
+    }
+
+    #[test]
+    fn r208_an_answer_refused_by_the_worker_says_why_and_changes_nothing() {
+        for (code, want) in [("rsvp:cancelled", 0), ("rsvp:gone", 0), ("rsvp:moved", 1)] {
+            let (mut app, mut win, tx, _rx) = invited();
+            handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+            let mut queued = None;
+            let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Err(code.into()));
+            let msg = [app.tr.x.rsvp_cancelled, app.tr.x.rsvp_moved][want];
+            assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(msg), "{code}");
+            assert!(app.rsvp_waiting("A").is_none(), "{code}: the buttons are free");
+            assert_eq!(app.cache.events[0].response_status.as_deref(), Some("notResponded"), "{code}");
+            assert!(queued.is_none() && !app.syncing, "{code}: nothing was sent, no sync for it");
+        }
+    }
+
+    #[test]
+    fn r208_no_reply_in_30_s_says_still_waiting_and_keeps_the_buttons_locked() {
+        // 2.0.7 freed the buttons at 30 s with an error while the answer could still go out,
+        // and a second click sent it again
+        use std::time::Duration as D;
+        let (mut app, mut win, tx, rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert_eq!(rx.try_iter().count(), 1);
+        let t0 = app.rsvp_waiting("A").unwrap().t0;
+        assert_eq!(app.rsvp_watchdog(t0 + D::from_secs(29)), None);
+        assert_eq!(app.rsvp_watchdog(t0 + D::from_secs(31)), Some(app.tr.x.rsvp_still_waiting), "said once at 30 s");
+        assert!(app.rsvp_waiting("A").is_some(), "still locked: the answer may still go out");
+        assert_eq!(app.rsvp_watchdog(t0 + D::from_secs(60)), None, "said once");
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        handle(Act::Rsvp(app.ek(0), "decline"), &mut app, &mut win, &tx);
+        assert_eq!(rx.try_iter().count(), 0, "never sent twice while the first is in flight");
+        // the real result frees them
+        let mut queued = None;
+        let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Ok(()));
+        assert!(app.rsvp_waiting("A").is_none());
+        assert_eq!(app.cache.events[0].response_status.as_deref(), Some("accepted"));
+    }
+
+    #[test]
+    fn r208_a_worker_that_never_replies_frees_the_buttons_after_the_busy_limit() {
+        use std::time::Duration as D;
+        let (mut app, mut win, tx, rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        let t0 = app.rsvp_waiting("A").unwrap().t0;
+        let _ = app.rsvp_watchdog(t0 + D::from_secs(31));
+        assert_eq!(app.rsvp_watchdog(t0 + ui::BUSY_LIMIT - D::from_secs(1)), None);
+        assert_eq!(app.rsvp_watchdog(t0 + ui::BUSY_LIMIT + D::from_secs(1)), Some(app.tr.x.workiq_failed), "never stuck busy");
+        assert!(app.rsvp_waiting("A").is_none());
+        let _ = rx.try_iter().count();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert_eq!(rx.try_iter().count(), 1, "the buttons work again");
+    }
+
+    #[test]
+    fn r208_the_worker_stops_trying_an_answer_well_before_the_ui_frees_its_buttons() {
+        // an answer still waiting in the queue past RSVP_QUEUE_LIMIT is dropped, and one taken
+        // in time ends within WORST_WRITE: freed buttons can never meet a late send
+        assert!(mcp::RSVP_QUEUE_LIMIT + mcp::WORST_WRITE < ui::BUSY_LIMIT, "{:?} + {:?}", mcp::RSVP_QUEUE_LIMIT, mcp::WORST_WRITE);
+    }
+
+    #[test]
+    fn r208_a_late_reply_never_touches_a_newer_answer_of_the_same_meeting() {
+        use std::time::Duration as D;
+        let (mut app, mut win, tx, rx) = invited();
+        // the first answer gets no reply; its meeting is freed (10 min), then answered again
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        let first = seq_of(&app, "A");
+        let t0 = app.rsvp_waiting("A").unwrap().t0;
+        assert_eq!(app.rsvp_watchdog(t0 + ui::BUSY_LIMIT + D::from_secs(1)), Some(app.tr.x.workiq_failed));
+        handle(Act::Rsvp(app.ek(0), "decline"), &mut app, &mut win, &tx);
+        let second = seq_of(&app, "A");
+        assert_eq!(rx.try_iter().filter_map(|c| match c { mcp::Cmd::Rsvp(.., n) => Some(n), _ => None }).collect::<Vec<_>>(), vec![first, second], "each request has its number");
+        assert_ne!(first, second);
+        // the first reply comes late: the ring of the second stays, no old status, no toast
+        app.toast = None;
+        let mut queued = None;
+        on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", first, Ok(()));
+        assert_eq!(seq_of(&app, "A"), second, "the newer answer still waits");
+        assert_eq!(app.cache.events[0].response_status.as_deref(), Some("notResponded"), "the old status never flashes");
+        assert!(app.toast.is_none());
+        on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", first, Err("workiq:x".into()));
+        assert!(app.toast.is_none() && seq_of(&app, "A") == second, "a late error of the old one is quiet too");
+        // its own reply ends it
+        on_rsvp_done(&mut app, &tx, &mut queued, "A", "decline", second, Ok(()));
+        assert!(app.rsvp_waiting("A").is_none());
+        assert_eq!(app.cache.events[0].response_status.as_deref(), Some("declined"));
+    }
+
+    #[test]
+    fn r208_a_ring_tick_redraws_the_whole_frame_only_when_the_ring_appears_or_goes() {
+        assert_eq!(ring_tick(7, 7, true, false), Tick::Ring, "same phase, ring in its surface: turn only the ring");
+        assert_eq!(ring_tick(8, 7, true, false), Tick::Full, "a ring appeared or went: the buttons fade or come back");
+        assert_eq!(ring_tick(7, 7, false, true), Tick::Full, "drawn in place (under a toast or a moving sheet): redraw it");
+        assert_eq!(ring_tick(7, 7, false, false), Tick::Nothing, "animations off or nothing on screen: nothing to draw");
+    }
+
+    #[test]
+    fn r208_the_ring_phase_changes_only_when_a_ring_appears_or_goes() {
+        use std::time::Duration as D;
+        let (mut app, ..) = invited();
+        let t0 = Instant::now();
+        let none = app.ring_phase(t0);
+        app.rsvp_begin(app.ek(0), "accept", t0, 1);
+        let sent = app.ring_phase(t0 + D::from_millis(100));
+        assert_ne!(sent, none, "an answer sent");
+        assert_eq!(app.ring_phase(t0 + D::from_millis(200)), sent, "the 30 ticks before the ring: one phase");
+        let ring = app.ring_phase(t0 + D::from_millis(260));
+        assert_ne!(ring, sent, "the ring shows after 250 ms");
+        assert_eq!(app.ring_phase(t0 + D::from_secs(20)), ring, "then the same phase while it turns");
+        app.rsvp_end("A");
+        assert_eq!(app.ring_phase(t0 + D::from_secs(20)), none);
+    }
+
+    #[test]
+    fn r208_the_ring_surface_sits_on_the_pixels_the_frame_would_use() {
+        for dpi in [96.0f32, 120.0, 144.0, 168.0] {
+            let k = dpi / 96.0;
+            for (x, y) in [(100.0f32, 50.0f32), (100.3, 50.7), (17.13, 402.55)] {
+                let r = gfx::ring_px(x, y, ui::RING_BOX, dpi);
+                assert!(((r.ox as f32 + r.dx * k) - x * k).abs() < 1e-3 && ((r.oy as f32 + r.dy * k) - y * k).abs() < 1e-3, "{dpi} {x},{y}: {r:?}");
+                assert!(r.dx * k >= 1.0 && r.dy * k >= 1.0, "a pixel of margin before the ring: {r:?}");
+                assert!(r.dx * k + ui::RING_BOX * k <= r.side as f32 - 1.0 && r.dy * k + ui::RING_BOX * k <= r.side as f32 - 1.0, "and after: {r:?}");
+                assert!(r.side as f32 <= ui::RING_BOX * k + 4.0, "small: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn r208_premultiplied_over_composes_like_directcomposition() {
+        // dst white opaque, src half-transparent premultiplied red, outside the box untouched
+        let mut dst = vec![255u8; 4 * 4 * 4];
+        let src = [0u8, 0, 128, 128].repeat(4);
+        gfx::blend_over(&mut dst, 4, 4, &src, 2, 2, 1, 1);
+        assert_eq!(&dst[(4 + 1) * 4..(4 + 1) * 4 + 4], &[127, 127, 255, 255], "inside: src + dst * (1 - a)");
+        assert_eq!(&dst[0..4], &[255, 255, 255, 255], "outside: untouched");
+        let mut d2 = vec![255u8; 4 * 4 * 4];
+        gfx::blend_over(&mut d2, 4, 4, &src, 2, 2, 3, -1);
+        assert_eq!(&d2[3 * 4..3 * 4 + 4], &[127, 127, 255, 255], "clipped at the edges: its second row lands on the first");
+        assert_eq!(&d2[(4 + 3) * 4..(4 + 3) * 4 + 4], &[255, 255, 255, 255], "and nothing below its last row");
+    }
+
+    /// the detail sheet of A waiting for its answer, drawn in one pass, and drawn with the ring
+    /// left to its own surface then composed over it: the same pixels
+    #[test]
+    fn r208_frame_plus_ring_surface_gives_the_one_pass_pixels() {
+        let g = Gfx::new(false).expect("gfx");
+        for (dark, dpi) in [(true, 96.0f32), (false, 144.0), (true, 144.0), (false, 120.0)] {
+            let (mut app, ..) = invited();
+            app.dark = dark;
+            app.detail = Some(0);
+            app.rsvp_begin(app.ek(0), "tentativelyAccept", Instant::now() - std::time::Duration::from_secs(1), 1);
+            let (w, h) = ((app.w * dpi / 96.0) as u32, (app.h * dpi / 96.0) as u32);
+            let one = g.render_offscreen(w, h, dpi, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); app.draw(g, &mut f); assert!(f.ring.is_none() && f.ring_inline); }).unwrap();
+            app.ring_split = true;
+            let mut spec = None;
+            let mut split = g.render_offscreen(w, h, dpi, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); app.draw(g, &mut f); spec = f.ring; assert!(!f.ring_inline); }).unwrap();
+            let s = spec.expect("the ring is left to its surface");
+            let diff = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 2)).count();
+            assert!(diff(&one, &split) > 20, "the frame alone has no ring");
+            let r = gfx::ring_px(s.x, s.y, ui::RING_BOX, dpi);
+            let ring = g.render_offscreen(r.side, r.side, dpi, &mut |g| app.draw_ring(g, r.dx, r.dy, s.c, s.t0)).unwrap();
+            gfx::blend_over(&mut split, w, h, &ring, r.side, r.side, r.ox, r.oy);
+            // the same pixels outside the ring's box; inside it the rasterizer sees the ring at
+            // another position (the surface's own origin), which moves a few edge samples: a few
+            // pixels of the arc's rim by a few levels, as any redraw at another place would
+            let inbox = |i: usize| { let (x, y) = ((i % w as usize) as i32, (i / w as usize) as i32); x >= r.ox && y >= r.oy && x < r.ox + r.side as i32 && y < r.oy + r.side as i32 };
+            let bad: Vec<(usize, u8)> = one.chunks(4).zip(split.chunks(4)).enumerate().map(|(i, (p, q))| (i, p.iter().zip(q.iter()).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0))).filter(|(_, d)| *d > 2).collect();
+            let outside = bad.iter().filter(|(i, _)| !inbox(*i)).count();
+            let worst = bad.iter().map(|(_, d)| *d).max().unwrap_or(0);
+            eprintln!("dark {dark} dpi {dpi}: {} pixels of {} in the ring box differ by more than 2 (worst {worst})", bad.len(), r.side * r.side);
+            assert_eq!(outside, 0, "dark {dark} dpi {dpi}: nothing changes outside the ring's box");
+            assert!(bad.len() as u32 * 50 <= r.side * r.side && worst <= 16, "dark {dark} dpi {dpi}: {} pixels, worst {worst}", bad.len());
+        }
+    }
+
+    #[test]
+    fn r208_the_ring_stays_in_the_frame_under_a_toast() {
+        // the 30 s "still waiting" toast can cover the buttons: a surface on top would cover it
+        let g = Gfx::new(false).expect("gfx");
+        let (mut app, ..) = invited();
+        app.detail = Some(0);
+        app.ring_split = true;
+        app.rsvp_begin(app.ek(0), "accept", Instant::now() - std::time::Duration::from_secs(1), 1);
+        app.toast("x");
+        let _ = g.render_offscreen(app.w as u32, app.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); app.draw(g, &mut f); assert!(f.ring.is_none() && f.ring_inline); });
     }
 }

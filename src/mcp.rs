@@ -63,6 +63,7 @@ impl Drop for Mcp {
 impl Mcp {
     pub fn start(exe: &str) -> Result<Mcp, String> {
         let t0 = Instant::now();
+        #[cfg(test)] { *tests::STARTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(exe.to_string()).or_insert(0) += 1; }
         let mut child = Command::new(exe)
             .arg("mcp")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -83,7 +84,7 @@ impl Mcp {
         std::thread::spawn(move || { for _ in BufReader::new(stderr).lines() {} });
         LAST_CHILD_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
         let mut m = Mcp { child, stdin, rx, next: 0, session: uuid_like(), last_use: Instant::now() };
-        m.rpc("initialize", json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": client_info()}), 45)?;
+        m.rpc("initialize", json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": client_info()}), start_timeout_s(exe))?;
         m.notify("notifications/initialized")?;
         m.wait_tool("fetch", 20)?;
         log(&format!("[mcp] workiq mcp session ready ({}ms)", t0.elapsed().as_millis()));
@@ -156,6 +157,9 @@ impl Mcp {
     }
 
 }
+
+/// How long Work IQ may take to answer its first request (tests: 1 s for the silent fake)
+fn start_timeout_s(exe: &str) -> u64 { if cfg!(test) && exe.to_ascii_lowercase().ends_with("findstr.exe") { 1 } else { 45 } }
 
 fn client_info() -> Value { json!({"name": "FlashCal-Rust", "version": env!("CARGO_PKG_VERSION")}) }
 
@@ -501,13 +505,36 @@ pub fn plan(t: Trigger, s: &SyncState, now: i64) -> Option<bool> {
     }
 }
 
+/// 2.0.8: an answer that waited in the queue (behind a sync) goes out only to the meeting the
+/// button was drawn for, as the last sync left it: still there, not cancelled, same start.
+/// Errors: rsvp:gone, rsvp:cancelled, rsvp:moved (the UI says why nothing was sent)
+/// 2.0.8: an answer that waited longer than this in the queue (behind syncs, or Work IQ starts
+/// that hang) is not sent: the flyout frees its buttons after ui::BUSY_LIMIT, and a send after
+/// that could meet a second click
+pub const RSVP_QUEUE_LIMIT: StdDuration = StdDuration::from_secs(3 * 60);
+/// The longest a write can take once the worker takes it: a Work IQ start (initialize 45 s,
+/// the tool list 20 s plus one 30 s request), then the call (60 s), a tool list again (50 s),
+/// the EULA (60 s) and the call again (60 s): about 6.4 minutes (checked against BUSY_LIMIT by a test)
+#[cfg_attr(not(test), allow(dead_code))]
+pub const WORST_WRITE: StdDuration = StdDuration::from_secs(45 + 50 + 60 + 50 + 60 + 60 + 60);
+
+pub fn rsvp_check(cache: &Cache, id: &str, start: i64) -> Result<(), String> {
+    let same = || cache.events.iter().filter(|e| !id.is_empty() && e.id == id);
+    if same().next().is_none() { return Err("rsvp:gone".into()); }
+    if !same().any(|e| !e.is_cancelled) { return Err("rsvp:cancelled".into()); }
+    if !same().any(|e| !e.is_cancelled && e.s == start) { return Err("rsvp:moved".into()); }
+    Ok(())
+}
+
 pub fn rsvp(m: &mut Mcp, event_id: &str, verb: &str) -> Result<(), String> {
     let url = format!("/me/events/{}/{}", event_id, verb);
     m.call("do_action", json!({"actionUrl": url, "jsonBody": {"sendResponse": true}})).map(|_| ())
 }
 
 /// Create and AddIcs carry the session of the form that asked; the answer names it back
-pub enum Cmd { Sync(bool), FindLink(String), Rsvp(String, String), Create(String, Value, String, u64), Settings(Box<Settings>), AddIcs(String, String, String, u64), CheckUpdate,
+/// Rsvp: event id, verb, the start (UTC seconds) of the meeting the button was drawn for,
+/// when it was clicked and its request number (named back by RsvpDone)
+pub enum Cmd { Sync(bool), FindLink(String), Rsvp(String, String, i64, Instant, u64), Create(String, Value, String, u64), Settings(Box<Settings>), AddIcs(String, String, String, u64), CheckUpdate,
     /// the flyout opened: start Work IQ if it is closed, no request (2.0.7)
     Warm,
     /// stop; the sender (if any) is told once the cache is saved
@@ -515,7 +542,7 @@ pub enum Cmd { Sync(bool), FindLink(String), Rsvp(String, String), Create(String
 /// a validated feed, its events, its calendar and the local dates it is known for (None: a
 /// work limit cut it, the feed shows as too complex)
 pub type IcsAdded = (crate::model::IcsFeed, Vec<Event>, Calendar, Option<(NaiveDate, NaiveDate)>);
-pub enum Msg { Synced(Box<Cache>, u128, bool), Failed(String), RsvpDone(String, String, Result<(), String>), Created(Result<Box<Event>, String>, u64), IcsAdded(Result<Box<IcsAdded>, String>, u64), Update(Result<crate::update::Update, String>),
+pub enum Msg { Synced(Box<Cache>, u128, bool), Failed(String), RsvpDone(String, String, u64, Result<(), String>), Created(Result<Box<Event>, String>, u64), IcsAdded(Result<Box<IcsAdded>, String>, u64), Update(Result<crate::update::Update, String>),
     /// invitations read: (event id, link found), and the event id the detail sheet asked for
     Links(Vec<(String, Option<String>)>, Option<String>) }
 
@@ -585,6 +612,10 @@ pub const WARM_AFTER_WRITE: StdDuration = StdDuration::from_secs(90);
 pub fn keep_child(visible: bool, warm_until: Option<Instant>, now: Instant) -> bool {
     visible || warm_until.map(|t| now < t).unwrap_or(false)
 }
+/// 2.0.8: after a failed Work IQ start, requests within this time get its error at once instead
+/// of another start (a hanging start costs 45 s each: three openings and an answer queued
+/// behind it took 180 s to fail)
+pub const START_BACKOFF: StdDuration = StdDuration::from_secs(60);
 /// 2.0.7: a warm-up asked when the flyout opened starts the child only if none runs and the
 /// flyout is still on screen when the worker gets to it
 pub fn warm_wanted(has_client: bool, visible: bool) -> bool { !has_client && visible }
@@ -600,6 +631,8 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
         let mut http: Option<crate::net::WinHttp> = None;
         let idle = StdDuration::from_secs(600);
         let mut warm_until: Option<Instant> = None;
+        // the last failed Work IQ start, for START_BACKOFF
+        let mut start_failed: Option<(Instant, String)> = None;
         let visible = || UI_VISIBLE.load(std::sync::atomic::Ordering::SeqCst);
         let mut links = crate::links::load();
         // commands that arrived while invitations were being read: they run first
@@ -631,10 +664,16 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                 }
                 Err(_) => break,
             };
-            let ensure = |client: &mut Option<Mcp>| -> Result<(), String> {
+            let ensure = |client: &mut Option<Mcp>, failed: &mut Option<(Instant, String)>| -> Result<(), String> {
                 if client.is_none() {
                     let exe = resolve_exe(&st).ok_or("workiq:not-found")?;
-                    *client = Some(Mcp::start(&exe)?);
+                    // 2.0.8: a start that just failed (it can hang 45 s) is not tried again for
+                    // each request queued behind it: they get its error at once
+                    if let Some((_, e)) = failed.as_ref().filter(|(t, _)| t.elapsed() < START_BACKOFF) { return Err(e.clone()); }
+                    match Mcp::start(&exe) {
+                        Ok(m) => { *client = Some(m); *failed = None; }
+                        Err(e) => { log(&format!("[mcp] workiq start failed: {e}; next try in {} s at the earliest", START_BACKOFF.as_secs())); *failed = Some((Instant::now(), e.clone())); return Err(e); }
+                    }
                 }
                 Ok(())
             };
@@ -655,11 +694,11 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     let has_wiq = client.is_some() || resolve_exe(&st).is_some();
                     let mut warn: Vec<String> = vec![];
                     let mut r: Result<Cache, String> = if has_wiq {
-                        let mut r = ensure(&mut client).and_then(|_| sync(client.as_mut().unwrap(), &cache, &st, full));
+                        let mut r = ensure(&mut client, &mut start_failed).and_then(|_| sync(client.as_mut().unwrap(), &cache, &st, full));
                         if r.is_err() && client.is_some() {
                             // one transparent restart, like v1.3 transport recovery
                             client = None;
-                            r = ensure(&mut client).and_then(|_| sync(client.as_mut().unwrap(), &cache, &st, full));
+                            r = ensure(&mut client, &mut start_failed).and_then(|_| sync(client.as_mut().unwrap(), &cache, &st, full));
                         }
                         // the Work IQ error is in `warn`: the previous errors do not pile up
                     match r { Err(e) if feeds_on => { warn.push(e); let mut c = cache.clone(); c.last_error = None; Ok(c) } x => x }
@@ -734,7 +773,7 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     let due = cache.events.iter().find(|e| e.id == id).map(|e| crate::links::sheet_due(e, &links, now)).unwrap_or(false);
                     let mut res = vec![];
                     if due {
-                        match ensure(&mut client) {
+                        match ensure(&mut client, &mut start_failed) {
                             Ok(()) => res = crate::links::lookup(client.as_mut().unwrap(), std::slice::from_ref(&id), &cache, &mut links, now, &mut || false),
                             Err(e) => log(&format!("[links] {e}")),
                         }
@@ -781,21 +820,31 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                 }
                 Cmd::Create(path, body, cal, session) => {
                     warm_until = Some(Instant::now() + WARM_AFTER_WRITE);
-                    let r = ensure(&mut client).and_then(|_| create(client.as_mut().unwrap(), &path, body, &cal));
+                    let r = ensure(&mut client, &mut start_failed).and_then(|_| create(client.as_mut().unwrap(), &path, body, &cal));
                     log(&format!("[mcp] create event: {}", match &r { Ok(_) => "ok", Err(e) => e.as_str() }));
                     if let Ok(ev) = &r { cache.events.push(ev.clone()); cache.finalize(); let _ = crate::model::save_cache(&cache); }
                     out.lock().unwrap().push(Msg::Created(r.map(Box::new), session));
                     wake();
                 }
                 Cmd::Warm => {
-                    if warm_wanted(client.is_some(), visible()) {
-                        match ensure(&mut client) { Ok(()) => log("[mcp] workiq started for the open flyout"), Err(e) => log(&format!("[mcp] warm-up: {e}")) }
+                    // 2.0.8: one warm-up stands for all those queued behind it (each opening asks)
+                    while let Ok(c) = rx.try_recv() { if !matches!(c, Cmd::Warm) { stash.push_back(c); } }
+                    stash.retain(|c| !matches!(c, Cmd::Warm));
+                    if warm_wanted(client.is_some(), visible()) && start_failed.as_ref().map(|(t, _)| t.elapsed() >= START_BACKOFF).unwrap_or(true) {
+                        match ensure(&mut client, &mut start_failed) { Ok(()) => log("[mcp] workiq started for the open flyout"), Err(e) => log(&format!("[mcp] warm-up: {e}")) }
                     }
                 }
-                Cmd::Rsvp(id, verb) => {
-                    warm_until = Some(Instant::now() + WARM_AFTER_WRITE);
-                    let r = ensure(&mut client).and_then(|_| rsvp(client.as_mut().unwrap(), &id, &verb));
-                    out.lock().unwrap().push(Msg::RsvpDone(id, verb, r));
+                Cmd::Rsvp(id, verb, start, clicked, seq) => {
+                    // checked against the last sync right before sending (it may have run while
+                    // this answer waited behind it): nothing goes to a cancelled or moved meeting,
+                    // and nothing that waited so long the flyout may free its buttons first
+                    let fresh = if clicked.elapsed() > RSVP_QUEUE_LIMIT { Err("rsvp:expired".to_string()) } else { Ok(()) };
+                    let r = fresh.and_then(|_| rsvp_check(&cache, &id, start)).and_then(|_| {
+                        warm_until = Some(Instant::now() + WARM_AFTER_WRITE);
+                        ensure(&mut client, &mut start_failed).and_then(|_| rsvp(client.as_mut().unwrap(), &id, &verb))
+                    });
+                    if let Err(e) = &r { if e.starts_with("rsvp:") { log(&format!("[mcp] answer not sent: {e}")); } }
+                    out.lock().unwrap().push(Msg::RsvpDone(id, verb, seq, r));
                     wake();
                 }
             }
@@ -825,7 +874,7 @@ mod tests {
                 std::thread::sleep(StdDuration::from_millis(5));
             }
         };
-        let click = |tx: &Sender<Cmd>| { let t0 = Instant::now(); tx.send(Cmd::Rsvp("probe".into(), "accept".into())).unwrap(); t0 };
+        let click = |tx: &Sender<Cmd>| { let t0 = Instant::now(); tx.send(Cmd::Rsvp("probe".into(), "accept".into(), 0, Instant::now(), 1)).unwrap(); t0 };
         UI_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
         let (mut closed, mut running, mut open3, mut open1, mut open0) = (vec![], vec![], vec![], vec![], vec![]);
         for _ in 0..5 {
@@ -1251,6 +1300,99 @@ mod tests {
         assert_eq!(urls.iter().filter(|u| u.starts_with("/me/calendarView?")).count(), 2, "one request per window: {urls:?}");
         assert_eq!(out.events.iter().find(|e| e.id == "m1").and_then(|e| e.calendar_id.as_deref()), Some("a"));
         assert!(out.last_error.is_none() && out.is_covered("a", today));
+    }
+
+    // ---- 2.0.8 -------------------------------------------------------------------------------
+
+    /// A Work IQ that starts and never answers: findstr waits on its input and prints nothing
+    /// (no request line holds its pattern). Killed with the client, like the real child.
+    /// Work IQ starts per exe path (each test names its fake its own way)
+    pub(crate) static STARTS: std::sync::Mutex<Option<HashMap<String, usize>>> = std::sync::Mutex::new(None);
+    pub(crate) fn silent_workiq() -> Settings { Settings { work_iq_path: Some(r"C:\Windows\System32\findstr.exe".into()), ..Default::default() } }
+
+    fn ev208(id: &str, start: &str, cancelled: bool) -> Event {
+        let mut e = Event { id: id.into(), start_utc: start.into(), end_utc: start.into(), is_cancelled: cancelled, response_status: Some("notResponded".into()), ..Default::default() };
+        e.finalize();
+        e
+    }
+    fn ts(s: &str) -> i64 { chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp() }
+
+    #[test]
+    fn r208_an_answer_goes_only_to_the_meeting_its_button_was_drawn_for() {
+        let mut c = Cache::default();
+        c.events = vec![ev208("M", "2026-12-16T10:30:00Z", false), ev208("C", "2026-12-16T11:00:00Z", true), ev208("K", "2026-12-16T12:00:00Z", false)];
+        assert_eq!(rsvp_check(&c, "K", ts("2026-12-16T12:00:00Z")), Ok(()), "same meeting, same start: sent");
+        assert_eq!(rsvp_check(&c, "M", ts("2026-12-16T10:00:00Z")), Err("rsvp:moved".into()), "drawn at 10:00, now at 10:30");
+        assert_eq!(rsvp_check(&c, "C", ts("2026-12-16T11:00:00Z")), Err("rsvp:cancelled".into()));
+        assert_eq!(rsvp_check(&c, "G", ts("2026-12-16T09:00:00Z")), Err("rsvp:gone".into()), "no longer in the calendar");
+        assert_eq!(rsvp_check(&c, "", 0), Err("rsvp:gone".into()));
+    }
+
+    #[test]
+    fn r208_an_answer_that_waited_too_long_in_the_queue_is_not_sent() {
+        let mut c = Cache::default();
+        c.events = vec![ev208("K", "2026-12-16T12:00:00Z", false)];
+        let out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>> = Default::default();
+        let tx = spawn_worker(silent_workiq(), c, out.clone(), || {});
+        let clicked = Instant::now() - RSVP_QUEUE_LIMIT - StdDuration::from_secs(1);
+        tx.send(Cmd::Rsvp("K".into(), "accept".into(), ts("2026-12-16T12:00:00Z"), clicked, 1)).unwrap();
+        let t0 = Instant::now();
+        let mut got = None;
+        while got.is_none() && t0.elapsed() < StdDuration::from_secs(5) {
+            got = out.lock().unwrap().drain(..).find_map(|m| match m { Msg::RsvpDone(_, _, _, r) => Some(r), _ => None });
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+        let _ = tx.send(Cmd::Quit(None));
+        assert_eq!(got, Some(Err("rsvp:expired".into())), "dropped at once, Work IQ not started");
+    }
+
+    #[test]
+    fn r208_a_work_iq_that_hangs_at_start_is_not_started_again_for_each_queued_request() {
+        // reproduced in the 2.0.7 review: three openings while Work IQ hung at start queued three
+        // 45 s starts, and the answer clicked after them failed after 180 s. Here a start times
+        // out after 1 s: the warm-ups queued behind a failed start and the answer behind them
+        // must not pay one start each.
+        let exe = r"C:\Windows\System32\..\System32\findstr.exe".to_string();
+        let st = Settings { work_iq_path: Some(exe.clone()), ..Default::default() };
+        let mut c = Cache::default();
+        c.events = vec![ev208("K", "2026-12-16T12:00:00Z", false)];
+        UI_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>> = Default::default();
+        let tx = spawn_worker(st, c, out.clone(), || {});
+        for _ in 0..3 { tx.send(Cmd::Warm).unwrap(); }
+        let t0 = Instant::now();
+        tx.send(Cmd::Rsvp("K".into(), "accept".into(), ts("2026-12-16T12:00:00Z"), t0, 1)).unwrap();
+        let mut got = None;
+        while got.is_none() && t0.elapsed() < StdDuration::from_secs(10) {
+            got = out.lock().unwrap().drain(..).find_map(|m| match m { Msg::RsvpDone(_, _, _, r) => Some(r), _ => None });
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+        let _ = tx.send(Cmd::Quit(None));
+        let starts = STARTS.lock().unwrap().get_or_insert_with(HashMap::new).get(&exe).copied().unwrap_or(0);
+        assert!(matches!(got, Some(Err(_))), "the answer fails with the start's error: {got:?}");
+        assert_eq!(starts, 1, "one start for the three warm-ups and the answer queued behind it");
+    }
+
+    #[test]
+    fn r208_the_worker_rechecks_a_queued_answer_against_its_last_sync_before_sending() {
+        // the worker's cache is what the sync before it left: a cancelled and a moved meeting.
+        // Before 2.0.8 it started Work IQ and sent them (here: a Work IQ that never answers, so
+        // nothing comes back for 45 s); now it refuses at once, without starting Work IQ.
+        let mut c = Cache::default();
+        c.events = vec![ev208("M", "2026-12-16T10:30:00Z", false), ev208("C", "2026-12-16T11:00:00Z", true)];
+        let out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>> = Default::default();
+        let tx = spawn_worker(silent_workiq(), c, out.clone(), || {});
+        tx.send(Cmd::Rsvp("C".into(), "accept".into(), ts("2026-12-16T11:00:00Z"), Instant::now(), 1)).unwrap();
+        tx.send(Cmd::Rsvp("M".into(), "decline".into(), ts("2026-12-16T10:00:00Z"), Instant::now(), 1)).unwrap();
+        tx.send(Cmd::Rsvp("G".into(), "accept".into(), ts("2026-12-16T09:00:00Z"), Instant::now(), 1)).unwrap();
+        let t0 = Instant::now();
+        let mut got: Vec<(String, Result<(), String>)> = vec![];
+        while got.len() < 3 && t0.elapsed() < StdDuration::from_secs(5) {
+            for m in out.lock().unwrap().drain(..) { if let Msg::RsvpDone(id, _, _, r) = m { got.push((id, r)); } }
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+        let _ = tx.send(Cmd::Quit(None));
+        assert_eq!(got, vec![("C".into(), Err("rsvp:cancelled".into())), ("M".into(), Err("rsvp:moved".into())), ("G".into(), Err("rsvp:gone".into()))], "refused at once, in order");
     }
 
 }

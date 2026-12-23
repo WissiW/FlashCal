@@ -61,6 +61,10 @@ pub struct WinTarget {
     bar: IDCompositionVisual,
     surf: Option<(IDCompositionSurface, u32, u32)>,
     bar_surf: Option<(IDCompositionSurface, u32, u32, u32)>,
+    /// 2.0.8: the answer ring's own small surface, on top of everything (None: not drawn yet)
+    ring: IDCompositionVisual,
+    ring_surf: Option<(IDCompositionSurface, u32)>,
+    ring_on: bool,
     pub w: u32,
     pub h: u32,
 }
@@ -70,6 +74,37 @@ pub struct WinTarget {
 pub fn layer_px(dpi: f32, top: f32, vh: f32, scroll: f32) -> (f32, f32, f32) {
     let k = dpi / 96.0;
     ((top * k).round(), (vh * k).round(), (scroll * k).round())
+}
+
+/// 2.0.8: where the answer ring's own surface goes. The ring's box (x, y, size in DIP) lands on
+/// a fractional pixel: the surface starts on the whole pixel one left/above it (a 1 px margin
+/// for antialiasing), and the ring is drawn inside it at (dx, dy) DIP, so it covers exactly the
+/// pixels it covers when drawn in the frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RingPx { pub ox: i32, pub oy: i32, pub side: u32, pub dx: f32, pub dy: f32 }
+pub fn ring_px(x: f32, y: f32, size: f32, dpi: f32) -> RingPx {
+    let k = dpi / 96.0;
+    let (px, py) = (x * k, y * k);
+    let (ox, oy) = (px.floor() as i32 - 1, py.floor() as i32 - 1);
+    RingPx { ox, oy, side: (size * k).ceil() as u32 + 3, dx: (px - ox as f32) / k, dy: (py - oy as f32) / k }
+}
+
+/// Premultiplied source-over of `src` (sw x sh BGRA) onto `dst` (dw x dh) at (ox, oy), as
+/// DirectComposition composes a visual over the one under it (the proofs of the ring surface)
+#[cfg(any(feature = "proof", test))]
+pub fn blend_over(dst: &mut [u8], dw: u32, dh: u32, src: &[u8], sw: u32, sh: u32, ox: i32, oy: i32) {
+    for y in 0..sh as i32 {
+        let ty = oy + y;
+        if ty < 0 || ty >= dh as i32 { continue; }
+        for x in 0..sw as i32 {
+            let tx = ox + x;
+            if tx < 0 || tx >= dw as i32 { continue; }
+            let s = &src[((y * sw as i32 + x) * 4) as usize..][..4];
+            let d = &mut dst[((ty * dw as i32 + tx) * 4) as usize..][..4];
+            let inv = 255 - s[3] as u32;
+            for c in 0..4 { d[c] = (s[c] as u32 + (d[c] as u32 * inv + 127) / 255).min(255) as u8; }
+        }
+    }
 }
 
 impl Gfx {
@@ -139,14 +174,17 @@ impl Gfx {
             let vp = dcomp.CreateVisual()?;
             let content = dcomp.CreateVisual()?;
             let bar = dcomp.CreateVisual()?;
+            let ring = dcomp.CreateVisual()?;
             vp.AddVisual(&content, true, None::<&IDCompositionVisual>)?;
             root.AddVisual(&vp, true, None::<&IDCompositionVisual>)?;
             root.AddVisual(&bar, true, &vp)?;
+            root.AddVisual(&ring, true, &bar)?;
             vp.SetOffsetX2(-100000.0)?;
             bar.SetOffsetX2(-100000.0)?;
+            ring.SetOffsetX2(-100000.0)?;
             target.SetRoot(&root)?;
             dcomp.Commit()?;
-            Ok(WinTarget { swap, dcomp, _target: target, _root: root, vp, content, bar, surf: None, bar_surf: None, w, h })
+            Ok(WinTarget { swap, dcomp, _target: target, _root: root, vp, content, bar, surf: None, bar_surf: None, ring, ring_surf: None, ring_on: false, w, h })
         }
     }
 
@@ -269,6 +307,32 @@ impl Gfx {
         }
     }
 
+    /// 2.0.8: the answer ring in its own surface over the frame: only its few pixels are drawn
+    /// and composed on each turn, instead of the whole flyout. `at` = its box (x, y DIP), None
+    /// = hidden. `draw` paints the ring at (dx, dy) DIP inside the surface (ring_px).
+    pub fn set_ring(&self, t: &mut WinTarget, dpi: f32, at: Option<(f32, f32)>, size: f32, draw: &mut dyn FnMut(&Gfx, f32, f32)) -> Result<()> {
+        unsafe {
+            let Some((x, y)) = at else {
+                if !t.ring_on { return Ok(()); }
+                t.ring.SetOffsetX2(-100000.0)?;
+                t.ring_on = false;
+                return t.dcomp.Commit();
+            };
+            let r = ring_px(x, y, size, dpi);
+            if t.ring_surf.as_ref().map(|s| s.1 != r.side).unwrap_or(true) {
+                let sf = t.dcomp.CreateSurface(r.side, r.side, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+                t.ring.SetContent(&sf)?;
+                t.ring_surf = Some((sf, r.side));
+            }
+            let sf = t.ring_surf.as_ref().unwrap().0.clone();
+            self.paint_surface(&sf, r.side, r.side, dpi, &mut |g| draw(g, r.dx, r.dy))?;
+            t.ring.SetOffsetX2(r.ox as f32)?;
+            t.ring.SetOffsetY2(r.oy as f32)?;
+            t.ring_on = true;
+            t.dcomp.Commit()
+        }
+    }
+
     pub fn hide_layers(&self, t: &mut WinTarget) -> Result<()> {
         unsafe {
             t.vp.SetOffsetX2(-100000.0)?;
@@ -283,6 +347,7 @@ impl Gfx {
         unsafe {
             let _ = t.content.SetContent(None::<&windows::core::IUnknown>);
             let _ = t.bar.SetContent(None::<&windows::core::IUnknown>);
+            let _ = t.ring.SetContent(None::<&windows::core::IUnknown>);
             let _ = t._root.SetContent(None::<&windows::core::IUnknown>);
             let _ = t._target.SetRoot(None::<&IDCompositionVisual>);
             let _ = t.dcomp.Commit();
@@ -290,6 +355,8 @@ impl Gfx {
         }
         t.surf = None;
         t.bar_surf = None;
+        t.ring_surf = None;
+        t.ring_on = false;
     }
 
     /// D3D11 destroys objects lazily: clear and flush so the device really goes away
@@ -307,10 +374,14 @@ impl Gfx {
         unsafe {
             let _ = t.content.SetContent(None::<&windows::core::IUnknown>);
             let _ = t.bar.SetContent(None::<&windows::core::IUnknown>);
+            let _ = t.ring.SetContent(None::<&windows::core::IUnknown>);
+            let _ = t.ring.SetOffsetX2(-100000.0);
             let _ = t.dcomp.Commit();
         }
         t.surf = None;
         t.bar_surf = None;
+        t.ring_surf = None;
+        t.ring_on = false;
     }
 
     /// Decode once with WIC, crop to cover the panel and scale to its pixel size, so the GPU
@@ -537,6 +608,12 @@ impl Gfx {
             };
             self.dc.PushLayer(&p, None::<&ID2D1Layer>);
         }
+    }
+    /// No scale, move or turn in force (a sheet that finished its entrance)
+    pub fn transform_is_identity(&self) -> bool {
+        let mut m = Matrix3x2::identity();
+        unsafe { self.dc.GetTransform(&mut m); }
+        m == Matrix3x2::identity()
     }
     pub fn pop_layer(&self) { unsafe { self.dc.PopLayer(); self.dc.SetTransform(&Matrix3x2::identity()); } }
 

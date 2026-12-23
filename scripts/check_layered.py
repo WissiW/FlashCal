@@ -15,15 +15,35 @@ cases = {
     "agenda": ["--theme", "dark", "--at", "2026-12-16 14:22", "--view", "agenda"],
     "search": ["--theme", "dark", "--at", "2026-12-16 14:22", "--search", os.environ.get("FCR_SEARCH", "Teams")],
 }
+# 2.0.8: the answer ring turns in its own surface over the detail sheet (drawn once): the frame
+# with the ring composed over it gives the one-pass pixels. Inside the ring's box only, a few rim
+# pixels may move by a few levels (the ring rasterized at its surface's own origin).
+demo = str(root / "tests" / "fixtures" / "readme_demo.json")
+ring_cases = {
+    f"ring-{th}": ([ "--theme", th, "--at", "2026-12-16 09:40", "--detail", "Design review"], {"FCR_SNAP_RSVP": "tentativelyAccept"})
+    for th in ("dark", "light")
+}
 bad = 0
-for name, args in cases.items():
+for name, args in list(cases.items()) + list(ring_cases.items()):
+    env, cc = None, cache
+    if isinstance(args, tuple):
+        args, extra = args
+        env, cc = dict(os.environ, **extra), demo
     a, b = out / f"{name}-imm.png", out / f"{name}-lay.png"
-    subprocess.run([str(exe), "--snapshot", str(a), "--cache", cache, *args], check=True, creationflags=0x08000000)
-    subprocess.run([str(exe), "--snapshot", str(b), "--cache", cache, "--layered", *args], check=True, creationflags=0x08000000)
+    subprocess.run([str(exe), "--snapshot", str(a), "--cache", cc, *args], check=True, env=env, creationflags=0x08000000)
+    r = subprocess.run([str(exe), "--snapshot", str(b), "--cache", cc, "--layered", *args], check=True, env=env, creationflags=0x08000000, capture_output=True, text=True)
     ia, ib = Image.open(a).convert("RGBA"), Image.open(b).convert("RGBA")
     d = ImageChops.difference(ia, ib)
-    px = d.get_flattened_data() if hasattr(d, "get_flattened_data") else d.getdata()
-    n = sum(1 for p in px if max(p) > 2)
-    print(f"{name:10s} {ia.size} differing pixels: {n} ({100 * n / (ia.size[0] * ia.size[1]):.3f} %), bbox {d.getbbox()}")
-    bad += n
+    px = list(d.get_flattened_data() if hasattr(d, "get_flattened_data") else d.getdata())
+    w = ia.size[0]
+    over = [i for i, p in enumerate(px) if max(p) > 2]
+    n = len(over)
+    box = (min(i % w for i in over), min(i // w for i in over), max(i % w for i in over) + 1, max(i // w for i in over) + 1) if over else None
+    print(f"{name:10s} {ia.size} differing pixels: {n} ({100 * n / (ia.size[0] * ia.size[1]):.3f} %), bbox {box} {r.stderr.strip()}")
+    if name.startswith("ring-"):
+        # the ring must really be in its own surface, and differ only on a few rim pixels
+        ok = "ring surface at" in r.stderr and n <= 12 and (box is None or (box[2] - box[0] <= 40 and box[3] - box[1] <= 40))
+        bad += 0 if ok else max(n, 1)
+    else:
+        bad += n
 sys.exit(1 if bad else 0)

@@ -6,7 +6,24 @@ All notable changes to FlashCal are documented in this file.
 
 - Only the answer ring follows the Windows setting that turns animations off; the sheets, menus and smooth scrolling still animate.
 - When the flyout hides, the Work IQ helper closes at the next once-a-minute check, so it can stay up to 60 s longer than needed.
-- While the answer ring turns, FlashCal redraws the whole flyout 30 times a second: 31 to 49 % of one processor core for the 0.5 to 3 s of a wait (test build, 150 % scale). Redrawing only the ring would bring it near the idle cost.
+- An answer dropped because it waited more than 3 minutes says "Microsoft 365 sync failed" rather than why.
+- For 60 s after Work IQ failed to start, a refresh fails at once instead of trying again.
+
+## [v2.0.8] - 2026-12-23
+
+Answers to invitations stay right when Outlook is slow, and the waiting ring costs almost nothing.
+
+### Changed
+- While an answer waits, FlashCal draws only the small turning ring, not the whole flyout: 3 % of one processor core instead of 38 % (median of 3 runs each, test builds, 150 % scale; idle is 2 %). It looks the same.
+- When Outlook has not replied after 30 s, FlashCal says "No reply from Outlook yet, still waiting" and keeps the answer buttons locked until the real result. Before, the buttons came back with an error while the answer could still be sent, and a second click sent it again. If no result ever comes, the buttons come back after 10 minutes. An answer that waited more than 3 minutes behind other work is not sent, so it can never go out after its buttons are free.
+
+### Docs
+- The README opens with what you get (an annotated picture of the flyout) and a release-by-release road, with the Rust comparison below them.
+
+### Fixed
+- An answer clicked while a sync was running is checked against that sync just before it is sent: when the meeting was cancelled, removed or moved, nothing is sent and FlashCal says why.
+- A late reply to an earlier answer of the same meeting no longer stops the ring of a newer answer or briefly shows the old answer.
+- When Work IQ hangs at start, the requests behind it no longer wait for one more start each. After a failed start, FlashCal waits 60 s before it starts Work IQ again, and several openings of the flyout ask for one start. In the 2.0.7 review, three openings while Work IQ hung made an answer fail after 180 s; it now fails when the first start gives up (45 s at most).
 
 ## [v2.0.7] - 2026-12-22
 
@@ -188,7 +205,8 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
-[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.7...HEAD
+[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.8...HEAD
+[v2.0.8]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.8
 [v2.0.7]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.7
 [v2.0.6]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.6
 [v2.0.5]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.5

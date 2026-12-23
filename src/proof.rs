@@ -56,7 +56,23 @@ pub fn snapshot(path: &str, o: &Opts) {
     let g = Gfx::new(o.gpu).expect("gfx");
     let (w, h) = ((app.w * o.p.scale) as u32, (app.h * o.p.scale) as u32);
     let layered = o.p.layered_snap;
-    let px = g.render_offscreen(w, h, 96.0 * o.p.scale, &mut |g| {
+    let dpi = 96.0 * o.p.scale;
+    // 2.0.8: a sheet over the window is one pass in the live window too; its answer ring goes to
+    // its own surface, composed over the frame like DirectComposition does (premultiplied over)
+    if layered && app.overlay_active() {
+        app.ring_split = true;
+        let mut spec = None;
+        let mut px = g.render_offscreen(w, h, dpi, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); app.draw(g, &mut f); spec = f.ring; }).expect("render");
+        if let Some(s) = spec {
+            let r = crate::gfx::ring_px(s.x, s.y, ui::RING_BOX, dpi);
+            let ring = g.render_offscreen(r.side, r.side, dpi, &mut |g| app.draw_ring(g, r.dx, r.dy, s.c, s.t0)).expect("render ring");
+            crate::gfx::blend_over(&mut px, w, h, &ring, r.side, r.side, r.ox, r.oy);
+            eprintln!("ring surface at {},{} ({} px)", r.ox, r.oy, r.side);
+        }
+        png::write(path, w, h, &px).expect("png");
+        return;
+    }
+    let px = g.render_offscreen(w, h, dpi, &mut |g| {
         let mut f = Frame::new((-1.0, -1.0));
         if !layered { app.draw(g, &mut f); return; }
         // same split as the live window: base layer, then the content surface placed by offset + clip

@@ -14,13 +14,22 @@ use std::time::Instant;
 pub const BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// 2.0.7: an answer still on its way shows its ring only after this (a quick answer never flickers)
 pub const RSVP_RING_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
-/// 2.0.7: an answer with no reply by then frees its buttons and shows the error
+/// An answer with no reply by then says it is still waiting (2.0.7 freed its buttons with an
+/// error while it could still go out). Its buttons stay locked until the real result, or until
+/// BUSY_LIMIT for a worker that never replies (the worker drops it long before: mcp::RSVP_QUEUE_LIMIT)
 pub const RSVP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// An answer sent from the detail sheet and not back yet: its meeting, the button, since when
+/// An answer sent from the detail sheet and not back yet: its meeting, the button, since when,
+/// and whether the 30 s "still waiting" was said
 #[derive(Clone, Debug)]
-pub struct RsvpPending { pub key: EvKey, pub verb: &'static str, pub t0: Instant }
+pub struct RsvpPending { pub key: EvKey, pub verb: &'static str, pub t0: Instant, pub told: bool, pub seq: u64 }
 /// the ring's centre from the top of a 28 DIP answer button: on the label's capitals
 const RING_CY: f32 = 14.5;
+/// the ring's box (DIP): a 12 DIP ring, radius 9 of 24, stroke 1.5 DIP
+pub const RING_BOX: f32 = 16.0;
+/// 2.0.8: the answer ring drawn in its own small surface instead of the frame (the frame is
+/// drawn once, then only the ring turns): its box in window DIP, colour and start
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RingSpec { pub x: f32, pub y: f32, pub c: Color, pub t0: Instant }
 
 #[cfg(test)]
 thread_local! { pub static BODY_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
@@ -93,9 +102,11 @@ pub fn cut_off_button(a: &Act, r: &R, shown: &R) -> bool {
     matches!(a, Act::IcsDelete(_) | Act::IcsCycle(_) | Act::Join(_) | Act::Chat(_) | Act::Rsvp(..)) && (shown.w < r.w - 0.01 || shown.h < r.h - 0.01)
 }
 
-pub struct Frame { pub hits: Vec<(R, Act)>, clip: Option<R>, pub mouse: (f32, f32), pub content_h: f32, pub view_h: f32, pub animating: bool }
+/// ring: the answer ring left to its own surface (App::ring_split); ring_inline: one was drawn
+/// in the frame (it turns only by redrawing the frame)
+pub struct Frame { pub hits: Vec<(R, Act)>, clip: Option<R>, pub mouse: (f32, f32), pub content_h: f32, pub view_h: f32, pub animating: bool, pub ring: Option<RingSpec>, pub ring_inline: bool }
 impl Frame {
-    pub fn new(mouse: (f32, f32)) -> Frame { Frame { hits: vec![], clip: None, mouse, content_h: 0.0, view_h: 0.0, animating: false } }
+    pub fn new(mouse: (f32, f32)) -> Frame { Frame { hits: vec![], clip: None, mouse, content_h: 0.0, view_h: 0.0, animating: false, ring: None, ring_inline: false } }
     fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, a: Act) {
         let mut r = R { x, y, w, h };
         if let Some(c) = &self.clip {
@@ -138,6 +149,8 @@ pub struct App {
     pub w: f32,
     pub h: f32,
     pub no_anim: bool,
+    /// 2.0.8: the live window draws the answer ring in its own surface (Frame::ring)
+    pub ring_split: bool,
     /// bumped whenever events change (content cache key)
     pub data_ver: u64,
     /// (key of day, view, search and data, whether the body is an empty day)
@@ -171,6 +184,7 @@ pub struct App {
     pub form_seq: u64,
     /// answers sent and not back yet (2.0.7): one per meeting, kept across redraws and syncs
     pub rsvp_pending: Vec<RsvpPending>,
+    pub rsvp_seq: u64,
     /// Windows animations are off (SPI_GETCLIENTAREAANIMATION): a static mark, no spinning
     pub reduce_motion: bool,
 }
@@ -191,11 +205,11 @@ impl App {
             search_focus: false, scroll: 0.0, scroll_target: 0.0, detail: None, detail_t0: Instant::now(), slots_open: false,
             slots_t0: Instant::now(), slot_week: false, toast: None, now_override: None, started: Instant::now(), syncing: false,
             pinned, w: st.window_width.unwrap_or(460) as f32, h: st.window_height.unwrap_or(760) as f32, st,
-            no_anim: false, data_ver: 0, empty_day: std::cell::Cell::new(None),
+            no_anim: false, ring_split: false, data_ver: 0, empty_day: std::cell::Cell::new(None),
             pop: Pop::None, pop_t0: Instant::now(), menu: 0, month_view: Local::now().date_naive(), month_for_create: false,
             form: CreateForm { title: String::new(), date: Local::now().date_naive(), start: "09:00".into(), end: "09:30".into(), all_day: false, teams: true, attendees: String::new(), location: String::new(), error: None, busy: false, session: 0 }, form_seq: 0,
             focus: Field::None, capturing_hotkey: false, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, busy_t: [None; 4], has_workiq: true, link_pending: None,
-            rsvp_pending: vec![], reduce_motion: false,
+            rsvp_pending: vec![], rsvp_seq: 0, reduce_motion: false,
         };
         a.refresh_visible();
         a
@@ -315,20 +329,38 @@ impl App {
     /// A request was just sent: its own BUSY_LIMIT starts now (an earlier request's clock,
     /// sampled by the 1 s tick, never carries over to it)
     pub fn sent(&mut self, k: usize) { self.busy_t[k] = Some(Instant::now()); }
+    /// 2.0.8: each answer sent gets its own number; its reply names it back
+    pub fn rsvp_next_seq(&mut self) -> u64 { self.rsvp_seq += 1; self.rsvp_seq }
     /// The answer on its way for this meeting (event id), if any
     pub fn rsvp_waiting(&self, id: &str) -> Option<&RsvpPending> { self.rsvp_pending.iter().find(|p| p.key.0 == id) }
     /// An answer was sent for this meeting
-    pub fn rsvp_begin(&mut self, key: EvKey, verb: &'static str, now: Instant) {
+    pub fn rsvp_begin(&mut self, key: EvKey, verb: &'static str, now: Instant, seq: u64) {
         self.rsvp_end(&key.0);
-        self.rsvp_pending.push(RsvpPending { key, verb, t0: now });
+        self.rsvp_pending.push(RsvpPending { key, verb, t0: now, told: false, seq });
     }
     /// Its answer came back (or failed)
     pub fn rsvp_end(&mut self, id: &str) { self.rsvp_pending.retain(|p| p.key.0 != id); }
-    /// Answers with no reply after RSVP_TIMEOUT free their buttons. True when one was freed.
-    pub fn rsvp_watchdog(&mut self, now: Instant) -> bool {
+    /// The 1 s check of the answers on their way: the toast to show, if any. After RSVP_TIMEOUT
+    /// "still waiting" (once, the buttons stay locked); after BUSY_LIMIT the buttons are free
+    /// again with the error (a worker that never replies).
+    pub fn rsvp_watchdog(&mut self, now: Instant) -> Option<&'static str> {
+        let age = |p: &RsvpPending| now.saturating_duration_since(p.t0);
         let n = self.rsvp_pending.len();
-        self.rsvp_pending.retain(|p| now.saturating_duration_since(p.t0) <= RSVP_TIMEOUT);
-        self.rsvp_pending.len() != n
+        self.rsvp_pending.retain(|p| age(p) <= BUSY_LIMIT);
+        if self.rsvp_pending.len() != n { return Some(self.tr.x.workiq_failed); }
+        let mut say = false;
+        for p in self.rsvp_pending.iter_mut().filter(|p| !p.told && age(p) > RSVP_TIMEOUT) { p.told = true; say = true; }
+        say.then_some(self.tr.x.rsvp_still_waiting)
+    }
+    /// Changes when a ring appears or goes (an answer sent, its 250 ms passed, its reply): a
+    /// frame drawn with another phase is out of date, the same phase only needs the ring turned
+    pub fn ring_phase(&self, now: Instant) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ self.rsvp_pending.len() as u64;
+        for p in &self.rsvp_pending {
+            let on = now.saturating_duration_since(p.t0) >= RSVP_RING_AFTER;
+            h = (h ^ (p.seq.wrapping_mul(2) + on as u64)).wrapping_mul(0x100_0000_01b3);
+        }
+        h
     }
     /// The button of this meeting that shows the ring now (only once RSVP_RING_AFTER passed)
     pub fn rsvp_ring(&self, id: &str, now: Instant) -> Option<&'static str> {
@@ -1222,7 +1254,7 @@ impl App {
                 }
                 let tc = fade(if on { col } else if hv { t.ink } else { t.ink2 });
                 match (ring == Some(verb), waiting) {
-                    (true, Some(p)) => self.answer_ring(g, lbl, bx, y, bw, tc, p.t0),
+                    (true, Some(p)) => self.answer_ring(g, f, lbl, bx, y, bw, tc, p.t0),
                     _ => { g.text(lbl, 12.0, 500, bx, y, bw, 28.0, tc, Align::Center); }
                 }
                 if waiting.is_none() { f.hit(bx, y, bw, 28.0, Act::Rsvp(self.ek(i), verb)); }
@@ -1258,7 +1290,7 @@ impl App {
     /// colour (a faint track and a turning arc, one turn in 0.9 s) left of the label, which stays
     /// where it was (the ring alone when there is no room). With Windows animations off, the
     /// label and a static ellipsis after it.
-    fn answer_ring(&self, g: &Gfx, lbl: &str, bx: f32, y: f32, bw: f32, c: Color, t0: Instant) {
+    fn answer_ring(&self, g: &Gfx, f: &mut Frame, lbl: &str, bx: f32, y: f32, bw: f32, c: Color, t0: Instant) {
         let lw = g.measure(lbl, 12.0, 500);
         let lx = bx + (bw - lw) / 2.0;
         if self.reduce_motion {
@@ -1266,13 +1298,23 @@ impl App {
             g.text("\u{2026}", 12.0, 500, lx + lw, y, 16.0, 28.0, c, Align::Left);
             return;
         }
-        let deg = if self.no_anim { 300.0 } else { (t0.elapsed().as_millis() % 900) as f32 / 900.0 * 360.0 };
         let fits = lx - bx >= 6.0 + 12.0 + 6.0;
         let (cx, cy) = (if fits { lx - 6.0 - 6.0 } else { bx + bw / 2.0 }, y + RING_CY);
-        // the arc's box is 16 DIP for a 12 DIP ring (radius 9 of 24, stroke 1.5 DIP)
-        g.icon_turned("ring", cx - 8.0, cy - 8.0, 16.0, Color { a: c.a * 0.2, ..c }, 2.25, 0.0);
-        g.icon_turned("arc", cx - 8.0, cy - 8.0, 16.0, c, 2.25, deg);
+        let (rx, ry) = (cx - RING_BOX / 2.0, cy - RING_BOX / 2.0);
+        // 2.0.8: the live window turns the ring in its own surface, over a frame drawn once.
+        // In place (redrawn with the frame) when it would not look the same on top: the sheet
+        // still moving, a toast that may cover it, or the box cut by the sheet's edge
+        let inside = f.clip.map(|c| c.x <= rx && c.y <= ry && rx + RING_BOX <= c.x + c.w && ry + RING_BOX <= c.y + c.h).unwrap_or(true);
+        let toast = self.toast.as_ref().map(|(_, t)| t.elapsed().as_secs_f32() < 1.8).unwrap_or(false);
+        if self.ring_split && inside && !toast && g.transform_is_identity() { f.ring = Some(RingSpec { x: rx, y: ry, c, t0 }); }
+        else { self.draw_ring(g, rx, ry, c, t0); f.ring_inline = true; }
         if fits { g.text(lbl, 12.0, 500, bx, y, bw, 28.0, c, Align::Center); }
+    }
+    /// The ring in its 16 DIP box at (x, y): a faint track and an arc turning once in 0.9 s
+    pub fn draw_ring(&self, g: &Gfx, x: f32, y: f32, c: Color, t0: Instant) {
+        let deg = if self.no_anim { 300.0 } else { (t0.elapsed().as_millis() % 900) as f32 / 900.0 * 360.0 };
+        g.icon_turned("ring", x, y, RING_BOX, Color { a: c.a * 0.2, ..c }, 2.25, 0.0);
+        g.icon_turned("arc", x, y, RING_BOX, c, 2.25, deg);
     }
 }
 
