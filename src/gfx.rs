@@ -22,6 +22,227 @@ use windows_numerics::{Matrix3x2, Vector2};
 #[derive(Clone, Copy, PartialEq)]
 pub enum Align { Left, Center, Right }
 
+/// 2.0.11: title sizes (DIP) that may get the out-of-office emoji: all-day chip, Day view
+/// block, Agenda row, event sheet
+pub const EMOJI_SIZES: [f32; 4] = [11.5, 12.0, 12.5, 15.0];
+
+/// One emoji prefix drawn once in colour: premultiplied BGRA pixels with a 1 px margin, the
+/// baseline from the top and the advance of the emoji alone, in device pixels
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmojiBmp { pub w: u32, pub h: u32, pub base: f32, pub adv: f32, pub px: Vec<u8> }
+/// Every prefix at every title size for one display scale (percent), as kept on disk
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmojiSet { pub scale100: u32, pub items: Vec<((OofPrefix, u32), EmojiBmp)> }
+const EMOJI_MAGIC: &[u8; 4] = b"FCE1";
+impl EmojiSet {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = EMOJI_MAGIC.to_vec();
+        b.extend(self.scale100.to_le_bytes());
+        b.extend((self.items.len() as u32).to_le_bytes());
+        for ((pre, size10), e) in &self.items {
+            b.push(*pre as u8);
+            b.push((*size10).min(255) as u8);
+            for v in [e.w, e.h] { b.extend(v.to_le_bytes()); }
+            for v in [e.base, e.adv] { b.extend(v.to_le_bytes()); }
+            b.extend(&e.px);
+        }
+        b
+    }
+    /// None for anything that is not exactly a file written by to_bytes for this scale
+    pub fn from_bytes(b: &[u8], scale100: u32) -> Option<EmojiSet> {
+        let u = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
+        if b.get(0..4)? != EMOJI_MAGIC || u(4)? != scale100 { return None; }
+        let n = u(8)? as usize;
+        if n > 16 { return None; }
+        let (mut i, mut items) = (12usize, Vec::with_capacity(n));
+        for _ in 0..n {
+            let pre = match *b.get(i)? { 1 => OofPrefix::Palm, 2 => OofPrefix::Full, _ => return None };
+            let size10 = *b.get(i + 1)? as u32;
+            let (w, h) = (u(i + 2)?, u(i + 6)?);
+            if !(1..=512).contains(&w) || !(1..=512).contains(&h) { return None; }
+            let (base, adv) = (f32::from_bits(u(i + 10)?), f32::from_bits(u(i + 14)?));
+            if !base.is_finite() || !adv.is_finite() || base < 0.0 || adv < 0.0 || base > h as f32 || adv > w as f32 { return None; }
+            let len = (w * h * 4) as usize;
+            let px = b.get(i + 18..i + 18 + len)?.to_vec();
+            items.push(((pre, size10), EmojiBmp { w, h, base, adv, px }));
+            i += 18 + len;
+        }
+        if i != b.len() { return None; }
+        Some(EmojiSet { scale100, items })
+    }
+}
+
+/// The emoji drawn in colour by DirectWrite (Segoe UI Emoji) on a software target, for every
+/// prefix and title size at one display scale. None without a colour emoji font with the palm,
+/// sea and sun. Runs in the helper process of the shipped app (`--emoji-cache`), in the tests'
+/// own process, never in the flyout's
+pub fn raster_emoji_set(scale100: u32) -> Option<EmojiSet> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED).ok()?;
+        // colour glyphs need DirectWrite 1.2 (IDWriteFactory2) and a colour font with all three
+        dw.cast::<IDWriteFactory2>().ok()?;
+        let mut fc: Option<IDWriteFontCollection> = None;
+        dw.GetSystemFontCollection(&mut fc, false).ok()?;
+        let fc = fc?;
+        let (mut idx, mut exists) = (0u32, windows::core::BOOL(0));
+        fc.FindFamilyName(w!("Segoe UI Emoji"), &mut idx, &mut exists).ok()?;
+        if !exists.as_bool() { return None; }
+        let font = fc.GetFontFamily(idx).ok()?.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).ok()?;
+        for ch in [0x1F334u32, 0x1F30A, 0x2600] { if !font.HasCharacter(ch).ok()?.as_bool() { return None; } }
+        if !font.cast::<IDWriteFont2>().ok()?.IsColorFont().as_bool() { return None; }
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+        let props = D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+        let mut items = vec![];
+        for size in EMOJI_SIZES {
+            let px_size = size * scale100 as f32 / 100.0;
+            let fmt = dw.CreateTextFormat(w!("Segoe UI Emoji"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px_size, w!("en-us")).ok()?;
+            // each emoji drawn alone, cut to its ink and set close to the next, as in the mockup
+            // (DirectWrite's own advance leaves about twice the gap)
+            let mut glyphs: Vec<(Vec<u8>, u32)> = vec![];
+            let mut row = (0u32, 0f32);
+            // palm tree, sea, sun (with its emoji variation selector)
+            let mut parts: Vec<String> = vec![];
+            for c in OofPrefix::Full.emoji().chars() { if c == '\u{FE0F}' { parts.last_mut()?.push(c); } else { parts.push(c.to_string()); } }
+            for g in &parts {
+                let s = wide(g);
+                let l = dw.CreateTextLayout(&s, &fmt, 4096.0, 4096.0).ok()?;
+                let mut m = DWRITE_TEXT_METRICS::default();
+                l.GetMetrics(&mut m).ok()?;
+                let mut lines = [DWRITE_LINE_METRICS::default(); 1];
+                let mut n = 0u32;
+                l.GetLineMetrics(Some(&mut lines), &mut n).ok()?;
+                let (w, h) = (m.widthIncludingTrailingWhitespace.ceil() as u32 + 2, lines[0].height.ceil() as u32 + 2);
+                if w > 512 || h > 512 { return None; }
+                row = (h, lines[0].baseline + 1.0);
+                let bmp = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).ok()?;
+                let rt = f.CreateWicBitmapRenderTarget(&bmp, &props).ok()?;
+                let br = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, None).ok()?;
+                rt.BeginDraw();
+                rt.Clear(None);
+                #[cfg(test)] COLOR_GLYPH_DRAWS.with(|c| c.set(c.get() + 1));
+                rt.DrawTextLayout(Vector2 { x: 1.0, y: 1.0 }, &l, &br, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                rt.EndDraw(None, None).ok()?;
+                let mut px = vec![0u8; (w * h * 4) as usize];
+                bmp.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+                let (px, w, _) = trim_to_ink(&px, w, h)?;
+                glyphs.push((px, w));
+            }
+            let gap = (px_size * 0.14).round().max(1.0) as u32;
+            for (pre, n) in [(OofPrefix::Full, 3usize), (OofPrefix::Palm, 1)] {
+                let (px, w, adv) = hcat_ink(&glyphs[..n], row.0, gap);
+                items.push(((pre, (size * 10.0).round() as u32), EmojiBmp { w, h: row.0, base: row.1, adv: adv as f32, px }));
+            }
+        }
+        Some(EmojiSet { scale100, items })
+    }
+}
+
+/// The ink of an emoji bitmap and a 1 px margin each side (left and right side bearings cut,
+/// so the emoji line up with the text under them and the gap before the title is exact). None
+/// when nothing was drawn or nothing is in colour: a font that drew black glyphs never passes
+/// for the colour emoji
+pub fn trim_to_ink(px: &[u8], w: u32, h: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || px.len() != w * h * 4 { return None; }
+    let (mut x0, mut x1, mut colour) = (usize::MAX, 0usize, false);
+    for y in 0..h {
+        for x in 0..w {
+            let p = &px[(y * w + x) * 4..][..4];
+            if p[3] == 0 { continue; }
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            let (mx, mn) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+            if mx - mn > 40 { colour = true; }
+        }
+    }
+    if x0 == usize::MAX || !colour { return None; }
+    let (a, b) = (x0.saturating_sub(1), (x1 + 1).min(w - 1));
+    let nw = b - a + 1;
+    let mut out = Vec::with_capacity(nw * h * 4);
+    for y in 0..h { out.extend_from_slice(&px[(y * w + a) * 4..(y * w + b + 1) * 4]); }
+    Some((out, nw as u32, h as u32))
+}
+
+/// Trimmed glyph bitmaps (each with its 1 px margin, all `h` rows, same baseline) side by side
+/// with `gap` px between their ink: (pixels, width, advance = ink to ink, margins left out)
+pub fn hcat_ink(parts: &[(Vec<u8>, u32)], h: u32, gap: u32) -> (Vec<u8>, u32, u32) {
+    let inks: Vec<u32> = parts.iter().map(|(_, w)| w.saturating_sub(2)).collect();
+    let adv = inks.iter().sum::<u32>() + gap * (parts.len().saturating_sub(1) as u32);
+    let w = adv + 2;
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let mut x = 1u32;
+    for ((px, pw), iw) in parts.iter().zip(&inks) {
+        for y in 0..h {
+            let src = &px[((y * pw + 1) * 4) as usize..((y * pw + 1 + iw) * 4) as usize];
+            out[((y * w + x) * 4) as usize..((y * w + x + iw) * 4) as usize].copy_from_slice(src);
+        }
+        x += iw + gap;
+    }
+    (out, w, adv)
+}
+
+/// Where the emoji of one display scale are kept (the app's own data folder)
+fn emoji_file(scale100: u32) -> std::path::PathBuf { crate::model::own_dir().join(format!("emoji-{scale100}.bin")) }
+
+/// `FlashCal.exe --emoji-cache <scale percent>`: the helper the flyout starts once per display
+/// scale. Writes the file and exits (0), or exits 4 when there is no colour emoji font
+pub fn emoji_cache_main(a: &[String]) -> i32 {
+    let s100 = a.iter().position(|x| x == "--emoji-cache").and_then(|i| a.get(i + 1)).and_then(|v| v.parse::<u32>().ok()).filter(|v| (50..=500).contains(v));
+    let Some(s100) = s100 else { return 2 };
+    let Some(set) = raster_emoji_set(s100) else { return 4 };
+    let p = emoji_file(s100);
+    let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    if std::fs::write(&tmp, set.to_bytes()).is_err() || std::fs::rename(&tmp, &p).is_err() { let _ = std::fs::remove_file(&tmp); return 5; }
+    0
+}
+
+/// The emoji of one display scale: from the data folder, else made once by the helper (the
+/// unit tests make them in their own process and keep nothing). None: the titles stay alone
+fn load_emoji_set(scale100: u32) -> Option<EmojiSet> {
+    #[cfg(test)] { raster_emoji_set(scale100) }
+    #[cfg(not(test))]
+    {
+        let p = emoji_file(scale100);
+        if let Some(s) = std::fs::read(&p).ok().and_then(|b| EmojiSet::from_bytes(&b, scale100)) { return Some(s); }
+        let exe = std::env::current_exe().ok()?;
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new(exe).args(["--emoji-cache", &scale100.to_string()]).creation_flags(0x08000000)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().ok()?;
+        // about 0.1 s, once per display scale; a helper that hangs is stopped after 2 s
+        let t0 = std::time::Instant::now();
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) if t0.elapsed() < std::time::Duration::from_secs(2) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                _ => { let _ = child.kill(); let _ = child.wait(); break false; }
+            }
+        };
+        crate::model::log(&format!("[ui] emoji for {scale100} %: {} in {} ms", if ok { "made" } else { "not available" }, t0.elapsed().as_millis()));
+        if !ok { return None; }
+        std::fs::read(&p).ok().and_then(|b| EmojiSet::from_bytes(&b, scale100))
+    }
+}
+
+#[cfg(test)]
+thread_local! { pub static COLOR_GLYPH_DRAWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { pub static EMOJI_BITMAP_DRAWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
+/// 2.0.11: what an out-of-office title gets in front of it, drawn at draw time only (the title
+/// itself is never changed): palm tree, sea and sun in colour, the palm alone, or nothing
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OofPrefix { None, Palm, Full }
+impl OofPrefix {
+    pub fn emoji(self) -> &'static str {
+        match self { OofPrefix::None => "", OofPrefix::Palm => "\u{1F334}", OofPrefix::Full => "\u{1F334}\u{1F30A}\u{2600}\u{FE0F}" }
+    }
+}
+
 pub fn c2d(c: Color) -> D2D1_COLOR_F { D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a } }
 pub fn rf(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F { D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h } }
 pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
@@ -49,6 +270,11 @@ pub struct Gfx {
     icons: HashMap<&'static str, Vec<Icon>>,
     #[cfg_attr(not(feature = "proof"), allow(dead_code))]
     pub warp: bool,
+    /// 2.0.11: Some(false) turns the out-of-office emoji off (the no-font fallback in tests)
+    pub emoji: std::cell::Cell<Option<bool>>,
+    /// the emoji per display scale (None: not available) and their bitmaps on this device
+    emoji_sets: RefCell<HashMap<u32, Option<std::rc::Rc<EmojiSet>>>>,
+    emoji_bmps: RefCell<HashMap<(u8, u32, u32), ID2D1Bitmap1>>,
 }
 
 pub struct WinTarget {
@@ -149,7 +375,7 @@ impl Gfx {
             typo.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
             let mut g = Gfx {
                 factory, dwrite, d3d, dxgi_device, dc, brush: brush.cast()?, round: round.cast()?, dash: dash.cast()?,
-                formats: RefCell::new(HashMap::new()), layouts: RefCell::new(HashMap::new()), d2d_device, bound: std::cell::Cell::new(false), backdrop: RefCell::new(None), typo, icons: HashMap::new(), warp,
+                formats: RefCell::new(HashMap::new()), layouts: RefCell::new(HashMap::new()), d2d_device, bound: std::cell::Cell::new(false), backdrop: RefCell::new(None), typo, icons: HashMap::new(), warp, emoji: std::cell::Cell::new(None), emoji_sets: RefCell::new(HashMap::new()), emoji_bmps: RefCell::new(HashMap::new()),
             };
             g.load_icons()?;
             Ok(g)
@@ -686,12 +912,10 @@ impl Gfx {
             self.dc.DrawTextLayout(Vector2 { x, y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     }
-    /// Wrapped text clamped to max_h; returns used height.
-    pub fn text_wrap(&self, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, max_h: f32, c: Color, line_h: Option<f32>) -> f32 {
-        if dbg("notext") { return 0.0; }
+    fn wrap_layout(&self, s: &str, size: f32, weight: u32, w: f32, max_h: f32, line_h: Option<f32>) -> IDWriteTextLayout {
         let key = (s.to_string(), (size * 10.0) as u32 | (weight << 16), (w * 4.0) as u32, (max_h * 4.0) as u32, line_h.map(|v| (v * 10.0) as u32).unwrap_or(0), 9);
         let cached = self.layouts.borrow().get(&key).cloned();
-        let l = match cached {
+        match cached {
             Some(l) => l,
             None => {
                 let l = self.make_layout(s, size, weight, w, max_h, true, Align::Left);
@@ -699,7 +923,12 @@ impl Gfx {
                 self.layouts.borrow_mut().insert(key, l.clone());
                 l
             }
-        };
+        }
+    }
+    /// Wrapped text clamped to max_h; returns used height.
+    pub fn text_wrap(&self, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, max_h: f32, c: Color, line_h: Option<f32>) -> f32 {
+        if dbg("notext") { return 0.0; }
+        let l = self.wrap_layout(s, size, weight, w, max_h, line_h);
         unsafe {
             self.dc.DrawTextLayout(Vector2 { x, y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -740,6 +969,139 @@ impl Gfx {
 
     pub fn measure_wrap(&self, s: &str, size: f32, weight: u32, w: f32) -> f32 {
         let l = self.layout(s, size, weight, w, 10000.0, true, Align::Left);
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { let _ = l.GetMetrics(&mut m); }
+        m.height
+    }
+
+
+    // ---- 2.0.11: out-of-office titles. The emoji are a bitmap drawn once per display scale in
+    // colour by DirectWrite (Segoe UI Emoji), in another process in the shipped app, and kept in
+    // the data folder: the flyout never loads the colour font (A/B of the first build, which
+    // drew colour glyphs in every frame: +12 MB and +22 ms per open)
+
+    /// the colour emoji for this display scale, or None (no colour emoji font, a helper that
+    /// failed, a damaged file): then the title is drawn alone, exactly as before
+    fn emoji_set(&self) -> Option<std::rc::Rc<EmojiSet>> {
+        if self.emoji.get() == Some(false) || dbg("noemoji") { return None; }
+        let s100 = (self.dpi() * 100.0 / 96.0).round() as u32;
+        if let Some(v) = self.emoji_sets.borrow().get(&s100) { return v.clone(); }
+        let v = load_emoji_set(s100).map(std::rc::Rc::new);
+        self.emoji_sets.borrow_mut().insert(s100, v.clone());
+        v
+    }
+    pub fn emoji_ok(&self) -> bool { self.emoji_set().is_some() }
+    /// (bitmap, its metrics) of a prefix at a title size, at this display scale
+    fn emoji_bmp(&self, pre: OofPrefix, size: f32) -> Option<(ID2D1Bitmap1, EmojiBmp)> {
+        if pre == OofPrefix::None { return None; }
+        let set = self.emoji_set()?;
+        let key = (pre, (size * 10.0).round() as u32);
+        let e = set.items.iter().find(|(k, _)| *k == key).map(|(_, e)| e.clone())?;
+        let dpi = self.dpi();
+        let ck = (pre as u8, key.1, (dpi * 100.0 / 96.0).round() as u32);
+        if let Some(b) = self.emoji_bmps.borrow().get(&ck) { return Some((b.clone(), e)); }
+        let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: dpi, dpiY: dpi, bitmapOptions: D2D1_BITMAP_OPTIONS_NONE, colorContext: std::mem::ManuallyDrop::new(None) };
+        let b = unsafe { self.dc.CreateBitmap(D2D_SIZE_U { width: e.w, height: e.h }, Some(e.px.as_ptr() as *const _), e.w * 4, &props) }.ok()?;
+        self.emoji_bmps.borrow_mut().insert(ck, b.clone());
+        Some((b, e))
+    }
+    /// room a prefix takes before the title (its emoji, then 0.42 em as in the mockup), in DIP; 0 without it
+    pub fn prefix_w(&self, pre: OofPrefix, size: f32, _weight: u32) -> f32 {
+        match self.emoji_bmp(pre, size) { Some((_, e)) => e.adv * 96.0 / self.dpi() + size * 0.42, None => 0.0 }
+    }
+    /// the emoji, their baseline on `baseline` (DIP), from `x`, on whole device pixels
+    fn draw_emoji(&self, pre: OofPrefix, size: f32, x: f32, baseline: f32) {
+        let Some((b, e)) = self.emoji_bmp(pre, size) else { return };
+        #[cfg(test)] EMOJI_BITMAP_DRAWS.with(|c| c.set(c.get() + 1));
+        let k = self.dpi() / 96.0;
+        let mut m = Matrix3x2::default();
+        unsafe { self.dc.GetTransform(&mut m); }
+        let (tx, ty) = (m.m31, m.m32);
+        // the bitmap has a 1 px margin on every side
+        let px = ((x + tx) * k).round() - 1.0;
+        let py = ((baseline + ty) * k - e.base).round();
+        let dest = rf(px / k - tx, py / k - ty, e.w as f32 / k, e.h as f32 / k);
+        unsafe { self.dc.DrawBitmap(&b, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None); }
+    }
+    /// baseline of a layout's first line, from the layout's top (DIP)
+    fn first_baseline(l: &IDWriteTextLayout) -> f32 {
+        unsafe {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = l.GetMetrics(&mut m);
+            // the first call only counts the lines (a 2-line title does not fit a 1-line buffer)
+            let mut n = 0u32;
+            let _ = l.GetLineMetrics(None, &mut n);
+            let mut lines = vec![DWRITE_LINE_METRICS::default(); n.max(1) as usize];
+            if l.GetLineMetrics(Some(&mut lines), &mut n).is_err() { return m.top + m.height * 0.8; }
+            m.top + lines[0].baseline
+        }
+    }
+    /// A title's layout with room for the prefix before its first character (the next lines of
+    /// a wrapped title start at the left edge, as text does), and that room in DIP. None: no
+    /// prefix (other events, or no colour emoji)
+    #[allow(clippy::too_many_arguments)]
+    fn oof_layout(&self, pre: OofPrefix, s: &str, size: f32, weight: u32, w: f32, h: f32, wrap: bool, line_h: Option<f32>) -> Option<(IDWriteTextLayout, f32)> {
+        let pw = self.prefix_w(pre, size, weight);
+        if pw == 0.0 || s.is_empty() { return None; }
+        let key = (format!("\u{1}oof{}:{:.3}\u{1}{s}", pre as u8, pw), (size * 10.0) as u32 | (weight << 16), (w * 4.0) as u32, (h * 4.0) as u32, line_h.map(|v| (v * 10.0) as u32).unwrap_or(0), 11 | ((wrap as u8) << 4));
+        if let Some(l) = self.layouts.borrow().get(&key) { return Some((l.clone(), pw)); }
+        let l = self.make_layout(s, size, weight, w, h, wrap, Align::Left);
+        unsafe {
+            if let Some(lh) = line_h { let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lh, lh * 0.8); }
+            let first = s.chars().next().map(|c| c.len_utf16() as u32).unwrap_or(1);
+            l.cast::<IDWriteTextLayout1>().ok()?.SetCharacterSpacing(pw, 0.0, 0.0, DWRITE_TEXT_RANGE { startPosition: 0, length: first }).ok()?;
+        }
+        let mut c = self.layouts.borrow_mut();
+        if c.len() > 600 { c.clear(); }
+        c.insert(key, l.clone());
+        Some((l, pw))
+    }
+    /// `text` with an out-of-office prefix: the emoji, then the title
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_p(&self, pre: OofPrefix, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, h: f32, c: Color, align: Align) -> f32 {
+        if dbg("notext") { return 0.0; }
+        let Some((l, _)) = self.oof_layout(pre, s, size, weight, w, h, false, None) else { return self.text(s, size, weight, x, y, w, h, c, align) };
+        unsafe {
+            self.dc.DrawTextLayout(Vector2 { x, y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.draw_emoji(pre, size, x, y + Self::first_baseline(&l));
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = l.GetMetrics(&mut m);
+            m.width.min(w)
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_strike_p(&self, pre: OofPrefix, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, h: f32, c: Color) {
+        if dbg("notext") { return; }
+        let Some((l, _)) = self.oof_layout(pre, s, size, weight, w, h, false, None) else { return self.text_strike(s, size, weight, x, y, w, h, c) };
+        // the cached layout gets the line for this draw only
+        unsafe {
+            let _ = l.SetStrikethrough(true, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX });
+            self.dc.DrawTextLayout(Vector2 { x, y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            let _ = l.SetStrikethrough(false, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX });
+        }
+        self.draw_emoji(pre, size, x, y + Self::first_baseline(&l));
+    }
+    /// wrapped title with the prefix before its first line
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_wrap_p(&self, pre: OofPrefix, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, max_h: f32, c: Color, line_h: Option<f32>) -> f32 {
+        if dbg("notext") { return 0.0; }
+        let Some((l, _)) = self.oof_layout(pre, s, size, weight, w, max_h, true, line_h) else { return self.text_wrap(s, size, weight, x, y, w, max_h, c, line_h) };
+        unsafe {
+            self.dc.DrawTextLayout(Vector2 { x, y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.draw_emoji(pre, size, x, y + Self::first_baseline(&l));
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = l.GetMetrics(&mut m);
+            m.height.min(max_h)
+        }
+    }
+    pub fn measure_p(&self, pre: OofPrefix, s: &str, size: f32, weight: u32) -> f32 {
+        let Some((l, _)) = self.oof_layout(pre, s, size, weight, 10000.0, 100.0, false, None) else { return self.measure(s, size, weight) };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { let _ = l.GetMetrics(&mut m); }
+        m.widthIncludingTrailingWhitespace
+    }
+    pub fn measure_wrap_p(&self, pre: OofPrefix, s: &str, size: f32, weight: u32, w: f32) -> f32 {
+        let Some((l, _)) = self.oof_layout(pre, s, size, weight, w, 10000.0, true, None) else { return self.measure_wrap(s, size, weight, w) };
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe { let _ = l.GetMetrics(&mut m); }
         m.height

@@ -100,9 +100,11 @@ if [ -d "$UP/FlashCal-Rust" ]; then LOCALAPPDATA=$(cygpath -w "$UP") "$E" --snap
 else "$E" --snapshot "$M/snap-ics-dark.png" --theme dark --at "$AT" --pop ics || fail=1; fi
 "$E" --snapshot "$M/snap-slots-light.png" --theme light --at "$AT" --slots || fail=1
 "$E" --snapshot "$M/snap-settings-dark.png" --theme dark --at "$AT" --pop settings || fail=1
+# 2.0.11: out-of-office titles with the colour emoji (fictional fixture)
+"$E" --snapshot "$M/snap-oof-dark.png" --theme dark --lang en --at "2026-12-16 09:40" --cache tests/fixtures/oof_demo.json || fail=1
 n=$(find "$M" -maxdepth 1 -name 'snap-*.png' -size +0 | wc -l)
 echo "$n snapshots"
-[ "$n" -eq 4 ] || fail=1
+[ "$n" -eq 5 ] || fail=1
 
 if [ "$FULL" = 1 ]; then
   step "benches (5 runs + floor)"

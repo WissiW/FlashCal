@@ -13,6 +13,16 @@ All notable changes to FlashCal are documented in this file.
 - `--cmdpal-join` still opens a meeting that has already ended (the flyout's Join button is gone by then).
 - When settings.json is corrupt or locked, `--cmdpal-json` answers with the default settings (default calendar, default working hours), so its free slots can differ from what the user set.
 - `hasJoinLink` is true for any link in the meeting, while `--cmdpal-join` opens only what the Join button opens: a meeting with a non-meeting link shows a Join action that is then refused (exit 3), and a link found only in the invitation is not flagged.
+- Emoji typed in a title (a Christmas tree in "Annual Leave") are still drawn in one colour; only the out-of-office emoji are in colour.
+- The "Live now" banner shows an out-of-office block without the palm tree, sea and sun.
+- The out-of-office emoji are kept after a Windows update that redraws the emoji font; deleting `emoji-*.bin` in the data folder makes them again.
+
+## [v2.0.11] - 2026-12-23
+
+Out-of-office blocks are easy to spot.
+
+### Added
+- A palm tree, sea and sun, in colour, before the title of every block that Outlook shows as "Out of office" (holidays, sick days, any title): the all-day chips, the blocks of the Day view, the Agenda rows and the title of the event sheet. When a block is too narrow, only the palm tree is shown, then the title alone. The title itself does not change: search, copied free slots, the tray tooltip, reminders and the Command Palette JSON keep the calendar's own title. On a PC without the colour emoji font, the title is shown alone, as before. The emoji are drawn once per display scale by a short hidden run of FlashCal and kept in its data folder (`emoji-<scale>.bin`), so the flyout opens as fast and uses as little memory as before.
 
 ## [v2.0.10] - 2026-12-23
 
@@ -240,7 +250,8 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
-[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.9...HEAD
+[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.11...HEAD
+[v2.0.11]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.11
 [v2.0.10]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.10
 [v2.0.9]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.9
 [v2.0.8]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.8

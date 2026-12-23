@@ -628,6 +628,22 @@ mod tests {
         assert!(!wrote, "--cmdpal-json must not write the log");
     }
     #[test]
+    fn r211_out_of_office_titles_stay_plain_in_the_contract() {
+        // 2.0.11 draws a palm tree, sea and sun before out-of-office titles in the flyout only:
+        // the frozen contract (Command Palette JSON) keeps the calendar's own title
+        let now = at("2026-12-23 09:30");
+        let mut e = tev("hol", "main", at("2026-12-23 11:00"), 60);
+        e.show_as = Some("OOF".into());
+        e.title = "Holidays".into();
+        let v = status_at(&day(now, 1, true, vec![e]), &en(), now);
+        let titles: Vec<&str> = v["events"].as_array().unwrap().iter().map(|x| x["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, vec!["Holidays"], "{v}");
+        assert_eq!(v["nextMeeting"]["title"], "Holidays", "{v}");
+        let s = v.to_string();
+        for ch in ['\u{1F334}', '\u{1F30A}', '\u{2600}'] { assert!(!s.contains(ch), "no emoji anywhere in the JSON: {s}"); }
+    }
+
+    #[test]
     fn r210_next_meeting_skips_a_long_block_that_started_days_ago() {
         // an out-of-office block (not all-day) from Monday to January, a meeting this afternoon
         let now = at("2026-12-23 13:30");

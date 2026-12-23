@@ -62,6 +62,8 @@ impl Event {
     pub fn resp(&self) -> String { self.response_status.as_deref().unwrap_or("").to_ascii_lowercase() }
     pub fn show(&self) -> String { self.show_as.as_deref().unwrap_or("").to_ascii_lowercase() }
     pub fn is_declined(&self) -> bool { self.resp() == "declined" }
+    /// Outlook's "Out of office" (showAs oof, any case): holidays, sick days. Never the title
+    pub fn is_oof(&self) -> bool { self.show_as.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("oof")) }
     pub fn start_local(&self) -> DateTime<Local> { Local.timestamp_opt(self.s, 0).single().unwrap_or_else(Local::now) }
     pub fn end_local(&self) -> DateTime<Local> { Local.timestamp_opt(self.e, 0).single().unwrap_or_else(Local::now) }
 
@@ -659,6 +661,15 @@ pub fn scrub_urls(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r211_out_of_office_is_read_from_show_as_case_blind() {
+        let mk = |s: Option<&str>| Event { show_as: s.map(String::from), title: "Holidays".into(), ..Default::default() };
+        for s in ["oof", "OOF", "Oof"] { assert!(mk(Some(s)).is_oof(), "{s}"); }
+        for s in [Some("busy"), Some("free"), Some("tentative"), Some("workingElsewhere"), Some("oof2"), Some(""), None] { assert!(!mk(s).is_oof(), "{s:?}"); }
+        // the title never decides: a block called Holidays shown as busy is not out of office
+        assert!(!mk(Some("busy")).is_oof());
+    }
 
     #[test]
     fn bug6_log_is_a_128k_ring_without_urls() {

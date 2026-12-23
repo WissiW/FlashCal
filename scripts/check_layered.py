@@ -23,12 +23,18 @@ ring_cases = {
     f"ring-{th}": ([ "--theme", th, "--at", "2026-12-16 09:40", "--detail", "Design review"], {"FCR_SNAP_RSVP": "tentativelyAccept"})
     for th in ("dark", "light")
 }
+# 2.0.11: out-of-office titles with the colour emoji (palm tree, sea and sun), fictional fixture
+oof = str(root / "tests" / "fixtures" / "oof_demo.json")
+oof_cases = {
+    f"oof-{v}-{th}": ([ "--theme", th, "--at", "2026-12-16 09:40", "--lang", "en"] + (["--view", "agenda"] if v == "agenda" else []), {}, oof)
+    for v in ("day", "agenda") for th in ("dark", "light")
+}
 bad = 0
-for name, args in list(cases.items()) + list(ring_cases.items()):
+for name, args in list(cases.items()) + list(ring_cases.items()) + list(oof_cases.items()):
     env, cc = None, cache
     if isinstance(args, tuple):
-        args, extra = args
-        env, cc = dict(os.environ, **extra), demo
+        args, extra, cc = args if len(args) == 3 else (*args, demo)
+        env = dict(os.environ, **extra)
     a, b = out / f"{name}-imm.png", out / f"{name}-lay.png"
     subprocess.run([str(exe), "--snapshot", str(a), "--cache", cc, *args], check=True, env=env, creationflags=0x08000000)
     r = subprocess.run([str(exe), "--snapshot", str(b), "--cache", cc, "--layered", *args], check=True, env=env, creationflags=0x08000000, capture_output=True, text=True)

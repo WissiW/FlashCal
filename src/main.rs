@@ -734,6 +734,8 @@ fn tray_class() -> String { match notify::sandbox() { Some(n) => format!("FlashC
 fn wz(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 
 fn main() {
+    // 2.0.11: the helper that draws the out-of-office emoji once per display scale (no window)
+    { let a: Vec<String> = std::env::args().collect(); if a.iter().any(|x| x == "--emoji-cache") { std::process::exit(gfx::emoji_cache_main(&a)); } }
     let o = opts();
     // Command Palette contract (v1): read-only, no window, and deliberately BEFORE the
     // single-instance lock. A second launch with --cmdpal-json must never pop the flyout, and

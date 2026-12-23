@@ -1,7 +1,7 @@
 //! The flyout, drawn immediate-mode each frame with Direct2D. Same tokens and metrics as
 //! wwwroot/styles.css (sizes in DIPs = CSS px), so it reads like FlashCal v1.3.
 
-use crate::gfx::{Align, Gfx};
+use crate::gfx::{Align, Gfx, OofPrefix};
 use crate::i18n::{Tr, tr};
 use crate::layout;
 use crate::model::{Cache, Event, Settings};
@@ -105,6 +105,20 @@ pub fn toast_lines(g: &Gfx, msg: &str, w: f32) -> u32 {
     let room = w - 2.0 * 12.0 - 24.0;
     if g.measure(msg, 12.0, 500) <= room { return 1; }
     (g.measure_wrap_lh(msg, 12.0, 500, room, TOAST_LINE_H) / TOAST_LINE_H).round().max(1.0) as u32
+}
+/// 2.0.11: the emoji an out-of-office title gets for `avail` DIP of room: the three when they
+/// leave room for about 4 title characters (`title4`: their width, or the whole title's when
+/// shorter), else the palm alone on the same terms, else nothing. `full` and `palm` include the
+/// gap before the title. Nothing for other events, or without a colour emoji font
+pub fn oof_prefix(oof: bool, emoji_ok: bool, avail: f32, full: f32, palm: f32, title4: f32) -> OofPrefix {
+    if !oof || !emoji_ok { return OofPrefix::None; }
+    if avail >= full + title4 { OofPrefix::Full } else if avail >= palm + title4 { OofPrefix::Palm } else { OofPrefix::None }
+}
+/// The prefix an out-of-office title gets when drawn in `avail` DIP at this size and weight
+fn oof_pre(g: &Gfx, e: &Event, size: f32, weight: u32, avail: f32) -> OofPrefix {
+    if !e.is_oof() || !g.emoji_ok() { return OofPrefix::None; }
+    let t4: String = e.title.chars().take(4).collect();
+    oof_prefix(true, true, avail, g.prefix_w(OofPrefix::Full, size, weight), g.prefix_w(OofPrefix::Palm, size, weight), g.measure(&t4, size, weight))
 }
 pub fn can_rsvp(e: &Event) -> bool { let r = e.resp(); r != "organizer" && r != "none" && !r.is_empty() && !e.id.is_empty() }
 
@@ -837,14 +851,16 @@ impl App {
         for &i in list {
             let e = &self.cache.events[i];
             let c = event_colors(e.color_preset.as_deref(), t.dark);
-            let tw = (g.measure(&e.title, 11.5, 500) + 8.0 + 3.0 + 6.0 + 8.0).min(w - 24.0);
+            // 2.0.11: an out-of-office chip grows by its emoji (cut back to the palm or nothing when narrow)
+            let grow = if e.is_oof() && g.emoji_ok() { g.prefix_w(OofPrefix::Full, 11.5, 500) } else { 0.0 };
+            let tw = (g.measure(&e.title, 11.5, 500) + grow + 8.0 + 3.0 + 6.0 + 8.0).min(w - 24.0);
             if x + tw > w - 12.0 && x > 12.0 { x = 12.0; cy += 30.0; }
             let hov = f.hov(x, cy, tw, 24.0);
             let k = if hov { 1.08 } else { 1.0 };
             g.fill_rr(x, cy, tw, 24.0, 6.0, c.surface.brighten(k));
             g.stroke_rr(x, cy, tw, 24.0, 6.0, c.border, 1.0);
             g.fill_rr(x + 8.0, cy + 6.0, 3.0, 12.0, 2.0, c.accent);
-            g.text(&e.title, 11.5, 500, x + 17.0, cy, tw - 25.0, 24.0, c.text, Align::Left);
+            g.text_p(oof_pre(g, e, 11.5, 500, tw - 25.0), &e.title, 11.5, 500, x + 17.0, cy, tw - 25.0, 24.0, c.text, Align::Left);
             f.hit(x, cy, tw, 24.0, Act::Open(self.ek(i)));
             x += tw + 6.0;
         }
@@ -978,12 +994,13 @@ impl App {
         let tx = x + 9.0;
         let tw = right - tx;
         let tall = h >= 54.0;
+        let pre = oof_pre(g, e, 12.0, 600, tw);
         g.clip(x, y, w, h);
         let title_h = if tall {
-            g.text_wrap(&e.title, 12.0, 600, tx, y + 3.0, tw, 30.0, ink, Some(15.0));
-            if g.measure(&e.title, 12.0, 600) > tw { 30.0 } else { 15.0 }
+            g.text_wrap_p(pre, &e.title, 12.0, 600, tx, y + 3.0, tw, 30.0, ink, Some(15.0));
+            if g.measure_p(pre, &e.title, 12.0, 600) > tw { 30.0 } else { 15.0 }
         } else {
-            if declined { g.text_strike(&e.title, 12.0, 600, tx, y + 3.0, tw, 15.0, ink); } else { g.text(&e.title, 12.0, 600, tx, y + 3.0, tw, 15.0, ink, Align::Left); }
+            if declined { g.text_strike_p(pre, &e.title, 12.0, 600, tx, y + 3.0, tw, 15.0, ink); } else { g.text_p(pre, &e.title, 12.0, 600, tx, y + 3.0, tw, 15.0, ink, Align::Left); }
             15.0
         };
         if h >= 38.0 {
@@ -1042,7 +1059,8 @@ impl App {
                         right = jx - 10.0;
                     }
                     let ty = if has_sub { y + 8.0 } else { y + 9.0 };
-                    if e.is_declined() { g.text_strike(&e.title, 12.5, 600, bx, ty, right - bx, 18.0, t.muted); } else { g.text(&e.title, 12.5, 600, bx, ty, right - bx, 18.0, t.ink, Align::Left); }
+                    let pre = oof_pre(g, e, 12.5, 600, right - bx);
+                    if e.is_declined() { g.text_strike_p(pre, &e.title, 12.5, 600, bx, ty, right - bx, 18.0, t.muted); } else { g.text_p(pre, &e.title, 12.5, 600, bx, ty, right - bx, 18.0, t.ink, Align::Left); }
                     if has_sub {
                         let s = e.location.as_deref().filter(|s| !s.is_empty()).or(e.organizer_name.as_deref()).unwrap_or("");
                         g.text(s, 11.5, 400, bx, y + 26.0, right - bx, 17.0, t.muted, Align::Left);
@@ -1176,7 +1194,8 @@ impl App {
         let total_att = (e.total_attendee_count.unwrap_or(0) as usize).max(e.attendees.len());
         // measure
         let title_w = iw - 18.0 - 36.0;
-        let title_h = g.measure_wrap(&e.title, 15.0, 600, title_w).max(20.0);
+        let pre = oof_pre(g, e, 15.0, 600, title_w);
+        let title_h = g.measure_wrap_p(pre, &e.title, 15.0, 600, title_w).max(20.0);
         let vw = iw - 90.0;
         let row_hs: Vec<f32> = rows.iter().map(|(_, v)| g.measure_wrap(v, 12.5, 400, vw).max(17.5)).collect();
         // the invitation is being read for its join link: quiet text where Join will appear
@@ -1203,7 +1222,7 @@ impl App {
         let ix = sx + 14.0;
         let mut y = sy + 14.0;
         g.fill_rr(ix, y + 5.0, 10.0, 10.0, 3.0, c.accent);
-        g.text_wrap(&e.title, 15.0, 600, ix + 18.0, y, title_w, title_h + 2.0, t.ink, Some(19.5));
+        g.text_wrap_p(pre, &e.title, 15.0, 600, ix + 18.0, y, title_w, title_h + 2.0, t.ink, Some(19.5));
         let cbx = sx + sw - 14.0 - 28.0;
         let hov = f.hov(cbx, y - 2.0, 28.0, 28.0);
         if hov { g.fill_rr(cbx, y - 2.0, 28.0, 28.0, 6.0, t.surface_hover); }
@@ -1930,6 +1949,188 @@ pub fn reminder_label(m: u32, off: &str) -> String { if m == 0 { off.into() } el
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn r211_oof_prefix_follows_the_room_left_for_the_title() {
+        // DIP widths: the three emoji with their gap 52, the palm with its gap 20, the title's
+        // first 4 characters 26
+        let pick = |avail: f32| oof_prefix(true, true, avail, 52.0, 20.0, 26.0);
+        assert_eq!(pick(300.0), OofPrefix::Full);
+        assert_eq!(pick(78.0), OofPrefix::Full, "three emoji + 4 characters fit exactly");
+        assert_eq!(pick(77.9), OofPrefix::Palm, "one pixel short: the palm alone");
+        assert_eq!(pick(46.0), OofPrefix::Palm);
+        assert_eq!(pick(45.9), OofPrefix::None, "not even the palm + 4 characters: the title alone");
+        assert_eq!(pick(0.0), OofPrefix::None);
+        // a title shorter than 4 characters asks only for its own width
+        assert_eq!(oof_prefix(true, true, 60.0, 52.0, 20.0, 8.0), OofPrefix::Full);
+        // what each one draws: colour emoji before the title, nothing for None
+        assert_eq!(OofPrefix::Full.emoji(), "\u{1F334}\u{1F30A}\u{2600}\u{FE0F}");
+        assert_eq!(OofPrefix::Palm.emoji(), "\u{1F334}");
+        assert_eq!(OofPrefix::None.emoji(), "");
+    }
+
+    /// 2.0.11: an app on 2026-12-16 10:00 with an all-day block and a timed block, both in the
+    /// grey preset (so any yellow pixel is the sun emoji), shown as `show`
+    fn app_oof(show: &str) -> App {
+        let mut a = app_at("2026-12-16 10:00", 2, None);
+        a.st.language = "en".into(); a.tr = crate::i18n::tr("en");
+        a.mica = false;
+        a.no_anim = true;
+        let mut c = a.cache.clone();
+        let mut hol = ev("hol", "main", "2026-12-16T00:00:00Z", "2026-12-17T00:00:00Z", true);
+        hol.title = "Holidays".into();
+        let mut den = ev("den", "main", "2026-12-16T11:00:00Z", "2026-12-16T12:00:00Z", false);
+        den.title = "Dentist".into();
+        for e in [&mut hol, &mut den] { e.show_as = Some(show.into()); e.color_preset = Some("preset14".into()); }
+        c.events = vec![hol, den];
+        let n = a.now_override;
+        let mut b = App::new(c, "test", a.st.clone(), true);
+        b.now_override = n; b.sel = a.sel; b.mica = false; b.no_anim = true;
+        b
+    }
+    /// (sun-yellow pixels, every pixel) of one frame at 100 %
+    fn draw_oof(g: &Gfx, a: &App) -> (usize, Vec<u8>) {
+        let px = g.render_offscreen(a.w as u32, a.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); }).unwrap();
+        let yellow = px.chunks_exact(4).filter(|p| p[2] > 200 && p[1] > 140 && p[0] < 90).count();
+        (yellow, px)
+    }
+
+    #[test]
+    fn r211_out_of_office_blocks_draw_the_colour_emoji_and_nothing_else_changes() {
+        let g = Gfx::new(false).unwrap();
+        let (busy_y, busy_px) = draw_oof(&g, &app_oof("busy"));
+        assert_eq!(busy_y, 0, "the grey fixture has no yellow of its own");
+        // Day view: the all-day chip and the timed block get the sun (and the palm and sea)
+        let (oof_y, _) = draw_oof(&g, &app_oof("OOF"));
+        assert!(oof_y > 20, "out of office: the sun is drawn, {oof_y} yellow pixels");
+        // Agenda rows
+        let mut a = app_oof("oof"); a.view = View::Agenda; a.scroll = 0.0;
+        let (ag_y, _) = draw_oof(&g, &a);
+        let mut b = app_oof("busy"); b.view = View::Agenda; b.scroll = 0.0;
+        assert!(ag_y > 20 && draw_oof(&g, &b).0 == 0, "agenda: {ag_y} yellow pixels");
+        // the detail sheet title, over an empty day (no other block on screen)
+        let mut a = app_oof("oof"); a.sel = a.sel + Duration::days(3); a.detail = Some(1);
+        let mut b = app_oof("busy"); b.sel = b.sel + Duration::days(3); b.detail = Some(1);
+        let (d_y, _) = draw_oof(&g, &a);
+        assert!(d_y > 10 && draw_oof(&g, &b).0 == 0, "detail sheet: {d_y} yellow pixels");
+        // no colour emoji font: not one pixel differs from the same blocks shown as busy
+        let g2 = Gfx::new(false).unwrap();
+        g2.emoji.set(Some(false));
+        let (none_y, none_px) = draw_oof(&g2, &app_oof("oof"));
+        assert_eq!(none_y, 0);
+        let diff = none_px.chunks_exact(4).zip(busy_px.chunks_exact(4)).filter(|(x, y)| x != y).count();
+        assert_eq!(diff, 0, "fallback: the title alone, exactly as before");
+    }
+
+    #[test]
+    fn r211_frames_draw_the_emoji_from_a_cached_bitmap_never_from_the_font() {
+        // the A/B of the first build: colour glyphs drawn by DirectWrite in the flyout cost
+        // +12 MB and +22 ms per open. The flyout draws a bitmap made once (another process in
+        // the shipped app); no frame asks DirectWrite for a colour glyph
+        let g = Gfx::new(false).unwrap();
+        let a = app_oof("oof");
+        let _ = draw_oof(&g, &a);
+        crate::gfx::COLOR_GLYPH_DRAWS.with(|c| c.set(0));
+        let (y, _) = draw_oof(&g, &a);
+        let mut b = app_oof("oof"); b.view = View::Agenda; b.scroll = 0.0;
+        let _ = draw_oof(&g, &b);
+        let n = crate::gfx::COLOR_GLYPH_DRAWS.with(|c| c.get());
+        assert!(crate::gfx::EMOJI_BITMAP_DRAWS.with(|c| c.get()) > 0, "drawn from the bitmap");
+        assert!(y > 20, "the emoji are still drawn: {y} yellow pixels");
+        assert_eq!(n, 0, "colour glyph runs drawn by DirectWrite in the flyout's frames");
+    }
+
+    #[test]
+    fn r211_emoji_cache_file_round_trips_and_refuses_damaged_files() {
+        use crate::gfx::{EmojiSet, EmojiBmp};
+        let set = EmojiSet { scale100: 150, items: vec![
+            ((crate::gfx::OofPrefix::Full, 120), EmojiBmp { w: 3, h: 2, base: 1.5, adv: 2.5, px: (0..24).collect() }),
+            ((crate::gfx::OofPrefix::Palm, 150), EmojiBmp { w: 1, h: 1, base: 0.5, adv: 1.0, px: vec![1, 2, 3, 4] }),
+        ] };
+        let bytes = set.to_bytes();
+        let back = EmojiSet::from_bytes(&bytes, 150).expect("round trip");
+        assert_eq!(back.items.len(), 2);
+        assert_eq!(back.items[0].1.px, (0..24).collect::<Vec<u8>>());
+        assert_eq!((back.items[1].0, back.items[1].1.w, back.items[1].1.base), ((crate::gfx::OofPrefix::Palm, 150), 1, 0.5));
+        assert!(EmojiSet::from_bytes(&bytes, 125).is_none(), "another scale's file");
+        assert!(EmojiSet::from_bytes(&bytes[..bytes.len() - 1], 150).is_none(), "cut short");
+        let mut big = bytes.clone(); big.push(0);
+        assert!(EmojiSet::from_bytes(&big, 150).is_none(), "trailing bytes");
+        let mut bad = bytes.clone(); bad[0] = b'X';
+        assert!(EmojiSet::from_bytes(&bad, 150).is_none(), "not our file");
+        assert!(EmojiSet::from_bytes(&[], 150).is_none());
+        // a huge size in a damaged header is refused before any allocation
+        let mut huge = bytes.clone();
+        huge[14..18].copy_from_slice(&100_000u32.to_le_bytes());
+        assert!(EmojiSet::from_bytes(&huge, 150).is_none(), "size out of range");
+    }
+
+    #[test]
+    fn r211_a_wrapped_title_keeps_its_emoji_on_the_first_line_and_wraps_to_the_left_edge() {
+        // the second build drew the palm one line too high on a two-line title (cut off by the
+        // block), and indented every line of it
+        let g = Gfx::new(false).unwrap();
+        let (x, y, w) = (20.0f32, 40.0f32, 70.0f32);
+        let px = g.render_offscreen(200, 120, 96.0, &mut |g| {
+            g.clear(Color::hex(0x000000));
+            g.text_wrap_p(OofPrefix::Palm, "Sick leave today", 12.0, 600, x, y, w, 30.0, Color::hex(0xFFFFFF), Some(15.0));
+        }).unwrap();
+        let at = |i: usize| (i % 200, i / 200);
+        // colour: the palm (green or brown, never grey text)
+        let col: Vec<(usize, usize)> = px.chunks_exact(4).enumerate().filter(|(_, p)| { let (mx, mn) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2])); mx as i32 - mn as i32 > 60 }).map(|(i, _)| at(i)).collect();
+        assert!(!col.is_empty(), "the palm is drawn");
+        let (y0, y1) = (col.iter().map(|p| p.1).min().unwrap(), col.iter().map(|p| p.1).max().unwrap());
+        let cy = (y0 + y1) as f32 / 2.0;
+        assert!(cy > y && cy < y + 15.0, "palm centre {cy} on the first line [{y}, {}]", y + 15.0);
+        let x0 = col.iter().map(|p| p.0).min().unwrap() as f32;
+        assert!(x0 >= x - 1.0 && x0 < x + 4.0, "palm starts at the left edge: {x0}");
+        // grey text on the second line starts at the left edge, under the palm
+        let line2: Vec<usize> = px.chunks_exact(4).enumerate().filter(|(i, p)| { let (_, yy) = at(*i); yy as f32 > y + 17.0 && (yy as f32) < y + 28.0 && p[0] > 120 && p[0].abs_diff(p[1]) < 20 }).map(|(i, _)| at(i).0).collect();
+        assert!(!line2.is_empty(), "the title wraps to a second line");
+        let lx = *line2.iter().min().unwrap() as f32;
+        assert!(lx < x + 3.0, "the second line starts at the left edge, not indented: {lx}");
+    }
+
+    #[test]
+    fn r211_emoji_bitmaps_are_cut_to_their_ink_and_must_be_in_colour() {
+        use crate::gfx::trim_to_ink;
+        // 6 x 2 BGRA, ink in columns 2 and 3 (one red pixel, one grey)
+        let mut px = vec![0u8; 6 * 2 * 4];
+        px[(2) * 4..(2) * 4 + 4].copy_from_slice(&[0, 0, 200, 255]);
+        px[(6 + 3) * 4..(6 + 3) * 4 + 4].copy_from_slice(&[90, 90, 90, 255]);
+        let (out, w, h) = trim_to_ink(&px, 6, 2).expect("ink in colour");
+        assert_eq!((w, h), (4, 2), "the ink and a 1 px margin each side");
+        assert_eq!(&out[4..8], &[0, 0, 200, 255], "column 2 is now column 1");
+        assert_eq!(&out[(4 + 2) * 4..(4 + 2) * 4 + 4], &[90, 90, 90, 255]);
+        // nothing drawn, or only grey (a font without colour glyphs): no emoji at all
+        assert!(trim_to_ink(&vec![0u8; 6 * 2 * 4], 6, 2).is_none());
+        let mut grey = vec![0u8; 6 * 2 * 4];
+        grey[8..12].copy_from_slice(&[40, 40, 40, 255]);
+        assert!(trim_to_ink(&grey, 6, 2).is_none(), "black-and-white glyphs never pass for the colour emoji");
+    }
+
+    #[test]
+    fn r211_the_three_emoji_sit_close_together_as_in_the_mockup() {
+        use crate::gfx::hcat_ink;
+        // two trimmed glyphs (1 px margin each side): ink 2 px and 1 px wide, 1 px high
+        let a = (vec![0, 0, 0, 0, 1, 1, 1, 255, 2, 2, 2, 255, 0, 0, 0, 0], 4u32);
+        let b = (vec![0, 0, 0, 0, 3, 3, 3, 255, 0, 0, 0, 0], 3u32);
+        let (px, w, adv) = hcat_ink(&[a, b], 1, 2);
+        // margin, ink a (2), gap (2), ink b (1), margin
+        assert_eq!((w, adv), (7, 5));
+        let alpha: Vec<u8> = px.chunks_exact(4).map(|p| p[3]).collect();
+        assert_eq!(alpha, vec![0, 255, 255, 0, 0, 255, 0]);
+        assert_eq!(&px[20..24], &[3, 3, 3, 255]);
+        // one glyph: unchanged
+        let (_, w1, adv1) = hcat_ink(&[(vec![0, 0, 0, 0, 9, 9, 9, 255, 0, 0, 0, 0], 3)], 1, 2);
+        assert_eq!((w1, adv1), (3, 1));
+    }
+
+    #[test]
+    fn r211_no_prefix_on_other_events_or_without_the_colour_emoji_font() {
+        assert_eq!(oof_prefix(false, true, 500.0, 52.0, 20.0, 26.0), OofPrefix::None, "not out of office");
+        assert_eq!(oof_prefix(true, false, 500.0, 52.0, 20.0, 26.0), OofPrefix::None, "no colour emoji font: nothing extra, never boxes");
+    }
 
     #[test]
     fn r3_cut_off_feed_and_meeting_buttons_take_no_click() {
