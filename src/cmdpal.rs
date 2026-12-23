@@ -140,6 +140,35 @@ fn event_json(e: &crate::model::Event) -> Value {
     })
 }
 
+/// Calculates today's fresh free time from the same validated event cache.
+/// It intentionally returns plain local-time text and never reads another file.
+fn free_slots_text(cache: &Cache) -> String {
+    let today = chrono::Local::now().date_naive();
+    let work_start = today.and_hms_opt(9, 0, 0).unwrap();
+    let work_end = today.and_hms_opt(18, 0, 0).unwrap();
+    let mut busy: Vec<(chrono::NaiveDateTime, chrono::NaiveDateTime)> = cache.events.iter()
+        .filter(|e| !e.is_cancelled)
+        .filter_map(|e| {
+            let s = chrono::DateTime::parse_from_rfc3339(&e.start_utc).ok()?.with_timezone(&chrono::Local).naive_local();
+            let end = chrono::DateTime::parse_from_rfc3339(&e.end_utc).ok()?.with_timezone(&chrono::Local).naive_local();
+            if end <= work_start || s >= work_end || s.date() != today { return None; }
+            Some((s.max(work_start), end.min(work_end)))
+        }).collect();
+    busy.sort_by_key(|x| x.0);
+    let mut cursor = work_start;
+    let mut slots = Vec::new();
+    for (start, end) in busy {
+        if start.signed_duration_since(cursor).num_minutes() >= 30 {
+            slots.push(format!("{}-{}", cursor.format("%H:%M"), start.format("%H:%M")));
+        }
+        if end > cursor { cursor = end; }
+    }
+    if work_end.signed_duration_since(cursor).num_minutes() >= 30 {
+        slots.push(format!("{}-{}", cursor.format("%H:%M"), work_end.format("%H:%M")));
+    }
+    if slots.is_empty() { String::new() } else { format!("Free slots today: {}", slots.join(", ")) }
+}
+
 /// Builds the full `status` response. Pure: every input is explicit, so it is unit-testable.
 pub fn status_response(cache: &Cache, now_min: i64) -> Value {
     let _ = now_min;
@@ -160,7 +189,7 @@ pub fn status_response(cache: &Cache, now_min: i64) -> Value {
         .map(|e| event_json(e))
         .collect();
 
-    let (slots_text, refusal) = free_slots_field(status, "", &reason);
+    let (slots_text, refusal) = free_slots_field(status, &free_slots_text(cache), &reason);
 
     json!({
         "schemaVersion": SCHEMA_VERSION,
