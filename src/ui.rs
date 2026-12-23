@@ -12,6 +12,15 @@ use std::time::Instant;
 /// How long a button waits for the sync thread's answer before it can be used again (a full
 /// sync with slow ICS feeds takes minutes, a lost answer never comes)
 pub const BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// 2.0.7: an answer still on its way shows its ring only after this (a quick answer never flickers)
+pub const RSVP_RING_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+/// 2.0.7: an answer with no reply by then frees its buttons and shows the error
+pub const RSVP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// An answer sent from the detail sheet and not back yet: its meeting, the button, since when
+#[derive(Clone, Debug)]
+pub struct RsvpPending { pub key: EvKey, pub verb: &'static str, pub t0: Instant }
+/// the ring's centre from the top of a 28 DIP answer button: on the label's capitals
+const RING_CY: f32 = 14.5;
 
 #[cfg(test)]
 thread_local! { pub static BODY_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
@@ -160,6 +169,10 @@ pub struct App {
     pub link_pending: Option<String>,
     /// counts the openings of the create and ICS forms (their `session`)
     pub form_seq: u64,
+    /// answers sent and not back yet (2.0.7): one per meeting, kept across redraws and syncs
+    pub rsvp_pending: Vec<RsvpPending>,
+    /// Windows animations are off (SPI_GETCLIENTAREAANIMATION): a static mark, no spinning
+    pub reduce_motion: bool,
 }
 
 /// ICS sheet state; `hosts` caches each feed's host (the URL is decrypted once, never shown)
@@ -182,6 +195,7 @@ impl App {
             pop: Pop::None, pop_t0: Instant::now(), menu: 0, month_view: Local::now().date_naive(), month_for_create: false,
             form: CreateForm { title: String::new(), date: Local::now().date_naive(), start: "09:00".into(), end: "09:30".into(), all_day: false, teams: true, attendees: String::new(), location: String::new(), error: None, busy: false, session: 0 }, form_seq: 0,
             focus: Field::None, capturing_hotkey: false, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, busy_t: [None; 4], has_workiq: true, link_pending: None,
+            rsvp_pending: vec![], reduce_motion: false,
         };
         a.refresh_visible();
         a
@@ -212,6 +226,9 @@ impl App {
         self.cache = c;
         // the sheet stays on its meeting, and closes when the meeting left or was cancelled
         self.detail = keep.and_then(|id| self.cache.events.iter().position(|e| e.id == id && !e.is_cancelled));
+        // an answer on its way stays with its meeting (moved or not), and goes when it left
+        let pending = std::mem::take(&mut self.rsvp_pending);
+        self.rsvp_pending = pending.into_iter().filter(|p| self.find(&p.key).is_some()).collect();
         self.refresh_visible();
     }
     pub fn initial_scroll(&mut self) {
@@ -298,6 +315,25 @@ impl App {
     /// A request was just sent: its own BUSY_LIMIT starts now (an earlier request's clock,
     /// sampled by the 1 s tick, never carries over to it)
     pub fn sent(&mut self, k: usize) { self.busy_t[k] = Some(Instant::now()); }
+    /// The answer on its way for this meeting (event id), if any
+    pub fn rsvp_waiting(&self, id: &str) -> Option<&RsvpPending> { self.rsvp_pending.iter().find(|p| p.key.0 == id) }
+    /// An answer was sent for this meeting
+    pub fn rsvp_begin(&mut self, key: EvKey, verb: &'static str, now: Instant) {
+        self.rsvp_end(&key.0);
+        self.rsvp_pending.push(RsvpPending { key, verb, t0: now });
+    }
+    /// Its answer came back (or failed)
+    pub fn rsvp_end(&mut self, id: &str) { self.rsvp_pending.retain(|p| p.key.0 != id); }
+    /// Answers with no reply after RSVP_TIMEOUT free their buttons. True when one was freed.
+    pub fn rsvp_watchdog(&mut self, now: Instant) -> bool {
+        let n = self.rsvp_pending.len();
+        self.rsvp_pending.retain(|p| now.saturating_duration_since(p.t0) <= RSVP_TIMEOUT);
+        self.rsvp_pending.len() != n
+    }
+    /// The button of this meeting that shows the ring now (only once RSVP_RING_AFTER passed)
+    pub fn rsvp_ring(&self, id: &str, now: Instant) -> Option<&'static str> {
+        self.rsvp_waiting(id).filter(|p| now.saturating_duration_since(p.t0) >= RSVP_RING_AFTER).map(|p| p.verb)
+    }
     pub fn busy_watchdog(&mut self, now: Instant) -> bool {
         let mut freed = false;
         let flags = [self.syncing, self.form.busy, self.ics.busy, self.update_busy];
@@ -1168,18 +1204,28 @@ impl App {
             y += 16.0 + 6.0;
             let bw = (iw - 12.0) / 3.0;
             let opts = [(self.tr.accept, "accept", resp == "accepted", t.ok), (self.tr.tentative, "tentativelyAccept", resp == "tentativelyaccepted", t.warn), (self.tr.decline, "decline", resp == "declined", t.danger)];
+            // an answer on its way (2.0.7): no button takes a click; after RSVP_RING_AFTER the
+            // clicked one shows a turning ring and the two others fade
+            let waiting = self.rsvp_waiting(&e.id);
+            let ring = self.rsvp_ring(&e.id, Instant::now());
             for (k, (lbl, verb, on, col)) in opts.into_iter().enumerate() {
                 let bx = ix + k as f32 * (bw + 6.0);
-                let hv = f.hov(bx, y, bw, 28.0);
+                let hv = waiting.is_none() && f.hov(bx, y, bw, 28.0);
+                let a = if ring.is_some() && ring != Some(verb) { 0.55 } else { 1.0 };
+                let fade = |c: Color| Color { a: c.a * a, ..c };
                 if on {
-                    g.fill_rr(bx, y, bw, 28.0, 6.0, col.with_alpha(0.16));
-                    g.stroke_rr(bx, y, bw, 28.0, 6.0, col, 1.0);
+                    g.fill_rr(bx, y, bw, 28.0, 6.0, fade(col.with_alpha(0.16)));
+                    g.stroke_rr(bx, y, bw, 28.0, 6.0, fade(col), 1.0);
                 } else {
-                    g.fill_rr(bx, y, bw, 28.0, 6.0, if hv { t.surface_hover } else { t.surface });
-                    g.stroke_rr(bx, y, bw, 28.0, 6.0, t.border_strong, 1.0);
+                    g.fill_rr(bx, y, bw, 28.0, 6.0, if hv { t.surface_hover } else { fade(t.surface) });
+                    g.stroke_rr(bx, y, bw, 28.0, 6.0, fade(t.border_strong), 1.0);
                 }
-                g.text(lbl, 12.0, 500, bx, y, bw, 28.0, if on { col } else if hv { t.ink } else { t.ink2 }, Align::Center);
-                f.hit(bx, y, bw, 28.0, Act::Rsvp(self.ek(i), verb));
+                let tc = fade(if on { col } else if hv { t.ink } else { t.ink2 });
+                match (ring == Some(verb), waiting) {
+                    (true, Some(p)) => self.answer_ring(g, lbl, bx, y, bw, tc, p.t0),
+                    _ => { g.text(lbl, 12.0, 500, bx, y, bw, 28.0, tc, Align::Center); }
+                }
+                if waiting.is_none() { f.hit(bx, y, bw, 28.0, Act::Rsvp(self.ek(i), verb)); }
             }
             y += 28.0 + 10.0;
         }
@@ -1206,6 +1252,29 @@ impl App {
     }
 }
 
+
+impl App {
+    /// The clicked answer button while Outlook has not replied: a 12 px ring in the label's
+    /// colour (a faint track and a turning arc, one turn in 0.9 s) left of the label, which stays
+    /// where it was (the ring alone when there is no room). With Windows animations off, the
+    /// label and a static ellipsis after it.
+    fn answer_ring(&self, g: &Gfx, lbl: &str, bx: f32, y: f32, bw: f32, c: Color, t0: Instant) {
+        let lw = g.measure(lbl, 12.0, 500);
+        let lx = bx + (bw - lw) / 2.0;
+        if self.reduce_motion {
+            g.text(lbl, 12.0, 500, bx, y, bw, 28.0, c, Align::Center);
+            g.text("\u{2026}", 12.0, 500, lx + lw, y, 16.0, 28.0, c, Align::Left);
+            return;
+        }
+        let deg = if self.no_anim { 300.0 } else { (t0.elapsed().as_millis() % 900) as f32 / 900.0 * 360.0 };
+        let fits = lx - bx >= 6.0 + 12.0 + 6.0;
+        let (cx, cy) = (if fits { lx - 6.0 - 6.0 } else { bx + bw / 2.0 }, y + RING_CY);
+        // the arc's box is 16 DIP for a 12 DIP ring (radius 9 of 24, stroke 1.5 DIP)
+        g.icon_turned("ring", cx - 8.0, cy - 8.0, 16.0, Color { a: c.a * 0.2, ..c }, 2.25, 0.0);
+        g.icon_turned("arc", cx - 8.0, cy - 8.0, 16.0, c, 2.25, deg);
+        if fits { g.text(lbl, 12.0, 500, bx, y, bw, 28.0, c, Align::Center); }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Popovers and sheets of v1.3 (calendars, settings, mini month, create), same CSS metrics.

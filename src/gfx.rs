@@ -669,6 +669,21 @@ impl Gfx {
         }
     }
 
+    /// An icon turned by `deg` degrees around the centre of its box (the answer ring, 2.0.7)
+    pub fn icon_turned(&self, name: &str, x: f32, y: f32, size: f32, c: Color, stroke: f32, deg: f32) {
+        if dbg("noicon") { return; }
+        let Some(parts) = self.icons.get(name) else { return };
+        let k = size / 24.0;
+        unsafe {
+            let mut cur = Matrix3x2::identity();
+            self.dc.GetTransform(&mut cur);
+            let m = Matrix3x2::rotation_around(deg, Vector2 { x: 12.0, y: 12.0 }) * Matrix3x2::scale(k, k) * Matrix3x2::translation(x, y) * cur;
+            self.dc.SetTransform(&m);
+            for p in parts { self.dc.DrawGeometry(&p.geo, self.b(c), stroke, &self.round); }
+            self.dc.SetTransform(&cur);
+        }
+    }
+
     fn load_icons(&mut self) -> Result<()> {
         let rect = |x: f32, y: f32, w: f32, h: f32, r: f32| format!(
             "M{} {}H{}A{r} {r} 0 0 1 {} {}V{}A{r} {r} 0 0 1 {} {}H{}A{r} {r} 0 0 1 {} {}V{}A{r} {r} 0 0 1 {} {}Z",
@@ -695,6 +710,9 @@ impl Gfx {
             ("lock", vec![(rect(4.0, 11.0, 16.0, 10.0, 2.0), false), ("M8 11V7a4 4 0 0 1 8 0v4".into(), false)]),
             ("cal", vec![(rect(3.0, 4.0, 18.0, 18.0, 2.0), false), ("M16 2v4M8 2v4M3 10h18".into(), false)]),
             ("bolt", vec![("M10.9 9.5L8.2 13.1H10.3L9.4 16L12.1 12.2H10L10.9 9.5Z".into(), true)]),
+            // a quarter of a circle: the answer ring (icon_turned)
+            ("arc", vec![("M12 3a9 9 0 0 1 9 9".into(), false)]),
+            ("ring", vec![(circ(12.0, 12.0, 9.0), false)]),
         ];
         for (name, parts) in defs {
             let mut v = vec![];

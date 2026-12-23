@@ -2,6 +2,23 @@
 
 All notable changes to FlashCal are documented in this file.
 
+## [Unreleased]
+
+- Only the answer ring follows the Windows setting that turns animations off; the sheets, menus and smooth scrolling still animate.
+- When the flyout hides, the Work IQ helper closes at the next once-a-minute check, so it can stay up to 60 s longer than needed.
+- While the answer ring turns, FlashCal redraws the whole flyout 30 times a second: 31 to 49 % of one processor core for the 0.5 to 3 s of a wait (test build, 150 % scale). Redrawing only the ring would bring it near the idle cost.
+
+## [v2.0.7] - 2026-12-22
+
+Answers to invitations show that they are on their way, and usually arrive faster.
+
+### Changed
+- After you click Accept, Tentative or Decline, the button shows a small turning ring until Outlook replies, and the other two fade. No answer button of that meeting takes a click until then, so a double click sends one answer. The ring shows only when the reply takes more than 250 ms, so a quick reply never flickers. If no reply comes in 30 s, the buttons come back with the usual error message. With Windows animations turned off (Settings > Accessibility > Visual effects > Animation effects), the button shows the label and an ellipsis instead of the ring. Creating a meeting already showed "Creating…" and is unchanged.
+- Opening the flyout starts the Work IQ helper in the background when it is closed (since 2.0.6 it closes while the flyout is hidden). An answer clicked 3 s or more after opening no longer waits for the helper to start: 0.8 s instead of 3.0 s with a test helper that starts in 2.1 s, the median start time measured on the test PC. Hidden, the helper still closes, so the memory while hidden does not change. Each opening that finds the helper closed costs its start (about 1.3 s of processor time, unseen).
+
+### Fixed
+- 2.0.6 said the helper stays ready for 90 s after an answer or a new meeting. It closes at the next once-a-minute check after that, so 90 to 120 s.
+
 ## [v2.0.6] - 2026-12-22
 
 Lighter in the background and a smaller exe.
@@ -171,6 +188,8 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
+[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.7...HEAD
+[v2.0.7]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.7
 [v2.0.6]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.6
 [v2.0.5]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.5
 [v2.0.4]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.4

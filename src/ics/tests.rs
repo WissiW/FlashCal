@@ -3,17 +3,24 @@ use super::*;
 fn fixture(name: &str) -> String { std::fs::read_to_string(format!("{}/tests/ics/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap() }
 fn ts(s: &str) -> i64 { chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp() }
 fn window() -> (i64, i64) { (ts("2026-12-09T00:00:00Z"), ts("2027-01-20T00:00:00Z")) }
+use super::work::{self, Work};
+/// The work a hostile feed may cost, about twice what it costs now: counted (src/ics.rs `work`),
+/// so the same on every PC. A busy PC or x64 emulation never turns these tests red, a change that
+/// makes a feed read twice as much does. Order: dates read, time zone conversions, rule
+/// candidates, properties scanned. The 10 s wall-clock promise is checked in prove_all.sh --full.
+fn within(tag: &str, w: Work, max: [usize; 4]) {
+    let got = [w.dates, w.conversions, w.candidates, w.props];
+    assert!(got.iter().zip(max).all(|(g, m)| *g <= m), "{tag}: work {got:?} over {max:?} (dates, conversions, candidates, properties)");
+}
 
 #[test]
 fn bug9a_never_ending_rule_from_1970_lands_in_the_window_fast() {
     let f = parse(&fixture("rrule-1970.ics")).unwrap();
     let (a, b) = window();
-    let t0 = std::time::Instant::now();
-    let evs = expand(&f, "ics:t", "preset4", a, b);
-    let ms = t0.elapsed().as_millis();
+    let (evs, w) = work::of(|| expand(&f, "ics:t", "preset4", a, b));
     let daily = evs.iter().filter(|e| e.title == "Daily since 1970").count();
     assert_eq!(daily, 42, "one per day of the 42-day window");
-    assert!(ms < 200, "no stepping from 1970: {ms} ms");
+    within("no stepping from 1970", w, [100, 680, 280, 4_600]);
 }
 
 #[test]
@@ -95,13 +102,11 @@ fn bug17_hostile_rules_are_bounded() {
     for k in 0..30 { many.push_str(&format!("BEGIN:VEVENT\r\nUID:s{k}\r\nDTSTART:20261201T000000Z\r\nDTEND:20261201T000001Z\r\nRRULE:FREQ=SECONDLY\r\nSUMMARY:s\r\nEND:VEVENT\r\n")); }
     many.push_str("END:VCALENDAR\r\n");
     let (a, b) = window();
-    for (name, text) in [("yearly x every minute", one), ("30 SECONDLY rules", many)] {
+    for (name, text, max) in [("yearly x every minute", one, [100, 6_100, 17_000, 21_000]), ("30 SECONDLY rules", many, [120, 130_000, 43_000, 2_700])] {
         let f = parse(&text).unwrap();
-        let t0 = std::time::Instant::now();
-        let evs = expand(&f, "ics:t", "preset4", a, b);
-        let ms = t0.elapsed().as_millis();
+        let (evs, w) = work::of(|| expand(&f, "ics:t", "preset4", a, b));
         assert!(evs.len() <= MAX_OCCURRENCES, "{name}");
-        assert!(ms < 1500, "{name}: {ms} ms (a hostile feed must not stall the worker)");
+        within(name, w, max);
     }
 }
 
@@ -171,10 +176,8 @@ fn tek2_count_rules_from_long_ago_are_bounded_and_flagged() {
     for k in 0..12 { body.push_str(&format!("BEGIN:VEVENT\r\nUID:c{k}\r\nDTSTART:19000101T000000Z\r\nDTEND:19000101T000001Z\r\nRRULE:FREQ=DAILY;COUNT=2000000000;BYHOUR={};BYMINUTE={};BYSECOND={}\r\nSUMMARY:x\r\nEND:VEVENT\r\n", list(24), list(60), list(60))); }
     let f = parse(&cal(&body)).unwrap();
     let (a, b) = window();
-    let t0 = std::time::Instant::now();
-    let (_, cut, _) = expand_checked(&f, "ics:t", "preset4", a, b);
-    let ms = t0.elapsed().as_millis();
-    assert!(ms < 1500, "{ms} ms for a 7 KB feed");
+    let ((_, cut, _), w) = work::of(|| expand_checked(&f, "ics:t", "preset4", a, b));
+    within("12 COUNT rules from 1900, 7 KB", w, [100, 100, 4_100_000, 1_100]);
     assert!(cut, "a rule cut by the work limit is reported, never silent free time");
 }
 
@@ -199,17 +202,15 @@ fn tek2_rdate_exdate_and_junk_properties_are_fast() {
     let body = format!("BEGIN:VEVENT\r\nUID:r\r\nDTSTART;VALUE=DATE:20261216\r\nRDATE;VALUE=DATE:{rd}\r\nEXDATE:{}\r\nSUMMARY:r\r\nEND:VEVENT\r\n", ex.join(","));
     let f = parse(&cal(&body)).unwrap();
     let (a, b) = window();
-    let t0 = std::time::Instant::now();
-    let _ = expand_checked(&f, "ics:t", "preset4", a, b);
-    assert!(t0.elapsed().as_millis() < 1500, "RDATE x EXDATE: {} ms", t0.elapsed().as_millis());
+    let (_, w) = work::of(|| expand_checked(&f, "ics:t", "preset4", a, b));
+    within("RDATE x EXDATE", w, [21_000, 10_000, 100, 270]);
     let mut junk = String::from("BEGIN:VEVENT\r\nUID:j\r\nDTSTART:20261201T000000Z\r\nDTEND:20261201T003000Z\r\nRRULE:FREQ=HOURLY\r\nSUMMARY:j\r\n");
     for k in 0..150_000 { junk.push_str(&format!("X-J{k}:v\r\n")); }
     junk.push_str("END:VEVENT\r\n");
     let f = parse(&cal(&junk)).unwrap();
-    let t0 = std::time::Instant::now();
-    let (evs, _, _) = expand_checked(&f, "ics:t", "preset4", a, b);
+    let ((evs, _, _), w) = work::of(|| expand_checked(&f, "ics:t", "preset4", a, b));
     assert!(!evs.is_empty());
-    assert!(t0.elapsed().as_millis() < 1500, "junk properties: {} ms", t0.elapsed().as_millis());
+    within("junk properties", w, [100, 6_100, 2_100, 20_000]);
 }
 
 #[test]
@@ -287,19 +288,13 @@ fn l205_rdate_and_exdate_lists_are_capped_while_they_are_read() {
     let list = days.join(",");
     let f = parse(&cal(&format!("BEGIN:VEVENT\r\nUID:r\r\nDTSTART;VALUE=DATE:20261216\r\nRDATE;VALUE=DATE:{list}\r\nEXDATE;VALUE=DATE:{list}\r\nSUMMARY:r\r\nEND:VEVENT\r\n"))).unwrap();
     let e = &f.events[0];
-    // timed against reading one whole list on the same machine (a ratio, not a load-dependent bar)
-    let t = std::time::Instant::now();
-    assert_eq!(prop_dts(e.get("RDATE").unwrap()).into_iter().count(), n as usize);
-    let full = t.elapsed().as_micros();
-    let t0 = std::time::Instant::now();
-    assert_eq!(prop_dts(e.get("RDATE").unwrap()).into_iter().take(MAX_DATES_PER_EVENT + 1).count(), MAX_DATES_PER_EVENT + 1);
-    let one = t0.elapsed().as_micros();
+    // dates read, not time: one list stops at the cap, never all 400,000
+    let (k, w) = work::of(|| prop_dts(e.get("RDATE").unwrap()).take(MAX_DATES_PER_EVENT + 1).count());
+    assert_eq!((k, w.dates), (MAX_DATES_PER_EVENT + 1, MAX_DATES_PER_EVENT + 1), "one list read up to the cap only ({n} dates in it)");
     let (a, b) = window();
-    let t1 = std::time::Instant::now();
-    let (_, cut, _) = expand_checked(&f, "ics:t", "preset4", a, b);
-    let all = t1.elapsed().as_micros();
+    let ((_, cut, _), w) = work::of(|| expand_checked(&f, "ics:t", "preset4", a, b));
     assert!(cut, "a list past the cap is reported");
-    assert!(one * 5 < full && all * 3 < full, "lists read in full: {one} us for one list, {all} us for the event, {full} us for a whole list");
+    within("RDATE and EXDATE of 400,000 dates each", w, [21_000, 100, 100, 270]);
 }
 
 #[test]
@@ -311,16 +306,13 @@ fn l205_a_feed_of_many_busy_series_is_bounded_per_feed() {
     let f = parse(&cal(&body)).unwrap();
     assert!(body.len() < 330_000);
     let (a, b) = window();
-    let t0 = std::time::Instant::now();
-    let (evs, cut, capped) = expand_checked(&f, "ics:t", "preset4", a, b);
-    let ms = t0.elapsed().as_millis();
+    let ((evs, cut, capped), w) = work::of(|| expand_checked(&f, "ics:t", "preset4", a, b));
     // a busy feed, not a too complex one: known up to the first series skipped (in the days
     // read ahead of the window here, so no day of it reads as free)
     assert!(!cut && capped.is_some_and(|t| t < a), "more occurrences than the feed budget: cut {cut}, capped {capped:?}");
     assert!(evs.len() <= MAX_OCCURRENCES);
-    // 120 ms alone on the ARM64 dev PC, up to 420 ms beside the other tests on a busy PC: the bar
-    // sits above that noise and far under the 10 s it guards against
-    assert!(ms < 1500, "{ms} ms for a 300 KB feed");
+    // unbounded, it was 2 million conversions (10 s, 400 MB)
+    within("2,000 hourly series, 300 KB", w, [8_000, 150_000, 66_000, 190_000]);
 }
 
 #[test]
@@ -332,16 +324,15 @@ fn l205_occurrences_next_to_the_window_count_in_the_feed_budget() {
     let ds = d.format("%Y%m%dT%H%M%S");
     let rd: Vec<String> = (0..1000).map(|k| (d + chrono::Duration::minutes(k)).format("%Y%m%dT%H%M%S").to_string()).collect();
     let rd = rd.join(",");
-    for rule in ["RRULE:FREQ=MINUTELY;COUNT=1000".to_string(), format!("RDATE;TZID=Europe/Paris:{rd}")] {
+    for (rule, max) in [("RRULE:FREQ=MINUTELY;COUNT=1000".to_string(), [8_000, 150_000, 62_000, 170_000]), (format!("RDATE;TZID=Europe/Paris:{rd}"), [44_000, 130_000, 100, 25_000])] {
         let n = if rule.starts_with("RDATE") { 300 } else { 2000 };
         let mut body = String::new();
         for k in 0..n { body.push_str(&format!("BEGIN:VEVENT\r\nUID:m{k}\r\nDTSTART;TZID=Europe/Paris:{ds}\r\nDTEND;TZID=Europe/Paris:{ds}\r\n{rule}\r\nSUMMARY:x\r\nEND:VEVENT\r\n")); }
         let f = parse(&cal(&body)).unwrap();
-        let t0 = std::time::Instant::now();
-        let (_, cut, capped) = expand_checked(&f, "ics:t", "preset4", a, b);
-        let ms = t0.elapsed().as_millis();
-        // about 140 ms alone on ARM64; the bar of the other hostile-feed tests (a loaded PC)
-        assert!(!cut && capped.is_some_and(|t| t <= a) && ms < 1500, "{} KB with {}: {ms} ms, cut {cut}, capped {capped:?}", body.len() / 1024, &rule[..5]);
+        let ((_, cut, capped), w) = work::of(|| expand_checked(&f, "ics:t", "preset4", a, b));
+        // a1fb402: the RDATE lists of the series skipped past the budget were read (2.4x the time)
+        within(&rule[..5], w, max);
+        assert!(!cut && capped.is_some_and(|t| t <= a), "{} KB with {}: cut {cut}, capped {capped:?}", body.len() / 1024, &rule[..5]);
     }
 }
 
@@ -442,15 +433,11 @@ fn last_many_weekly_series_past_the_budget_are_busy_not_too_complex() {
     body.push_str("BEGIN:VEVENT\r\nUID:plain\r\nDTSTART:20261209T050000Z\r\nDTEND:20261209T053000Z\r\nSUMMARY:plain\r\nEND:VEVENT\r\n");
     let f = parse(&cal(&body)).unwrap();
     let (a, b) = window();
-    let t0 = std::time::Instant::now();
-    let (evs, cut, capped) = expand_checked(&f, "ics:t", "preset4", a, b);
-    let ms = t0.elapsed().as_millis();
+    let ((evs, cut, capped), w) = work::of(|| expand_checked(&f, "ics:t", "preset4", a, b));
     assert!(!cut, "size only: reported like the 1,000 cap");
     assert!(capped.is_some(), "the feed says where it stops being known");
     assert!(evs.iter().any(|e| e.title == "plain"));
-    // 235 ms alone on ARM64, 277 ms under x64 emulation, over 600 ms beside the other tests on
-    // a fully loaded PC: the bar sits above that and far under the 10 s of an unbounded read
-    assert!(ms < 2000, "{ms} ms");
+    within("3,000 weekly series", w, [13_000, 140_000, 54_000, 420_000]);
 }
 
 #[test]
@@ -517,11 +504,9 @@ fn polish_series_emptied_by_exdate_stay_bounded() {
     for k in 0..2000 { body.push_str(&format!("BEGIN:VEVENT\r\nUID:e{k}\r\nDTSTART;TZID=Europe/Paris:{ds}\r\nDTEND;TZID=Europe/Paris:{ds}\r\nRRULE:FREQ=MINUTELY;COUNT=1000\r\nEXDATE;VALUE=DATE:{ex}\r\nSUMMARY:e\r\nEND:VEVENT\r\n")); }
     body.push_str("BEGIN:VEVENT\r\nUID:plain\r\nDTSTART:20261222T090000Z\r\nDTEND:20261222T100000Z\r\nSUMMARY:plain\r\nEND:VEVENT\r\n");
     let f = parse(&cal(&body)).unwrap();
-    let t0 = std::time::Instant::now();
-    let (evs, _, _) = expand_checked(&f, "ics:t", "preset4", a, b);
-    let ms = t0.elapsed().as_millis();
+    let ((evs, _, _), w) = work::of(|| expand_checked(&f, "ics:t", "preset4", a, b));
     assert!(evs.iter().any(|e| e.title == "plain"));
-    assert!(ms < 1500, "{} KB: {ms} ms", body.len() / 1024);
+    within("2,000 series emptied by a date EXDATE", w, [16_000, 8_100, 2_100_000, 220_000]);
 }
 
 /// A feed past the budget is known up to a time: every meeting it leaves out (each event read
@@ -586,16 +571,12 @@ fn polish_starts_removed_after_their_time_zone_conversion_stay_bounded() {
     for k in 0..1000 { repeated.push_str(&format!("BEGIN:VEVENT\r\nUID:h{k}\r\nDTSTART;TZID=Europe/Paris:20261209T090000\r\nDTEND;TZID=Europe/Paris:20261209T093000\r\nRRULE:FREQ=DAILY;COUNT=1000;BYHOUR=9,9,9,9,9,9,9,9,9,9;BYMINUTE=0,0,0,0,0,0,0,0,0,0;BYSECOND=0,0,0,0,0,0,0,0,0,0\r\nEXDATE;TZID=Europe/Paris:20261201T000000\r\nSUMMARY:h\r\nEND:VEVENT\r\n")); }
     let plain = "BEGIN:VEVENT\r\nUID:plain\r\nDTSTART:20261222T090000Z\r\nDTEND:20261222T100000Z\r\nSUMMARY:plain\r\nEND:VEVENT\r\n";
     let (a, b) = window();
-    for (tag, body) in [("shared UID", shared), ("repeated time", repeated)] {
+    for (tag, body, max) in [("shared UID", shared, [13_000, 120_000, 2_100_000, 320_000]), ("repeated time", repeated, [6_100, 110_000, 2_700_000, 110_000])] {
         let f = parse(&cal(&(body.clone() + plain))).unwrap();
-        let t0 = std::time::Instant::now();
-        let (evs, _, _) = expand_checked(&f, "ics:t", "preset4", a, b);
-        let ms = t0.elapsed().as_millis();
+        let ((evs, _, _), w) = work::of(|| expand_checked(&f, "ics:t", "preset4", a, b));
         assert!(evs.iter().any(|e| e.title == "plain"), "{tag}: a plain meeting is still read");
-        // d8b50c0: 4.9 s alone on the ARM64 dev PC. Bounded: 220 ms alone (470 ms under x64
-        // emulation), up to 870 ms beside the other tests (1.3 s under x64): the bar sits above
-        // that and under the unbounded read
-        assert!(ms < 3000, "{tag}, {} KB: {ms} ms", body.len() / 1024);
+        // d8b50c0 (unbounded): 4.9 s alone on the ARM64 dev PC
+        within(tag, w, max);
     }
 }
 
@@ -663,12 +644,9 @@ fn polish_series_that_end_near_the_window_stay_bounded() {
     body.push_str("BEGIN:VEVENT\r\nUID:plain\r\nDTSTART:20261222T090000Z\r\nDTEND:20261222T100000Z\r\nSUMMARY:plain\r\nEND:VEVENT\r\n");
     let f = parse(&cal(&body)).unwrap();
     let (a, b) = window();
-    let t0 = std::time::Instant::now();
-    let (evs, cut, _) = expand_checked(&f, "ics:t", "preset4", a, b);
-    let ms = t0.elapsed().as_millis();
+    let ((evs, cut, _), w) = work::of(|| expand_checked(&f, "ics:t", "preset4", a, b));
     assert!(cut, "past the conversion budget the feed is reported, never free time");
     assert!(evs.iter().any(|e| e.title == "plain"));
-    // 4.1 s alone on d6f443b (ARM64 dev PC). Bounded: 190 ms alone (380 ms under x64
-    // emulation), up to 940 ms beside the other tests (1.2 s under x64): the bar of the others
-    assert!(ms < 3000, "{} KB: {ms} ms", body.len() / 1024);
+    // d6f443b (each start next to UNTIL converted outside the budget): 4.1 s alone on ARM64
+    within("2,000 minutely series ending by UNTIL", w, [17_000, 120_000, 110_000, 220_000]);
 }

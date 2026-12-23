@@ -31,8 +31,8 @@ const KEPT: [&str; 20] = ["ATTENDEE", "CATEGORIES", "DESCRIPTION", "DTEND", "DTS
 const MAX_PROPS: usize = 2000;
 const MAX_ATTENDEE_PROPS: usize = 1000;
 impl VEvent {
-    fn get(&self, n: &str) -> Option<&Prop> { self.props.iter().find(|p| p.name == n) }
-    fn all<'a>(&'a self, n: &'a str) -> impl Iterator<Item = &'a Prop> + 'a { self.props.iter().filter(move |p| p.name == n) }
+    fn get(&self, n: &str) -> Option<&Prop> { #[cfg(test)] work::add(|w| w.props += self.props.len()); self.props.iter().find(|p| p.name == n) }
+    fn all<'a>(&'a self, n: &'a str) -> impl Iterator<Item = &'a Prop> + 'a { #[cfg(test)] work::add(|w| w.props += self.props.len()); self.props.iter().filter(move |p| p.name == n) }
     fn text(&self, n: &str) -> Option<String> { self.get(n).map(|p| unescape(&p.value)) }
 }
 
@@ -182,7 +182,7 @@ fn parse_date(s: &str) -> Option<NaiveDate> { NaiveDate::parse_from_str(s.get(..
 /// A TZID longer than this names no zone (IANA and Windows names are far shorter): it reads as
 /// local time, like any unknown TZID, and is not copied into every date of a series
 const MAX_TZID: usize = 128;
-fn parse_dt_str(v: &str, tz: Option<&str>, date_only: bool) -> Option<Dt> {
+fn parse_dt_str(v: &str, tz: Option<&str>, date_only: bool) -> Option<Dt> { #[cfg(test)] work::add(|w| w.dates += 1);
     let v = v.trim();
     let tz = tz.filter(|t| t.len() <= MAX_TZID);
     if date_only || (v.len() == 8 && !v.contains('T')) { return parse_date(v).map(Dt::Date); }
@@ -212,7 +212,7 @@ impl Dt {
 #[derive(Clone, Debug, PartialEq)]
 enum Zone { Utc, Local, Tz(String) }
 impl Zone {
-    fn ts(&self, w: NaiveDateTime) -> i64 {
+    fn ts(&self, w: NaiveDateTime) -> i64 { #[cfg(test)] work::add(|k| k.conversions += 1);
         match self { Zone::Utc => w.and_utc().timestamp(), Zone::Local => crate::tz::local_to_utc(w), Zone::Tz(t) => crate::tz::to_utc(Some(t), w) }
     }
 }
@@ -484,7 +484,7 @@ fn expand_rule(r: &Rule, start: &Dt, lo_wall: NaiveDateTime, hi_ts: i64, keep: u
         let set = period_set(r, &s0, p, cut);
         let n = set.len().max(1);
         *budget = budget.saturating_sub(n);
-        spent += n;
+        spent += n; #[cfg(test)] work::add(|w| w.candidates += n);
         if set.is_empty() { empty_run += 1; if empty_run > 5000 { break; } } else { empty_run = 0; }
         for t in set {
             if t < s0 { continue; }
@@ -978,3 +978,28 @@ pub fn fallback_name(host: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// What a feed costs, counted by `cargo test` only (no other build has it): dates read, time zone
+/// conversions, rule candidates and properties scanned. The hostile-feed tests bound this work
+/// instead of milliseconds, so a busy PC or x64 emulation never turns them red, while a change that
+/// makes a feed read twice as much is red on every PC. FCR_WALL_CLOCK=1 (prove_all.sh --full, on
+/// the shipped codegen) also checks the user-facing promise: no feed stalls the worker 10 s.
+/// The counting calls sit at the end of existing lines, so no line of the shipped code moves
+/// (panic locations, and with them the exe bytes, stay the same).
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Work { pub dates: usize, pub conversions: usize, pub candidates: usize, pub props: usize }
+    thread_local! { static W: Cell<Work> = Cell::new(Work::default()) }
+    pub fn add(f: impl FnOnce(&mut Work)) { W.with(|c| { let mut w = c.get(); f(&mut w); c.set(w); }) }
+    /// runs `f` and returns what it did with the work it cost on this thread (tests run one per thread)
+    pub fn of<R>(f: impl FnOnce() -> R) -> (R, Work) {
+        W.with(|c| c.set(Work::default()));
+        let t0 = std::time::Instant::now();
+        let r = f();
+        let s = t0.elapsed().as_secs_f64();
+        if std::env::var_os("FCR_WALL_CLOCK").is_some() { assert!(s < 10.0, "{s:.1} s: a feed must never stall the worker 10 s"); }
+        (r, W.with(|c| c.get()))
+    }
+}

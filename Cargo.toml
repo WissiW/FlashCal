@@ -1,6 +1,6 @@
 [package]
 name = "flashcal-rs"
-version = "2.0.6"
+version = "2.0.7"
 edition = "2024"
 rust-version = "1.85"
 repository = "https://github.com/WissiW/FlashCal"
@@ -72,3 +72,13 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Edit loop only (scripts/fast_test.sh): the release settings without the size work. About 10 s
+# from a one-line edit to the test results of both architectures, instead of about 50 s per
+# architecture with fat LTO. Never shipped, never benchmarked.
+[profile.fastest]
+inherits = "release"
+opt-level = 1
+lto = "off"
+codegen-units = 16
+incremental = true

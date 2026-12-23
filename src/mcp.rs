@@ -508,6 +508,8 @@ pub fn rsvp(m: &mut Mcp, event_id: &str, verb: &str) -> Result<(), String> {
 
 /// Create and AddIcs carry the session of the form that asked; the answer names it back
 pub enum Cmd { Sync(bool), FindLink(String), Rsvp(String, String), Create(String, Value, String, u64), Settings(Box<Settings>), AddIcs(String, String, String, u64), CheckUpdate,
+    /// the flyout opened: start Work IQ if it is closed, no request (2.0.7)
+    Warm,
     /// stop; the sender (if any) is told once the cache is saved
     Quit(Option<Sender<()>>) }
 /// a validated feed, its events, its calendar and the local dates it is known for (None: a
@@ -573,7 +575,9 @@ pub fn apply_settings(st: &mut Settings, mut s: Settings, pending: &mut Vec<Stri
 
 /// The flyout is on screen (set by the UI thread): the Work IQ child stays warm for clicks
 pub static UI_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// After an RSVP or a new event, the child stays warm this long (a second click, the quick sync)
+/// After an RSVP or a new event, the child stays warm at least this long (a second click, the
+/// quick sync). The worker checks it when no command came for a minute, so a hidden flyout's
+/// child closes 90 to 120 s after the write, about 2 minutes.
 pub const WARM_AFTER_WRITE: StdDuration = StdDuration::from_secs(90);
 /// Keep the Work IQ child between commands? Only while the user can act: the flyout on screen,
 /// or a write just done. Hidden, it closes after each sync (the next sync pays its start, unseen):
@@ -581,6 +585,9 @@ pub const WARM_AFTER_WRITE: StdDuration = StdDuration::from_secs(90);
 pub fn keep_child(visible: bool, warm_until: Option<Instant>, now: Instant) -> bool {
     visible || warm_until.map(|t| now < t).unwrap_or(false)
 }
+/// 2.0.7: a warm-up asked when the flyout opened starts the child only if none runs and the
+/// flyout is still on screen when the worker gets to it
+pub fn warm_wanted(has_client: bool, visible: bool) -> bool { !has_client && visible }
 
 /// Background worker owning the MCP child. Results go to `out` and the UI is woken by `wake`.
 pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>>, wake: impl Fn() + Send + 'static) -> Sender<Cmd> {
@@ -780,6 +787,11 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     out.lock().unwrap().push(Msg::Created(r.map(Box::new), session));
                     wake();
                 }
+                Cmd::Warm => {
+                    if warm_wanted(client.is_some(), visible()) {
+                        match ensure(&mut client) { Ok(()) => log("[mcp] workiq started for the open flyout"), Err(e) => log(&format!("[mcp] warm-up: {e}")) }
+                    }
+                }
                 Cmd::Rsvp(id, verb) => {
                     warm_until = Some(Instant::now() + WARM_AFTER_WRITE);
                     let r = ensure(&mut client).and_then(|_| rsvp(client.as_mut().unwrap(), &id, &verb));
@@ -795,6 +807,54 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    /// 2.0.7 probe, not a check: click-to-answer times with the Work IQ child closed, warmed
+    /// by an open just before, and running. FLASHCAL_WORKIQ_PATH names the Work IQ to start (a
+    /// fake one that speaks the same protocol gives repeatable times). Run alone:
+    /// cargo test --features proof r207_probe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn r207_probe_click_to_answer() {
+        use std::sync::{Arc, Mutex};
+        let out: Arc<Mutex<Vec<Msg>>> = Arc::new(Mutex::new(vec![]));
+        let answered = |t0: Instant| -> u128 {
+            loop {
+                if out.lock().unwrap().drain(..).any(|m| matches!(m, Msg::RsvpDone(..))) { return t0.elapsed().as_millis(); }
+                assert!(t0.elapsed() < StdDuration::from_secs(90), "no answer");
+                std::thread::sleep(StdDuration::from_millis(5));
+            }
+        };
+        let click = |tx: &Sender<Cmd>| { let t0 = Instant::now(); tx.send(Cmd::Rsvp("probe".into(), "accept".into())).unwrap(); t0 };
+        UI_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (mut closed, mut running, mut open3, mut open1, mut open0) = (vec![], vec![], vec![], vec![], vec![]);
+        for _ in 0..5 {
+            let tx = spawn_worker(Settings::default(), Cache::default(), out.clone(), || {});
+            closed.push(answered(click(&tx)));
+            running.push(answered(click(&tx)));
+            let tx = spawn_worker(Settings::default(), Cache::default(), out.clone(), || {});
+            tx.send(Cmd::Warm).unwrap();
+            std::thread::sleep(StdDuration::from_secs(3));
+            open3.push(answered(click(&tx)));
+            let tx = spawn_worker(Settings::default(), Cache::default(), out.clone(), || {});
+            tx.send(Cmd::Warm).unwrap();
+            std::thread::sleep(StdDuration::from_secs(1));
+            open1.push(answered(click(&tx)));
+            let tx = spawn_worker(Settings::default(), Cache::default(), out.clone(), || {});
+            tx.send(Cmd::Warm).unwrap();
+            open0.push(answered(click(&tx)));
+        }
+        let med = |v: &mut Vec<u128>| { v.sort(); v[v.len() / 2] };
+        eprintln!("click to answer, median of 5 (ms): child closed (2.0.6 after reopening) {}, child running {}, opened 3 s before the click (2.0.7) {}, 1 s before {}, clicked at once after opening {}",
+            med(&mut closed), med(&mut running), med(&mut open3), med(&mut open1), med(&mut open0));
+    }
+
+    #[test]
+    fn r207_a_warm_up_starts_workiq_only_when_closed_and_on_screen() {
+        assert!(warm_wanted(false, true), "closed, flyout open: start it now");
+        assert!(!warm_wanted(true, true), "already running: nothing to do");
+        assert!(!warm_wanted(false, false), "hidden again before the worker got to it: stay closed");
+    }
 
     #[test]
     fn workiq_stays_warm_only_while_the_user_can_act() {

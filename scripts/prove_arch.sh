@@ -4,8 +4,10 @@
 #   unit tests (native or emulated x64), real Work IQ sync, self-test, crash recovery, v1.3 parity
 #   (frozen layout and ICS goldens), layered = one-pass pixels, snapshots, benches (5 runs).
 # Default run: every functional check, a 2-round self-test (1 round for x64 under emulation, whose
-# memory checks are not judged). --full (or FCR_PROOF_FULL=1) adds the 40-round ARM64 soak (memory
-# drift) and the benches: before a release, and whenever the render path changed (prove_all.sh).
+# memory checks are not judged), unit tests and goldens on the fast profile. --full (or
+# FCR_PROOF_FULL=1) adds the 40-round ARM64 soak (memory drift) and the benches, and runs the unit
+# tests on the shipped codegen with the 10 s wall-clock guard of the hostile ICS feeds: before a
+# release, and whenever the render path changed (prove_all.sh).
 # usage: scripts/prove_arch.sh arm64|x64 [--full]        (results in docs/metrics/<arch>/)
 # Set FCR_PROOF_INJECT_FAIL=layered to verify a failing pixel check survives tee and fails the run.
 set -u
@@ -30,9 +32,14 @@ REAL13="$LOCALAPPDATA\\FlashCal"; REAL2="$LOCALAPPDATA\\FlashCal-Rust"
 cp "$REAL13/settings.json" "$REAL13/cache.json" "$S/Local/FlashCal/" || exit 1
 cp "$REAL2/settings.json" "$S/Local/FlashCal-Rust/" 2>/dev/null || true
 [ -f "$REAL2/backdrop.png" ] && cp "$REAL2/backdrop.png" "$S/Local/FlashCal-Rust/"
+# unit tests and goldens: the fast profile in a default run (the build scripts/fast_test.sh left
+# in target/fast/<arch>), the shipped codegen (opt-level z, fat LTO) in a full run, which also
+# times every hostile ICS feed against the 10 s promise (FCR_WALL_CLOCK, src/ics.rs `work`)
+if [ "$FULL" = 1 ]; then TEST=(cargo test --release $TGT --features proof); export FCR_WALL_CLOCK=1
+else TEST=(env CARGO_TARGET_DIR=target/fast/$ARCH cargo test --profile fastest $TGT --features proof); fi
 # the exe under test is a copy (cargo cannot overwrite a running exe, and nothing locks target/)
 T0=$SECONDS
-if ! cargo build --release $TGT --features proof > "$S/build.log" 2>&1 || ! cargo test --release $TGT --features proof --no-run >> "$S/build.log" 2>&1; then
+if ! cargo build --release $TGT --features proof > "$S/build.log" 2>&1 || ! "${TEST[@]}" --no-run >> "$S/build.log" 2>&1; then
   grep -i error "$S/build.log" >&2 || tail -20 "$S/build.log" >&2
   exit 1
 fi
@@ -46,7 +53,7 @@ py() { python -c "$1" || fail=1; }
 
 step "unit tests ($ARCH)"
 rm -f "$M/unit-tests.txt" || exit 1
-cargo test --release $TGT --features proof 2>&1 | grep -E "test result|FAILED|panicked" | tee "$M/unit-tests.txt" || fail=1
+"${TEST[@]}" 2>&1 | grep -E "test result|FAILED|panicked" | tee "$M/unit-tests.txt" || fail=1
 if ! grep -q "test result: ok" "$M/unit-tests.txt" || grep -q FAILED "$M/unit-tests.txt"; then fail=1; fi
 
 step "real Work IQ sync (fast 8 days, then full 42 days)"
@@ -70,7 +77,7 @@ py "import json; d=json.load(open('$M/recovery.json')); print(d); assert d.get('
 
 step "v1.3 parity, frozen (layout and ICS goldens, tests/golden/)"
 rm -f "$M/golden.txt" || exit 1
-FCR_GOLDEN_STRICT=1 cargo test --release $TGT --features proof golden -- --nocapture --test-threads=1 2>&1 | grep -E "golden (ICS|layout)|test result|FAILED|panicked" | tee "$M/golden.txt" || fail=1
+FCR_GOLDEN_STRICT=1 "${TEST[@]}" golden -- --nocapture --test-threads=1 2>&1 | grep -E "golden (ICS|layout)|test result|FAILED|panicked" | tee "$M/golden.txt" || fail=1
 grep -q "test result: ok. 2 passed" "$M/golden.txt" || fail=1
 [ "$(grep -c "differences 0" "$M/golden.txt")" -eq 6 ] || fail=1
 

@@ -11,6 +11,8 @@ if [ -n "${RUST_ENV:-}" ]; then source "$RUST_ENV"; fi
 # no build-machine folder in the panic paths of the exe (checked after packaging)
 source scripts/release_flags.sh
 VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+# no zip of an older tree is left behind when a build below fails
+rm -f dist/FlashCal-win-arm64.zip dist/FlashCal-win-x64.zip
 cargo build --release --target aarch64-pc-windows-gnullvm
 cargo build --release --target x86_64-pc-windows-gnullvm
 mkdir -p dist packaging/scoop

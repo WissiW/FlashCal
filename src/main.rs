@@ -227,6 +227,17 @@ fn apply_overrides(app: &mut App, o: &Opts) {
     }
     app.slots_open = o.slots;
     if std::env::var("FCR_SNAP_PENDING").is_ok() { app.link_pending = app.detail.map(|i| app.cache.events[i].id.clone()); }
+    // 2.0.7 answer ring: FCR_SNAP_RSVP=accept|tentativelyAccept|decline draws the detail sheet's
+    // meeting waiting for that answer (ring shown); FCR_SNAP_REDUCED=1 as with animations off
+    #[cfg(feature = "proof")]
+    {
+        if let (Ok(v), Some(i)) = (std::env::var("FCR_SNAP_RSVP"), app.detail) {
+            let verb = ["accept", "tentativelyAccept", "decline"].into_iter().find(|x| *x == v).unwrap_or("accept");
+            let k = app.ek(i);
+            app.rsvp_begin(k, verb, Instant::now() - std::time::Duration::from_secs(1));
+        }
+        app.reduce_motion = std::env::var("FCR_SNAP_REDUCED").is_ok();
+    }
     match o.pop.as_deref() {
         Some("calendars") => app.pop = ui::Pop::Calendars,
         Some("settings") => app.pop = ui::Pop::Settings,
@@ -627,6 +638,7 @@ fn show(w: &mut Win, app: &mut App, activate: bool, offscreen: bool) {
     // or a date change come back on today at the current hour; a quick click-away and back keeps
     // everything.
     let hidden = w.hidden_wall.take();
+    if !offscreen { app.reduce_motion = !client_area_animation(); }
     if offscreen { app.initial_scroll(); }
     else if fresh_on_show(w.visible, hidden, Local::now()) { app.reopen_fresh(); }
     w.last_frame = Instant::now();
@@ -638,6 +650,23 @@ fn show(w: &mut Win, app: &mut App, activate: bool, offscreen: bool) {
     w.visible = true;
     mcp::UI_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
+/// Windows' "Animation effects" setting (Settings > Accessibility > Visual effects); on when unknown
+fn client_area_animation() -> bool {
+    let mut on = windows::core::BOOL(1);
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut windows::core::BOOL as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok();
+    !ok || on.as_bool()
+}
+/// 2.0.7: the timer that turns the answer ring, in ms (None: stopped). It runs only while an
+/// answer is on its way and the flyout is on screen; with Windows animations off, one slow tick
+/// is enough to show the static mark.
+fn spin_timer_ms(pending: bool, visible: bool, reduce_motion: bool) -> Option<u32> {
+    if !pending || !visible { None } else if reduce_motion { Some(250) } else { Some(SPIN_TICK_MS) }
+}
+/// about 30 frames a second: a calm turn at a fraction of the CPU of a frame per refresh
+const SPIN_TICK_MS: u32 = 33;
+/// 2.0.7: the flyout just came on screen: start Work IQ now (no request), so a click a second
+/// later does not wait for it. Never for offscreen runs, never without Work IQ (ICS only).
+fn warm_on_show(was_visible: bool, visible: bool, offscreen: bool, has_workiq: bool) -> bool { !was_visible && visible && !offscreen && has_workiq }
 /// A launch that lands right after a click-away hide is the same click (no bounce)
 fn show_is_bounce(w: &Win, from_click: bool) -> bool { !w.visible && from_click && w.deact_hide.map(|t| t.elapsed().as_millis() < 600).unwrap_or(false) }
 
@@ -806,6 +835,9 @@ fn main() {
         if !hk_ok { let m = app.tr.s.shortcut_conflict; app.toast(m); }
         model::log(&format!("[ui] first frame {:.0}ms after process start (data {:.0}ms, gfx {:.0}ms)", since_process_start_ms(), t_data, t_gfx));
         let mut down: Option<Option<Act>> = None;
+        // 2.0.7: the last loop's visibility (warm-up on show) and the ring timer's state
+        let mut was_visible = win.visible;
+        let mut spin_on: Option<u32> = None;
         let mut notified: std::collections::HashSet<String> = std::collections::HashSet::new();
         // v1.3 start: the AUMID key and the start-with-Windows entry follow the settings. The
         // sandboxed packaging test does it too (its registry writes are redirected)
@@ -976,6 +1008,8 @@ fn main() {
                         // a lost wake: the answers waiting in the inbox are read anyway
                         if id == 4 && !inbox.lock().unwrap().is_empty() { push(Ev::Sync); }
                         if id == 4 && app.busy_watchdog(Instant::now()) { let m = app.tr.x.workiq_failed; app.toast(m); }
+                        // an answer with no reply in 30 s: its buttons come back with the error
+                        if id == 4 && app.rsvp_watchdog(Instant::now()) { let m = app.tr.x.workiq_failed; app.toast(m); model::log("[ui] an answer got no reply in 30 s: its buttons are free again"); }
                         if id == 4 && !tray_ok { nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; tray_ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool(); if tray_ok { model::log("[ui] tray icon added"); } }
                         if id == 4 && !win.visible && win.gpu.is_some() && win.hidden_at.elapsed().as_secs() >= RELEASE_AFTER_S { win.release_gpu(); model::log("[ui] hidden 60 s: graphics released"); }
                         if id == 2 { request_sync(&mut app, &worker, mcp::Trigger::Timer, &mut queued); }
@@ -1078,6 +1112,16 @@ fn main() {
             }
             CAPTURING.with(|c| c.set(app.capturing_hotkey));
             if app.search_focus { SetTimer(Some(hwnd), 3, 530, None); }
+            // the flyout just opened: Work IQ starts now, so an answer clicked a moment later
+            // does not wait for it (it still closes once hidden, mcp::keep_child)
+            if warm_on_show(was_visible, win.visible, offscreen, app.has_workiq) { let _ = worker.send(mcp::Cmd::Warm); }
+            was_visible = win.visible;
+            // the answer ring turns only while an answer is awaited on screen (timer 7)
+            let spin = spin_timer_ms(!app.rsvp_pending.is_empty(), win.visible, app.reduce_motion);
+            if spin != spin_on {
+                match spin { Some(ms) => { SetTimer(Some(hwnd), 7, ms, None); } None => { let _ = KillTimer(Some(hwnd), 7); } }
+                spin_on = spin;
+            }
             if win.visible && (win.dirty || win.animating) { render(&mut win, &mut app); }
             else if QUEUE.with(|q| q.borrow().is_empty()) { let _ = WaitMessage(); }
         }
@@ -1335,8 +1379,11 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
         }
         Act::Rsvp(k, verb) => {
             let Some(i) = app.find_exact(&k).filter(|&i| ui::can_rsvp(&app.cache.events[i])) else { return };
+            // one answer at a time per meeting: a double click or another of its buttons does nothing
+            if app.rsvp_waiting(&k.0).is_some() { return; }
             let id = app.cache.events[i].id.clone();
             if worker.send(mcp::Cmd::Rsvp(id, verb.to_string())).is_err() { let m = app.tr.x.workiq_failed; app.toast(m); }
+            else { app.rsvp_begin(k, verb, Instant::now()); }
         }
         Act::WorkStart => { app.st.workday_start_hour = if app.st.workday_start_hour >= 10 { 7 } else { app.st.workday_start_hour + 1 }; }
         Act::WorkEnd => { app.st.workday_end_hour = if app.st.workday_end_hour >= 20 { 16 } else { app.st.workday_end_hour + 1 }; }
@@ -1408,6 +1455,7 @@ fn on_created(app: &mut App, r: Result<Box<model::Event>, String>, session: u64)
 /// The answer to an RSVP: the meeting shows the answer at once, and one fast sync brings what
 /// Outlook changed with it (queued behind a sync that is running)
 fn on_rsvp_done(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>, queued: &mut Option<bool>, id: &str, verb: &str, r: Result<(), String>) {
+    app.rsvp_end(id);
     if r.is_ok() {
         if let Some(e) = app.cache.events.iter_mut().find(|e| e.id == id) {
             e.response_status = Some(match verb { "accept" => "accepted", "decline" => "declined", _ => "tentativelyAccepted" }.into());
@@ -2412,6 +2460,21 @@ mod fixes_205_list {
     use super::fixes_205::{app205, hits_of};
 
     #[test]
+    fn r207_the_exe_version_info_is_the_crate_version() {
+        // 2.0.7's first build still said 2.0.6 in File Explorer and Task Manager: the version
+        // info lives in assets/app.rc, which the version bump missed
+        let rc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/app.rc")).unwrap();
+        let v = env!("CARGO_PKG_VERSION");
+        let commas = format!("{},0", v.replace('.', ","));
+        for want in [format!("FILEVERSION {commas}"), format!("PRODUCTVERSION {commas}"), format!("\"FileVersion\", \"{v}\""), format!("\"ProductVersion\", \"{v}\"")] {
+            assert!(rc.contains(&want), "assets/app.rc lacks {want}");
+        }
+        // and the manifest's assembly version
+        let mf = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/app.manifest")).unwrap();
+        assert!(mf.contains(&format!("name=\"FlashCal.Native\" version=\"{v}.0\"")), "assets/app.manifest lacks version {v}.0");
+    }
+
+    #[test]
     fn l205_every_changelog_version_links_to_its_release() {
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/CHANGELOG.md")).unwrap().replace('\r', "");
         let heads: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("## [")).filter_map(|l| l.split(']').next()).collect();
@@ -2419,6 +2482,11 @@ mod fixes_205_list {
         for v in heads {
             let link = if v == "Unreleased" { "https://github.com/WissiW/FlashCal/compare/".to_string() } else { format!("https://github.com/WissiW/FlashCal/releases/tag/{v}") };
             assert!(text.lines().any(|l| l.starts_with(&format!("[{v}]: {link}"))), "[{v}] has no link to {link}");
+        }
+        // and the other way: every released version keeps its heading (a 2.0.7 edit dropped 2.0.6's)
+        for l in text.lines().filter_map(|l| l.strip_prefix("[v")) {
+            let v = l.split(']').next().unwrap_or("");
+            assert!(text.lines().any(|h| h.starts_with(&format!("## [v{v}]"))), "[v{v}] has a link but no heading");
         }
     }
 
@@ -2901,5 +2969,136 @@ mod fixes_polish {
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod rsvp_207 {
+    use super::*;
+    use super::fixes_205::{app205, hits_of};
+    use std::time::Duration as D;
+
+    fn invited() -> (App, Win, std::sync::mpsc::Sender<mcp::Cmd>, std::sync::mpsc::Receiver<mcp::Cmd>) {
+        let mut app = app205(&[("A", "2026-12-16T10:00:00Z"), ("B", "2026-12-16T10:00:00Z")]);
+        for e in app.cache.events.iter_mut() { e.response_status = Some("notResponded".into()); }
+        let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        (app, Win::new(HWND::default(), 96, false), tx, rx)
+    }
+    fn rsvps(rx: &std::sync::mpsc::Receiver<mcp::Cmd>) -> Vec<(String, String)> {
+        rx.try_iter().filter_map(|c| match c { mcp::Cmd::Rsvp(id, v) => Some((id, v)), _ => None }).collect()
+    }
+
+    #[test]
+    fn r207_a_click_marks_its_meeting_and_a_second_click_sends_nothing() {
+        let (mut app, mut win, tx, rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert_eq!(rsvps(&rx), [("A".to_string(), "accept".to_string())]);
+        assert_eq!(app.rsvp_waiting("A").map(|p| p.verb), Some("accept"), "the meeting waits for its answer");
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert!(rsvps(&rx).is_empty(), "a double click sends nothing more");
+        handle(Act::Rsvp(app.ek(0), "decline"), &mut app, &mut win, &tx);
+        assert!(rsvps(&rx).is_empty(), "the other buttons of that meeting ignore clicks");
+        assert_eq!(app.rsvp_waiting("A").map(|p| p.verb), Some("accept"));
+        handle(Act::Rsvp(app.ek(1), "decline"), &mut app, &mut win, &tx);
+        assert_eq!(rsvps(&rx), [("B".to_string(), "decline".to_string())], "another meeting can be answered");
+    }
+
+    #[test]
+    fn r207_the_ring_shows_only_after_250_ms() {
+        let (mut app, ..) = invited();
+        let t0 = Instant::now();
+        let k = app.ek(0);
+        app.rsvp_begin(k, "tentativelyAccept", t0);
+        assert_eq!(app.rsvp_ring("A", t0 + D::from_millis(100)), None, "a quick answer never flickers");
+        assert_eq!(app.rsvp_ring("A", t0 + D::from_millis(300)), Some("tentativelyAccept"));
+        assert_eq!(app.rsvp_ring("B", t0 + D::from_millis(300)), None, "only on its own meeting");
+    }
+
+    #[test]
+    fn r207_success_clears_it_updates_the_badge_and_toasts() {
+        let (mut app, mut win, tx, _rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert!(app.rsvp_waiting("A").is_some());
+        let mut queued = None;
+        on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", Ok(()));
+        assert!(app.rsvp_waiting("A").is_none(), "the ring stops");
+        assert_eq!(app.cache.events[0].response_status.as_deref(), Some("accepted"));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.rsvp_sent));
+    }
+
+    #[test]
+    fn r207_failure_frees_the_buttons_with_the_error() {
+        let (mut app, mut win, tx, _rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert!(app.rsvp_waiting("A").is_some());
+        let mut queued = None;
+        on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", Err("workiq:x".into()));
+        assert!(app.rsvp_waiting("A").is_none());
+        assert_eq!(app.cache.events[0].response_status.as_deref(), Some("notResponded"), "nothing changed");
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.x.workiq_failed));
+    }
+
+    #[test]
+    fn r207_no_answer_in_30_s_frees_the_buttons() {
+        let (mut app, mut win, tx, rx) = invited();
+        let t0 = Instant::now();
+        let k = app.ek(0);
+        app.rsvp_begin(k, "accept", t0);
+        assert!(!app.rsvp_watchdog(t0 + D::from_secs(29)) && app.rsvp_waiting("A").is_some(), "still awaited");
+        assert!(app.rsvp_watchdog(t0 + D::from_secs(31)), "freed: the caller shows the error");
+        assert!(app.rsvp_waiting("A").is_none());
+        assert!(!app.rsvp_watchdog(t0 + D::from_secs(32)), "freed once");
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert_eq!(rsvps(&rx).len(), 1, "the buttons work again");
+    }
+
+    #[test]
+    fn r207_the_wait_survives_a_sync_and_goes_with_its_meeting() {
+        let (mut app, mut win, tx, _rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        let mut c = app.cache.clone();
+        c.events.reverse();
+        app.set_cache(c);
+        assert!(app.rsvp_waiting("A").is_some(), "a sync keeps it");
+        let mut c = app.cache.clone();
+        c.events.retain(|e| e.id != "A");
+        app.set_cache(c);
+        assert!(app.rsvp_waiting("A").is_none(), "the meeting is gone: so is the wait");
+        let (mut app, mut win, tx, _rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        let mut c = app.cache.clone();
+        c.events[0].is_cancelled = true;
+        app.set_cache(c);
+        assert!(app.rsvp_waiting("A").is_none(), "cancelled: gone too");
+    }
+
+    #[test]
+    fn r207_while_waiting_the_sheet_offers_no_answer_button_for_that_meeting() {
+        let (mut app, mut win, tx, _rx) = invited();
+        app.detail = Some(0);
+        assert_eq!(hits_of(&app).iter().filter(|(_, a)| matches!(a, Act::Rsvp(..))).count(), 3);
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        assert_eq!(hits_of(&app).iter().filter(|(_, a)| matches!(a, Act::Rsvp(..))).count(), 0, "dimmed buttons take no click");
+        let mut queued = None;
+        on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", Ok(()));
+        assert_eq!(hits_of(&app).iter().filter(|(_, a)| matches!(a, Act::Rsvp(..))).count(), 3, "back after the answer");
+    }
+
+    #[test]
+    fn r207_the_ring_timer_runs_only_while_an_answer_is_awaited_on_screen() {
+        assert_eq!(spin_timer_ms(false, true, false), None, "nothing awaited: no timer, idle unchanged");
+        assert_eq!(spin_timer_ms(true, false, false), None, "hidden: nothing to draw");
+        assert!(matches!(spin_timer_ms(true, true, false), Some(ms) if (16..=40).contains(&ms)), "a smooth turn");
+        assert_eq!(spin_timer_ms(true, true, true), Some(250), "animations off: one slow tick shows the static mark");
+    }
+
+    #[test]
+    fn r207_workiq_warms_up_when_the_flyout_opens() {
+        assert!(warm_on_show(false, true, false, true), "opened: start Work IQ now");
+        assert!(!warm_on_show(true, true, false, true), "already open: asked once");
+        assert!(!warm_on_show(false, false, false, true), "still hidden");
+        assert!(!warm_on_show(false, true, true, true), "offscreen runs (benches, self-tests) unchanged");
+        assert!(!warm_on_show(false, true, false, false), "ICS only: no Work IQ to start");
     }
 }
