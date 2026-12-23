@@ -469,6 +469,7 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
         calendars, categories, events,
         feed_errors: cur.feed_errors.clone(),
         last_error: if errors > 0 { Some(format!("workiq:pages:{errors}")) } else { None },
+        sync_failed: false,
         coverage: cur.coverage.clone(),
     };
     // known dates: a Work IQ calendar this sync did not ask for stops being known (its events
@@ -531,7 +532,21 @@ pub fn rsvp_check(cache: &Cache, id: &str, start: i64) -> Result<(), String> {
 
 pub fn rsvp(m: &mut Mcp, event_id: &str, verb: &str) -> Result<(), String> {
     let url = format!("/me/events/{}/{}", event_id, verb);
-    m.call("do_action", json!({"actionUrl": url, "jsonBody": {"sendResponse": true}})).map(|_| ())
+    m.call("do_action", json!({"actionUrl": url, "jsonBody": {"sendResponse": true}})).and_then(|r| answer_reply(&r))
+}
+
+/// The reply to an answer: refused when Work IQ flags an error or any status it gives (its own
+/// or one item's) is not 2xx. `call` lets an error with per-item results through for batched
+/// fetches; an answer must not read as sent then (2.0.10). Short codes only, never the reply text.
+pub fn answer_reply(r: &Value) -> Result<(), String> {
+    let code = |v: &Value| v.get("statusCode").or(v.get("status")).and_then(|c| c.as_i64());
+    let bad = |c: i64| !(200..=299).contains(&c);
+    let sc = r.get("structuredContent");
+    if let Some(c) = sc.and_then(code).filter(|c| bad(*c)) { return Err(format!("workiq:tool:do_action:{c}")); }
+    let items = sc.and_then(|s| s.get("results")).and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    if let Some(c) = items.iter().filter_map(code).find(|c| bad(*c)) { return Err(format!("workiq:tool:do_action:{c}")); }
+    if r.get("isError").and_then(|b| b.as_bool()) == Some(true) { return Err("workiq:tool:do_action".into()); }
+    Ok(())
 }
 
 /// Create and AddIcs carry the session of the form that asked; the answer names it back
@@ -611,6 +626,15 @@ pub static UI_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// quick sync). The worker checks it when no command came for a minute, so a hidden flyout's
 /// child closes 90 to 120 s after the write, about 2 minutes.
 pub const WARM_AFTER_WRITE: StdDuration = StdDuration::from_secs(90);
+/// Marks the cache as "last sync failed" with its code; false when it already said so (the
+/// file is not written again on every failed timer sync)
+pub fn record_failure(cache: &mut Cache, code: &str) -> bool {
+    if cache.sync_failed && cache.last_error.as_deref() == Some(code) { return false; }
+    cache.last_error = Some(code.to_string());
+    cache.sync_failed = true;
+    true
+}
+
 /// Keep the Work IQ child between commands? Only while the user can act: the flyout on screen,
 /// or a write just done. Hidden, it closes after each sync (the next sync pays its start, unseen):
 /// a 10-minute idle stop never fired, the 3-minute sync kept 40 to 100 MB resident all day.
@@ -619,7 +643,7 @@ pub fn keep_child(visible: bool, warm_until: Option<Instant>, now: Instant) -> b
 }
 /// 2.0.8: after a failed Work IQ start, requests within this time get its error at once instead
 /// of another start (a hanging start costs 45 s each: three openings and an answer queued
-/// behind it took 180 s to fail)
+/// behind it took 180 s to fail). A refresh by hand and an answer click lift it (2.0.9, 2.0.10).
 pub const START_BACKOFF: StdDuration = StdDuration::from_secs(60);
 /// 2.0.7: a warm-up asked when the flyout opened starts the child only if none runs and the
 /// flyout is still on screen when the worker gets to it
@@ -631,7 +655,9 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
     // settings.json unreadable at start: the settings here are defaults (no feed) and prove
     // nothing, so the feeds' calendars, events and stored copies are never dropped against them
     let settings_ok = !crate::model::settings_read_only();
+    #[cfg(test)] let test_dir = crate::model::test_dir();
     std::thread::spawn(move || {
+        #[cfg(test)] crate::model::set_test_dir(test_dir);
         let mut client: Option<Mcp> = None;
         let mut http: Option<crate::net::WinHttp> = None;
         let idle = StdDuration::from_secs(600);
@@ -752,7 +778,9 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     }
                     let ms = t0.elapsed().as_millis();
                     match r {
-                        Ok(c) => {
+                        Ok(mut c) => {
+                            // a good sync ends a failure saved before it (its partial codes stay)
+                            c.sync_failed = false;
                             log(&format!("[sync] {} ok: cals={} events={} ({}ms)", if full { "full" } else { "fast" }, c.calendars.len(), c.events.len(), ms));
                             let _ = crate::model::save_cache(&c);
                             cache = c.clone();
@@ -770,6 +798,11 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                         }
                         Err(e) => {
                             log(&format!("[sync] error: {e} ({ms}ms)"));
+                            // 2.0.10: the failure is saved (this worker is the only writer of
+                            // cache.json), so a reader of the file (--cmdpal-json, the next start)
+                            // never takes the last good sync for a current one. Events, known
+                            // dates and the time of the last good sync stay as they were.
+                            if record_failure(&mut cache, &e) { let _ = crate::model::save_cache(&cache); }
                             out.lock().unwrap().push(Msg::Failed(e));
                         }
                     }
@@ -858,6 +891,11 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     let fresh = if clicked.elapsed() > RSVP_QUEUE_LIMIT { Err("rsvp:expired".to_string()) } else { Ok(()) };
                     let r = fresh.and_then(|_| rsvp_check(&cache, &id, start)).and_then(|_| {
                         warm_until = Some(Instant::now() + WARM_AFTER_WRITE);
+                        // 2.0.10: a click made after a failed start is the user asking again,
+                        // like a refresh: Work IQ is tried again at once (the toast said "try
+                        // again"). An answer clicked before that start failed, queued behind
+                        // it, still gets its error at once (2.0.8)
+                        if start_failed.as_ref().map(|(t, _)| clicked > *t).unwrap_or(false) { start_failed = None; }
                         // 2.0.9: a Work IQ that did not start sent nothing, and the UI says so
                         ensure(&mut client, &mut start_failed).map_err(|e| { log(&format!("[mcp] workiq not started: {e}")); "rsvp:no-start".to_string() })
                             .and_then(|_| rsvp(client.as_mut().unwrap(), &id, &verb))
@@ -1225,6 +1263,9 @@ mod tests {
     fn r3_unreadable_settings_never_strip_the_saved_cache() {
         // settings.json could not be read: the worker has defaults (no feed). A settings change
         // and quitting keep the feeds' data in cache.json (it is right again at the next start)
+        // (a data folder of its own: failed syncs of other tests save cache.json since 2.0.10)
+        let dir = std::env::temp_dir().join(format!("fcr-r3-keep-{}", std::process::id()));
+        crate::model::set_test_dir(Some(dir.clone()));
         let mut c = Cache::default();
         c.calendars.push(Calendar { id: "ics:keepr3r3r3r3".into(), provider_id: Some("ics".into()), ..Default::default() });
         c.events.push(Event { id: "e1".into(), calendar_id: Some("ics:keepr3r3r3r3".into()), ..Default::default() });
@@ -1238,6 +1279,8 @@ mod tests {
         tx.send(Cmd::Quit(Some(atx))).unwrap();
         arx.recv_timeout(StdDuration::from_secs(2)).unwrap();
         let (saved, _) = crate::model::load_cache();
+        crate::model::set_test_dir(None);
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(saved.calendars.iter().any(|x| x.id == "ics:keepr3r3r3r3") && saved.events.iter().any(|e| e.id == "e1"), "the feed's data stays in cache.json");
     }
 
@@ -1494,6 +1537,147 @@ mod tests {
         }
         let _ = tx.send(Cmd::Quit(None));
         assert_eq!(got, Some(Err("rsvp:no-start".into())));
+    }
+
+    #[test]
+    fn r210_an_answer_click_tries_work_iq_again_after_a_failed_start() {
+        // 2.0.9 review: the toast said "try again", but a second click inside the 60 s back-off
+        // failed at once without trying. A click is the user asking: it lifts the back-off.
+        let a = r"C:\Windows\System32\.\.\findstr.exe";
+        let mut c = Cache::default();
+        c.events = vec![ev208("K", "2026-12-16T12:00:00Z", false)];
+        let out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>> = Default::default();
+        let tx = spawn_worker(Settings { work_iq_path: Some(a.into()), ..Default::default() }, c, out.clone(), || {});
+        sync_fails(&tx, &out);
+        let first = starts_of(a);
+        tx.send(Cmd::Rsvp("K".into(), "accept".into(), ts("2026-12-16T12:00:00Z"), Instant::now(), 1)).unwrap();
+        let t0 = Instant::now();
+        let mut got = None;
+        while got.is_none() && t0.elapsed() < StdDuration::from_secs(10) {
+            got = out.lock().unwrap().drain(..).find_map(|m| match m { Msg::RsvpDone(_, _, _, r) => Some(r), _ => None });
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+        let _ = tx.send(Cmd::Quit(None));
+        assert_eq!(got, Some(Err("rsvp:no-start".into())), "still nothing sent when it fails again");
+        assert!(starts_of(a) > first, "the click started Work IQ again");
+    }
+
+    /// A Work IQ that answers: a .cmd that runs a small PowerShell MCP server (one calendar,
+    /// one meeting today at 10:00). A file named `fail` next to it makes it fail at once: a new
+    /// start exits before answering, a running child exits at its next request
+    fn answering_workiq(dir: &std::path::Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("fail"));
+        std::fs::write(dir.join("fake.cmd"), "@echo off\r\nif exist \"%~dp0fail\" exit /b 1\r\nset FAKE_DIR=%~dp0\r\npowershell.exe -NoProfile -NonInteractive -Command \"iex ([IO.File]::ReadAllText($env:FAKE_DIR + 'fake.ps1'))\"\r\n").unwrap();
+        std::fs::write(dir.join("fake.ps1"), r#"
+$out = [Console]::Out
+$day = (Get-Date).Date
+function Ev($id, $h) {
+  $s = $day.AddHours($h).ToUniversalTime(); $e = $s.AddMinutes(30)
+  @{ id = $id; subject = "Meeting $id"; start = @{ dateTime = $s.ToString('yyyy-MM-ddTHH:mm:ss.0000000'); timeZone = 'UTC' }; end = @{ dateTime = $e.ToString('yyyy-MM-ddTHH:mm:ss.0000000'); timeZone = 'UTC' } }
+}
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $m = $line | ConvertFrom-Json
+  if ($null -eq $m.id) { continue }
+  # a child kept warm (another test can leave the flyout "visible") stops answering too
+  if (Test-Path ($env:FAKE_DIR + 'fail')) { exit 1 }
+  $r = @{}
+  if ($m.method -eq 'initialize') { $r = @{ protocolVersion = '2024-11-05'; capabilities = @{}; serverInfo = @{ name = 'fake' } } }
+  elseif ($m.method -eq 'tools/list') { $r = @{ tools = @(@{ name = 'fetch' }) } }
+  elseif ($m.method -eq 'tools/call') {
+    $res = @()
+    foreach ($u in $m.params.arguments.entityUrls) {
+      if ($u -like '/me/calendars?*') { $d = @{ value = @(@{ id = 'cal1'; name = 'Calendar'; isDefaultCalendar = $true }) } }
+      elseif ($u -like '*calendarView*') { $d = @{ value = @((Ev 'e1' 10)) } }
+      else { $d = @{ value = @() } }
+      $res += @{ statusCode = 200; data = $d }
+    }
+    $r = @{ structuredContent = @{ results = $res } }
+  }
+  $out.WriteLine((@{ jsonrpc = '2.0'; id = $m.id; result = $r } | ConvertTo-Json -Depth 20 -Compress)); $out.Flush()
+}
+"#).unwrap();
+        dir.join("fake.cmd").to_string_lossy().to_string()
+    }
+    /// Sends a sync and waits for its result: Ok after Synced, Err(code) after Failed
+    fn sync_result(tx: &Sender<Cmd>, out: &std::sync::Arc<std::sync::Mutex<Vec<Msg>>>) -> Result<(), String> {
+        tx.send(Cmd::Sync(false)).unwrap();
+        let t0 = Instant::now();
+        while t0.elapsed() < StdDuration::from_secs(90) {
+            for m in out.lock().unwrap().drain(..) {
+                match m { Msg::Synced(..) => return Ok(()), Msg::Failed(e) => return Err(e), _ => {} }
+            }
+            std::thread::sleep(StdDuration::from_millis(20));
+        }
+        panic!("no sync result");
+    }
+
+    #[test]
+    fn r210_a_failed_sync_is_saved_so_the_palette_never_reads_it_as_free_time() {
+        // 2.0.10 review B1: a failed sync was never written to cache.json, so --cmdpal-json
+        // (it reads only the file) answered "ok" with free slots after the failure
+        let dir = std::env::temp_dir().join(format!("fcr-b1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::model::set_test_dir(Some(dir.join("data")));
+        let exe = answering_workiq(&dir.join("wiq"));
+        let out: std::sync::Arc<std::sync::Mutex<Vec<Msg>>> = Default::default();
+        let tx = spawn_worker(Settings { work_iq_path: Some(exe), language: "en".into(), ..Default::default() }, Cache::default(), out.clone(), || {});
+        let answer = || -> Value { serde_json::from_str(&crate::cmdpal::json_from_disk(chrono::Local::now())).unwrap() };
+
+        assert_eq!(sync_result(&tx, &out), Ok(()), "the fake Work IQ answers");
+        let v = answer();
+        assert_eq!(v["syncStatus"], "ok", "{v}");
+        let (good, _) = crate::model::load_cache();
+
+        std::fs::write(dir.join("wiq").join("fail"), "").unwrap();
+        assert!(sync_result(&tx, &out).is_err(), "the next start fails");
+        let v = answer();
+        assert_eq!(v["syncStatus"], "failed", "a failed sync is never ok: {v}");
+        assert_eq!(v["freeSlotsText"], "", "{v}");
+        assert_ne!(v["freeSlotsRefusalReason"], "", "{v}");
+        // the failure is saved; the data of the last good sync stays as it was
+        let (bad, _) = crate::model::load_cache();
+        assert!(bad.last_error.is_some() && bad.sync_failed, "{:?}", bad.last_error);
+        assert_eq!(bad.synced_at_utc, good.synced_at_utc, "the time of the last good sync is kept");
+        assert_eq!(bad.events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), good.events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), "no event lost");
+        assert_eq!(bad.coverage, good.coverage, "the dates known stay known");
+
+        // the next good sync clears it
+        std::fs::remove_file(dir.join("wiq").join("fail")).unwrap();
+        tx.send(Cmd::Retry).unwrap();
+        assert_eq!(sync_result(&tx, &out), Ok(()));
+        let v = answer();
+        assert_eq!(v["syncStatus"], "ok", "{v}");
+        let (again, _) = crate::model::load_cache();
+        assert!(again.last_error.is_none() && !again.sync_failed);
+        let (atx, arx) = std::sync::mpsc::channel();
+        tx.send(Cmd::Quit(Some(atx))).unwrap();
+        let _ = arx.recv_timeout(StdDuration::from_secs(5));
+        crate::model::set_test_dir(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r210_a_refused_answer_is_never_answer_sent() {
+        // 2.0.9 review: call() lets an isError reply with per-item results through (for batched
+        // fetches); for an answer, any refused item or status means it was not confirmed
+        let refused = [
+            json!({"isError": true, "structuredContent": {"results": [{"statusCode": 403, "error": {"code": "ErrorAccessDenied"}}]}}),
+            json!({"isError": true, "structuredContent": {"results": [{"statusCode": 202}]}}),
+            json!({"structuredContent": {"statusCode": 400}}),
+            json!({"structuredContent": {"status": 404}}),
+            json!({"structuredContent": {"results": [{"statusCode": 202}, {"statusCode": 500}]}}),
+        ];
+        for r in refused { assert!(answer_reply(&r).is_err(), "{r}"); }
+        let sent = [
+            json!({"structuredContent": {"results": [{"statusCode": 202}]}}),
+            json!({"structuredContent": {"statusCode": 202}}),
+            json!({"content": [{"type": "text", "text": "Action completed"}]}),
+        ];
+        for r in sent { assert_eq!(answer_reply(&r), Ok(()), "{r}"); }
+        // a short code only: the reply's text never reaches the UI or the log
+        let e = answer_reply(&json!({"isError": true, "structuredContent": {"results": [{"statusCode": 403, "error": {"message": "Mailbox of someone@example.com"}}]}})).unwrap_err();
+        assert!(e.starts_with("workiq:") && !e.contains('@'), "{e}");
     }
 
 }

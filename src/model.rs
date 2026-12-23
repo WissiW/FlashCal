@@ -118,6 +118,10 @@ pub struct Cache {
     pub categories: Vec<serde_json::Value>,
     pub events: Vec<Event>,
     pub last_error: Option<String>,
+    /// 2.0.10: the last sync failed as a whole (`last_error` holds its code); events, coverage
+    /// and `synced_at_utc` are those of the last good sync. A partial sync leaves it false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sync_failed: bool,
     /// ICS feed id -> error code of its last refresh (its previous events are kept)
     pub feed_errors: std::collections::BTreeMap<String, String>,
     /// calendar id (Work IQ id or ICS feed id) -> local dates [from, to) fetched completely
@@ -264,9 +268,18 @@ impl Default for Settings {
 
 pub fn local_app_data() -> PathBuf {
     // unit tests never touch the real data folders
+    #[cfg(test)] { if let Some(d) = TEST_DIR.with(|t| t.borrow().clone()) { return d; } }
     if cfg!(test) { return std::env::temp_dir().join("flashcal-unit-tests"); }
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
+// a unit test that saves and reads cache.json gets a data folder of its own (tests run in
+// parallel); the sync worker it spawns inherits it (mcp::spawn_worker)
+#[cfg(test)]
+thread_local! { static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) }; }
+#[cfg(test)]
+pub fn test_dir() -> Option<PathBuf> { TEST_DIR.with(|t| t.borrow().clone()) }
+#[cfg(test)]
+pub fn set_test_dir(d: Option<PathBuf>) { TEST_DIR.with(|t| *t.borrow_mut() = d); }
 /// Our own data folder (never the v1.3 one)
 pub fn own_dir() -> PathBuf { local_app_data().join("FlashCal-Rust") }
 /// v1.3 data folder: read-only use
@@ -582,16 +595,23 @@ pub fn save_cache_to(dir: &std::path::Path, c: &Cache) -> std::io::Result<()> {
 /// when full), one line per entry, URLs reduced to scheme + host, 400 characters max. Callers
 /// never pass titles, attendees or secrets.
 pub fn log(line: &str) {
+    if quiet() { return; }
     let dir = own_dir();
     let _ = std::fs::create_dir_all(&dir);
     log_to(&dir.join("flashcal-rs.log"), line);
 }
+
+thread_local! { static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// A read-only query (`--cmdpal-json`) writes nothing, not even a log line, on this thread
+pub fn set_quiet(on: bool) { QUIET.with(|q| q.set(on)); }
+fn quiet() -> bool { QUIET.with(|q| q.get()) }
 
 pub const LOG_MAX_BYTES: u64 = 128 * 1024;
 static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn log_to(path: &std::path::Path, line: &str) {
     use std::io::Write;
+    if quiet() { return; }
     let _g = LOG_LOCK.lock();
     let mut msg = scrub_urls(line).replace(['\r', '\n'], " ");
     if msg.chars().count() > 400 { msg = msg.chars().take(400).collect::<String>() + "..."; }

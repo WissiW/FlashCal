@@ -707,6 +707,23 @@ impl Gfx {
             m.height.min(max_h)
         }
     }
+    /// Wrapped lines, each centred, the block centred in (y, h): a toast too long for one line
+    /// (2.0.10)
+    pub fn text_center_wrap(&self, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, h: f32, c: Color) {
+        if s.is_empty() || dbg("notext") { return; }
+        let key = (s.to_string(), (size * 10.0) as u32 | (weight << 16), (w * 4.0) as u32, (h * 4.0) as u32, 0, 7);
+        let cached = self.layouts.borrow().get(&key).cloned();
+        let l = match cached {
+            Some(l) => l,
+            None => {
+                let l = self.make_layout(s, size, weight, w, h, true, Align::Center);
+                unsafe { let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
+                self.layouts.borrow_mut().insert(key, l.clone());
+                l
+            }
+        };
+        unsafe { self.dc.DrawTextLayout(Vector2 { x, y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP); }
+    }
     pub fn measure(&self, s: &str, size: f32, weight: u32) -> f32 {
         let l = self.layout(s, size, weight, 10000.0, 100.0, false, Align::Left);
         let mut m = DWRITE_TEXT_METRICS::default();

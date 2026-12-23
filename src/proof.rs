@@ -53,6 +53,8 @@ pub fn snapshot(path: &str, o: &Opts) {
     app.no_anim = true;
     app.mica = false;
     apply_overrides(&mut app, o);
+    // a toast in full view (2.0.10: the wrapped answer messages at 400 DIP)
+    if let Ok(t) = std::env::var("FCR_SNAP_TOAST") { app.toast = Some((t, std::time::Instant::now() - std::time::Duration::from_millis(500))); }
     let g = Gfx::new(o.gpu).expect("gfx");
     let (w, h) = ((app.w * o.p.scale) as u32, (app.h * o.p.scale) as u32);
     let layered = o.p.layered_snap;

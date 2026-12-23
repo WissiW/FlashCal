@@ -7,6 +7,29 @@ All notable changes to FlashCal are documented in this file.
 - Only the answer ring follows the Windows setting that turns animations off; the sheets, menus and smooth scrolling still animate.
 - When the flyout hides, the Work IQ helper closes at the next once-a-minute check, so it can stay up to 60 s longer than needed.
 - The answer ring sits in its own layer, which Windows may show one frame after or before the rest of the flyout when the sheet closes or a message appears. A fix draws that view in a layer too, a change to the drawing code.
+- "Calendar could not be checked" looks only at the last sync: a clean quick sync after a partial full sync turns a missing meeting into "may have moved or been removed". Nothing is sent in either case.
+- `--cmdpal-join` refuses event ids that hold `@` or `/`, which some ICS feeds use: their meetings can be joined from the flyout but not from the Command Palette.
+- "No reply from Outlook yet, still waiting" and the 10-minute "not confirmed" message still last 1.8 s.
+- `--cmdpal-join` still opens a meeting that has already ended (the flyout's Join button is gone by then).
+- When settings.json is corrupt or locked, `--cmdpal-json` answers with the default settings (default calendar, default working hours), so its free slots can differ from what the user set.
+- `hasJoinLink` is true for any link in the meeting, while `--cmdpal-join` opens only what the Join button opens: a meeting with a non-meeting link shows a Join action that is then refused (exit 3), and a link found only in the invitation is not flagged.
+
+## [v2.0.10] - 2026-12-23
+
+A Command Palette contract, and answer messages that are easier to read.
+
+### Added
+- Command Palette contract, from pull request #1: `FlashCal.exe --cmdpal-json` prints your next meeting, the coming week's events and today's free slots as one JSON object, and `FlashCal.exe --cmdpal-join <event id>` joins a cached meeting. Both are read-only: they answer and exit without a window, without disturbing the running FlashCal, and `--cmdpal-json` writes nothing (no settings, cache or log). Free slots come with the flyout's own rules: when the last sync failed, was partial or is old, or today was not fetched for every calendar, they are refused with a reason, never shown as free time. The JSON holds only what the flyout shows (titles, times, places, calendars it shows), never attendees, organisers or invitation text. `--cmdpal-join` takes only an event id from FlashCal's cache, opens what that meeting's Join button opens, refuses a cancelled meeting, and exits with code 2 for an unknown id and 3 for a meeting without a link it may open, as pull request #1 defined them. When a good sync finds no free slot today, the free-slots text is empty. A test pins every field name, JSON type and exit code of the contract, so a later version cannot break the extension.
+- At each start FlashCal notes its folder in `HKCU\Software\WissiW\FlashCal\InstallPath` (only when it moved), so the Command Palette extension finds it wherever it is installed.
+
+### Changed
+- A message about an answer that was not sent stays 4 s on screen (was 1.8 s). A message too long for one line wraps, so each one fits at every flyout width, 400 DIP included.
+- Clearer wording: "Answer not sent in time, try again" in English, and reviewed Dutch, Spanish and Portuguese messages (one Spanish verb for "try again").
+- After Work IQ failed to start, clicking an answer again tries Work IQ again at once, as the message says. Before, a second click within 60 s failed without trying.
+
+### Fixed
+- A failed sync is now saved. After a failure, the next start of FlashCal says the last sync failed, and `--cmdpal-json` says `failed` with no free slots, until a sync succeeds. The events of the last good sync stay. Before, the failure was only on screen: a restart, or the JSON, showed the last good data as current.
+- An answer that Outlook refused is never reported as "Answer sent": FlashCal checks every status in the reply and says "Answer not confirmed: check the meeting in Outlook".
 
 ## [v2.0.9] - 2026-12-23
 
@@ -218,6 +241,7 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
 [Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.9...HEAD
+[v2.0.10]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.10
 [v2.0.9]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.9
 [v2.0.8]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.8
 [v2.0.7]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.7

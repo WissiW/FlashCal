@@ -177,6 +177,7 @@ ics_evs = [e for e in evs if (e.get("calendarId") or "").startswith("ics:")]
 wiq_evs = [e for e in evs if not (e.get("calendarId") or "").startswith("ics:")]
 run_val = reg_get(REG + r"\Microsoft\Windows\CurrentVersion\Run", "FlashCal")
 aumid = reg_get(REG + r"\Classes\AppUserModelId\FlashCal.App", "DisplayName")
+install_path = reg_get(REG + r"\WissiW\FlashCal", "InstallPath")
 ics_files = os.listdir(os.path.join(own, "ics")) if os.path.isdir(os.path.join(own, "ics")) else []
 url_path = URL.split("/", 3)[3]
 checks = [
@@ -192,6 +193,7 @@ checks = [
     ("Work IQ events in the cache" if not ICS_ONLY else "ICS alone: no Work IQ needed, no error", len(wiq_evs) > 0 if not ICS_ONLY else not cache.get("lastError")),
     ("start with Windows: Run value FlashCal -> this exe", run_val == f'"{exe}" --background'),
     ("notifications: AUMID FlashCal.App registered (DisplayName FlashCal)", aumid == "FlashCal"),
+    ("Command Palette: InstallPath = this exe's folder", bool(install_path) and os.path.normcase(install_path) == os.path.normcase(os.path.dirname(os.path.abspath(exe)))),
     ("import logged", "[import] settings from v1.3" in log),
     ("feed URL never in the log", url_path not in log and "holiday%40group" not in log),
     ("feed URL never in cache file names", all("holiday" not in f and "google" not in f for f in ics_files) and len(ics_files) >= 1),

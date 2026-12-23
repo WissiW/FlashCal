@@ -15,10 +15,55 @@ pub const PREVIEW_RUN_VALUE: &str = "FlashCal Native";
 /// FLASHCAL_SANDBOX=<name>: every registry write goes under HKCU\Software\FlashCal-Sandbox\<name>
 /// (packaging test of the zip-over-1.3 upgrade, which must not touch the real entries)
 pub fn sandbox() -> Option<String> { std::env::var("FLASHCAL_SANDBOX").ok().filter(|s| !s.trim().is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) }
-fn reg_path(p: &str) -> String {
-    match sandbox() { Some(n) => format!("Software\\FlashCal-Sandbox\\{n}\\{}", p.trim_start_matches("Software\\")), None => p.to_string() }
+fn reg_path(p: &str) -> String { reg_path_in(sandbox(), p) }
+fn reg_path_in(sandbox: Option<String>, p: &str) -> String {
+    match sandbox { Some(n) => format!("Software\\FlashCal-Sandbox\\{n}\\{}", p.trim_start_matches("Software\\")), None => p.to_string() }
 }
 fn run_key() -> String { reg_path("Software\\Microsoft\\Windows\\CurrentVersion\\Run") }
+
+/// Where the Command Palette extension (Microsoft Store) looks for FlashCal: InstallPath = the
+/// folder of FlashCal.exe (2.0.10, additive)
+const INSTALL_KEY: &str = r"Software\WissiW\FlashCal";
+
+/// At a normal start: InstallPath follows the running exe's folder (never in the read-only
+/// --cmdpal-* paths, which return before). Sandboxed runs write under the sandbox root.
+pub fn note_install_path() -> Result<bool, String> {
+    let exe = std::env::current_exe().map_err(|_| "no exe path".to_string())?;
+    let dir = exe.parent().ok_or("no exe folder")?.to_string_lossy().to_string();
+    write_install_path_at(&reg_path(INSTALL_KEY), &dir)
+}
+
+/// Writes InstallPath under `key` only when it differs (case-blind): Ok(true) written,
+/// Ok(false) already right
+fn write_install_path_at(key: &str, dir: &str) -> Result<bool, String> {
+    if read_str(key, "InstallPath").is_some_and(|cur| cur.to_lowercase() == dir.to_lowercase()) { return Ok(false); }
+    let path = wide(key);
+    unsafe {
+        let mut k = HKEY::default();
+        if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut k, None).is_err() { return Err("registry refused".into()); }
+        let ok = set_str(k, "InstallPath", dir);
+        let _ = RegCloseKey(k);
+        if ok { Ok(true) } else { Err("registry refused".into()) }
+    }
+}
+
+/// A REG_SZ value under HKCU, None when absent or unreadable
+fn read_str(key: &str, name: &str) -> Option<String> {
+    let k = wide(key);
+    let v = wide(name);
+    let mut buf = vec![0u16; 2048];
+    let mut len = (buf.len() * 2) as u32;
+    let code = unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(v.as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) };
+    if code != windows::Win32::Foundation::ERROR_SUCCESS { return None; }
+    let n = (len as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+#[cfg(test)]
+fn delete_tree(key: &str) {
+    let k = wide(key);
+    unsafe { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr())); }
+}
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 
@@ -136,5 +181,29 @@ pub fn set_run_value(name: &str, val: Option<&str>) -> bool {
         };
         let _ = RegCloseKey(k);
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r210_install_path_for_the_command_palette_is_written_only_when_it_differs() {
+        // the Store extension finds FlashCal.exe through HKCU\Software\WissiW\FlashCal\InstallPath
+        // (a folder). Unit tests write under the sandbox root only, never the real key.
+        assert_eq!(reg_path_in(None, INSTALL_KEY), r"Software\WissiW\FlashCal");
+        let root = format!(r"Software\FlashCal-Sandbox\unit-{}", std::process::id());
+        let key = reg_path_in(Some(format!("unit-{}", std::process::id())), INSTALL_KEY);
+        assert_eq!(key, format!(r"{root}\WissiW\FlashCal"));
+        let (a, b) = (r"C:\Users\<user>\AppData\Local\FlashCal-Rust", r"D:\Apps\FlashCal");
+        assert_eq!(write_install_path_at(&key, a), Ok(true), "first start: written");
+        assert_eq!(read_str(&key, "InstallPath").as_deref(), Some(a));
+        assert_eq!(write_install_path_at(&key, a), Ok(false), "same folder: nothing written");
+        assert_eq!(write_install_path_at(&key, &a.to_uppercase()), Ok(false), "same folder, other case");
+        assert_eq!(write_install_path_at(&key, b), Ok(true), "moved: written");
+        assert_eq!(read_str(&key, "InstallPath").as_deref(), Some(b));
+        delete_tree(&root);
+        assert!(read_str(&key, "InstallPath").is_none());
     }
 }

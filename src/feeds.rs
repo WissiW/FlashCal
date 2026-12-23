@@ -245,6 +245,8 @@ pub fn note_added(cache: &mut Cache, id: &str, days: Option<(chrono::NaiveDate, 
         }
         None => { cache.feed_errors.insert(id.to_string(), "too-complex".into()); }
     }
+    // a source now exists: the "no source" failure the worker saved is over (other errors stay)
+    if cache.last_error.as_deref() == Some("no-source") { cache.last_error = None; cache.sync_failed = false; }
 }
 
 #[cfg(test)]
@@ -468,6 +470,22 @@ mod tests {
         let p = IcsFeed { protected_url: crate::util::protect("https://a.example/home.ics"), ..f.clone() };
         assert_eq!(feed_url(&p).as_deref(), Some("https://a.example/home.ics"));
     }
+    #[test]
+    fn r210_a_feed_added_after_no_source_ends_the_saved_failure() {
+        // 2.0.10: the worker saves "no-source" as a failed sync; the feed added next is a source,
+        // so cache.json (the Command Palette reads it) must not keep saying "failed"
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        for days in [Some((d, d + chrono::Duration::days(30))), None] {
+            let mut c = Cache { last_error: Some("no-source".into()), sync_failed: true, ..Default::default() };
+            note_added(&mut c, "ics:first1112222", days);
+            assert!(c.last_error.is_none() && !c.sync_failed, "{days:?}: {:?}", c.last_error);
+        }
+        // a Work IQ failure is not ended by a feed
+        let mut c = Cache { last_error: Some("workiq:exited".into()), sync_failed: true, ..Default::default() };
+        note_added(&mut c, "ics:first1112222", Some((d, d + chrono::Duration::days(30))));
+        assert!(c.sync_failed && c.last_error.as_deref() == Some("workiq:exited"));
+    }
+
     #[test]
     fn l205_the_first_feed_added_gives_the_data_its_time() {
         let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();

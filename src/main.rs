@@ -12,6 +12,7 @@
 //!          --detail "<title part>"  --slots  --search "<q>"  --solid  --scale 2  --gpu  --cache <file>
 //!   FlashCalRs.exe --run-offscreen 30   full app loop off-screen (no tray), quits after 30 s
 
+mod cmdpal;
 mod feeds;
 mod gfx;
 mod i18n;
@@ -734,6 +735,36 @@ fn wz(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect(
 
 fn main() {
     let o = opts();
+    // Command Palette contract (v1): read-only, no window, and deliberately BEFORE the
+    // single-instance lock. A second launch with --cmdpal-json must never pop the flyout, and
+    // must never be swallowed by the running instance: it answers on stdout and exits.
+    {
+        let a: Vec<String> = std::env::args().collect();
+        let say = |s: &str| { use std::io::Write; let mut o = std::io::stdout().lock(); let _ = writeln!(o, "{s}"); let _ = o.flush(); };
+        if cmdpal::is_contract_query(&a) || cmdpal::join_request(&a).is_some() || a.iter().any(|x| x == "--cmdpal-join") {
+            // nothing written: no settings (a first-run import stays in memory), no cache, no log
+            model::NO_SAVE.store(true, std::sync::atomic::Ordering::SeqCst);
+            model::set_quiet(true);
+        }
+        if cmdpal::is_contract_query(&a) {
+            say(&cmdpal::json_from_disk(chrono::Local::now()));
+            std::process::exit(0);
+        }
+        if a.iter().any(|x| x == "--cmdpal-join") {
+            // only a cached event id; what opens is that event's Join-button target, nothing else
+            let id = cmdpal::join_request(&a).unwrap_or_default();
+            let (mut cache, _src) = model::load_cache();
+            cache.finalize();
+            let d = cmdpal::validate_join(&cache, &id);
+            let opened = match &d {
+                cmdpal::JoinDecision::Allowed { target, .. } => { let _com = util::Com::sta(); open_url(target) }
+                _ => false,
+            };
+            let (code, reply) = cmdpal::join_reply(&d, opened);
+            say(&reply.to_string());
+            std::process::exit(code);
+        }
+    }
     #[cfg(feature = "proof")]
     {
         // diagnostic modes read the settings but never write them (a first-run import included)
@@ -886,6 +917,12 @@ fn main() {
         // sandboxed packaging test does it too (its registry writes are redirected)
         if !offscreen || notify::sandbox().is_some() {
             notify::register_aumid();
+            // 2.0.10: where the Command Palette extension finds this exe (only when it moved)
+            match notify::note_install_path() {
+                Ok(true) => model::log("[ui] install folder noted for the Command Palette"),
+                Ok(false) => {}
+                Err(e) => model::log(&format!("[ui] install folder not noted ({e})")),
+            }
             let ok = notify::apply_autostart(app.st.auto_start);
             model::log(&format!("[ui] start with Windows {} ({})", if app.st.auto_start { "on" } else { "off" }, if ok { "applied" } else { "registry refused" }));
         }
@@ -1439,7 +1476,7 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
             if app.rsvp_waiting(&k.0).is_some() { return; }
             let id = app.cache.events[i].id.clone();
             let seq = app.rsvp_next_seq();
-            if worker.send(mcp::Cmd::Rsvp(id, verb.to_string(), k.1, Instant::now(), seq)).is_err() { let m = app.tr.x.rsvp_no_start; app.toast(m); }
+            if worker.send(mcp::Cmd::Rsvp(id, verb.to_string(), k.1, Instant::now(), seq)).is_err() { let m = app.tr.x.rsvp_no_start; app.toast_long(m); }
             else { app.rsvp_begin(k, verb, Instant::now(), seq); }
         }
         Act::WorkStart => { app.st.workday_start_hour = if app.st.workday_start_hour >= 10 { 7 } else { app.st.workday_start_hour + 1 }; }
@@ -1534,7 +1571,7 @@ fn on_rsvp_done(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>, queue
             Err("rsvp:expired") => x.rsvp_expired, Err("rsvp:no-start") => x.rsvp_no_start,
             _ => x.rsvp_unconfirmed,
         };
-        app.toast(m);
+        app.toast_long(m);
     }
 }
 
@@ -1574,11 +1611,12 @@ fn ics_added(app: &mut App, (cfg, evs, cal, days): mcp::IcsAdded) {
     app.st.ics_feeds.push(cfg);
     app.cache.calendars.retain(|c| c.id != cal.id);
     // the feed was just read: the dates it vouches for are known, and a "no source" state is over
+    // (note_added clears it in the cache; the flyout's flag follows)
+    if app.cache.last_error.as_deref() == Some("no-source") { app.sync_failed = false; }
     feeds::note_added(&mut app.cache, &cal.id, days);
     app.cache.calendars.push(cal);
     app.cache.events.extend(evs);
     app.cache.finalize();
-    if app.cache.last_error.as_deref() == Some("no-source") { app.cache.last_error = None; app.sync_failed = false; }
 }
 
 fn toggle_pop(app: &mut App, p: ui::Pop) {
@@ -2270,6 +2308,25 @@ mod fixes_205_r3 {
         assert!(!app.cache.is_covered("ics:cut111112222", today), "no date known");
         assert_eq!(app.cache.feed_errors.get("ics:cut111112222").map(String::as_str), Some("too-complex"));
         assert!(app.uncovered_slot_date().is_some(), "free slots are not offered");
+    }
+
+    #[test]
+    fn r210_the_first_feed_after_no_source_ends_the_failed_state() {
+        // the saved "no-source" failure (2.0.10) is cleared with the cache; the flyout's own
+        // flag must follow, or it keeps saying "last sync failed" over the feed's fresh data
+        let mut app = app205(&[]);
+        app.cache.last_error = Some("no-source".into());
+        app.cache.sync_failed = true;
+        app.sync_failed = true;
+        let (tx, _rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        open_ics(&mut app);
+        let session = app.ics.session;
+        let f = feed("ics:nos111112222");
+        let cal = feeds::calendar_of(&f);
+        let d = app.now().date_naive();
+        assert!(on_ics_added(&mut app, Ok(Box::new((f, vec![], cal, Some((d, d + chrono::Duration::days(30)))))), session, &tx));
+        assert!(app.cache.last_error.is_none() && !app.cache.sync_failed);
+        assert!(!app.sync_failed, "the flyout no longer says the last sync failed");
     }
 
     #[test]
@@ -3280,17 +3337,66 @@ mod rsvp_208 {
         // the toast is one line as wide as its text: a longer one is cut by the flyout's edges
         let g = Gfx::new(false).expect("gfx");
         let (app, ..) = invited();
-        let room = app.w - 2.0 * 12.0 - 24.0;
+        assert_eq!(app.w, 460.0);
         let mut long = vec![];
-        for lang in i18n::LANGS {
-            let tr = i18n::tr(lang);
-            let x = tr.x;
-            for s in [x.rsvp_cancelled, x.rsvp_moved, x.rsvp_gone, x.rsvp_unchecked, x.rsvp_expired, x.rsvp_no_start, x.rsvp_unconfirmed, x.rsvp_still_waiting, x.rsvp_sent] {
-                let w = g.measure(s, 12.0, 500);
-                if w > room { long.push(format!("{lang}: {w:.0} > {room:.0} DIP: {s}")); }
+        // 2.0.10: the default width and 400 DIP, the narrowest flyout (v1.3 kept its width in
+        // 400..680, and an upgrade imports it): at most two lines, never cut
+        for width in [app.w, 400.0] {
+            for lang in i18n::LANGS {
+                let tr = i18n::tr(lang);
+                let x = tr.x;
+                for s in [x.rsvp_cancelled, x.rsvp_moved, x.rsvp_gone, x.rsvp_unchecked, x.rsvp_expired, x.rsvp_no_start, x.rsvp_unconfirmed, x.rsvp_still_waiting, x.rsvp_sent] {
+                    let n = ui::toast_lines(&g, s, width);
+                    if n > 2 { long.push(format!("{lang} at {width:.0} DIP: {n} lines: {s}")); }
+                }
             }
         }
+        // the wrapped lines really are inside the toast: each one no wider than its room
+        let room = 400.0 - 2.0 * 12.0 - 24.0;
+        for lang in i18n::LANGS { for s in [i18n::tr(lang).x.rsvp_unchecked] {
+            if ui::toast_lines(&g, s, 400.0) > 1 { assert!(s.split_whitespace().all(|wd| g.measure(wd, 12.0, 500) <= room)); }
+        } }
         assert!(long.is_empty(), "{}", long.join("\n"));
+    }
+
+    #[test]
+    fn r210_a_failed_answer_stays_on_screen_about_4_s() {
+        // 2.0.9 review: 1.8 s is short for "not sent" plus why; a sent answer stays short
+        use std::time::Duration as D;
+        let (mut app, mut win, tx, _rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        let n = seq_of(&app, "A");
+        on_rsvp_done(&mut app, &tx, &mut None, "A", "accept", n, Err("rsvp:moved".into()));
+        let t0 = app.toast.as_ref().unwrap().1;
+        assert!(app.toast_live_at(t0 + D::from_millis(3800)), "a failure is still readable at 3.8 s");
+        assert!(!app.toast_live_at(t0 + D::from_millis(4100)), "and gone by 4.1 s");
+        handle(Act::Rsvp(app.ek(1), "accept"), &mut app, &mut win, &tx);
+        let n = seq_of(&app, "B");
+        on_rsvp_done(&mut app, &tx, &mut None, "B", "accept", n, Ok(()));
+        let t0 = app.toast.as_ref().unwrap().1;
+        assert!(app.toast_live_at(t0 + D::from_millis(1700)) && !app.toast_live_at(t0 + D::from_millis(1900)), "\"Answer sent\" keeps 1.8 s");
+        // the sync thread could not take the answer: a failure too
+        let (mut app, mut win, tx, rx) = invited();
+        drop(rx);
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        let t0 = app.toast.as_ref().unwrap().1;
+        assert!(app.toast_live_at(t0 + D::from_millis(3800)));
+    }
+
+    #[test]
+    fn r210_answer_messages_use_the_reviewed_wording() {
+        // 2.0.9 review: plainer English, natural Dutch, one Spanish verb for retrying, and the
+        // Portuguese "moved" that reads as a new date
+        let x = |l: &str| i18n::tr(l).x;
+        assert_eq!(x("en").rsvp_expired, "Answer not sent in time, try again");
+        assert!(x("nl").rsvp_moved.contains("het tijdstip van de vergadering is gewijzigd"), "{}", x("nl").rsvp_moved);
+        assert!(x("nl").rsvp_unchecked.contains("vernieuw en probeer opnieuw"), "{}", x("nl").rsvp_unchecked);
+        assert!(x("es").rsvp_unchecked.contains("no se pudo comprobar el calendario, actualiza y reintenta"), "{}", x("es").rsvp_unchecked);
+        let es = x("es");
+        for s in [es.rsvp_expired, es.rsvp_no_start, es.rsvp_unchecked] {
+            assert!(s.ends_with("reintenta") && !s.contains("vuelve a intentar"), "one verb for retrying: {s}");
+        }
+        assert!(x("pt").rsvp_gone.contains("pode ter mudado de data ou sido removida"), "{}", x("pt").rsvp_gone);
     }
 
     #[test]

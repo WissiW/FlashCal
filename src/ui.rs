@@ -93,6 +93,19 @@ impl R {
 }
 
 /// The answer buttons are offered (and an answer is sent) only for a meeting you were invited to
+/// Seconds a toast stays on screen
+pub const TOAST_S: f32 = 1.8;
+/// 2.0.10: an answer that was not sent says why and what to do: about 4 s to read it
+pub const ANSWER_TOAST_S: f32 = 4.0;
+/// Line height of a wrapped toast
+pub const TOAST_LINE_H: f32 = 16.0;
+/// Lines a toast takes in a flyout `w` DIP wide: one when it fits, else wrapped over the width
+/// (2.0.10: the narrowest flyout, 400 DIP, cut long answer messages)
+pub fn toast_lines(g: &Gfx, msg: &str, w: f32) -> u32 {
+    let room = w - 2.0 * 12.0 - 24.0;
+    if g.measure(msg, 12.0, 500) <= room { return 1; }
+    (g.measure_wrap_lh(msg, 12.0, 500, room, TOAST_LINE_H) / TOAST_LINE_H).round().max(1.0) as u32
+}
 pub fn can_rsvp(e: &Event) -> bool { let r = e.resp(); r != "organizer" && r != "none" && !r.is_empty() && !e.id.is_empty() }
 
 /// A feed's delete or colour button and a meeting's Join, Chat or answer act only when shown
@@ -142,6 +155,8 @@ pub struct App {
     pub slots_t0: Instant,
     pub slot_week: bool,
     pub toast: Option<(String, Instant)>,
+    /// seconds the toast stays (TOAST_S, or ANSWER_TOAST_S for an answer that was not sent)
+    pub toast_life: f32,
     pub now_override: Option<DateTime<Local>>,
     pub started: Instant,
     pub syncing: bool,
@@ -203,7 +218,7 @@ impl App {
         let mut a = App {
             cache, source, tr, dark, mica, vis: vec![], sel: Local::now().date_naive(), view: View::Day, query: String::new(),
             search_focus: false, scroll: 0.0, scroll_target: 0.0, detail: None, detail_t0: Instant::now(), slots_open: false,
-            slots_t0: Instant::now(), slot_week: false, toast: None, now_override: None, started: Instant::now(), syncing: false,
+            slots_t0: Instant::now(), slot_week: false, toast: None, toast_life: TOAST_S, now_override: None, started: Instant::now(), syncing: false,
             pinned, w: st.window_width.unwrap_or(460) as f32, h: st.window_height.unwrap_or(760) as f32, st,
             no_anim: false, ring_split: false, data_ver: 0, empty_day: std::cell::Cell::new(None),
             pop: Pop::None, pop_t0: Instant::now(), menu: 0, month_view: Local::now().date_naive(), month_for_create: false,
@@ -211,6 +226,8 @@ impl App {
             focus: Field::None, capturing_hotkey: false, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, busy_t: [None; 4], has_workiq: true, link_pending: None,
             rsvp_pending: vec![], rsvp_seq: 0, reduce_motion: false,
         };
+        // a failure the worker saved in cache.json (2.0.10) is still the state at the next start
+        a.sync_failed = a.cache.sync_failed;
         a.refresh_visible();
         a
     }
@@ -273,7 +290,12 @@ impl App {
         self.sel = d;
         self.initial_scroll();
     }
-    pub fn toast(&mut self, s: &str) { self.toast = Some((s.to_string(), Instant::now())); }
+    pub fn toast(&mut self, s: &str) { self.toast = Some((s.to_string(), Instant::now())); self.toast_life = TOAST_S; }
+    /// A message that says what went wrong and what to do (an answer not sent): longer on screen
+    pub fn toast_long(&mut self, s: &str) { self.toast(s); self.toast_life = ANSWER_TOAST_S; }
+    /// Is the toast on screen at `now`?
+    pub fn toast_live_at(&self, now: Instant) -> bool { self.toast.as_ref().map(|(_, t0)| now.saturating_duration_since(*t0).as_secs_f32() < self.toast_life).unwrap_or(false) }
+    fn toast_live(&self) -> bool { self.toast_live_at(Instant::now()) }
 
     /// "Données du 09:42, incomplètes" when the data behind free slots is doubtful: last sync
     /// failed, partial (a page, a calendar or an ICS feed missing) or older than 15 minutes.
@@ -445,7 +467,7 @@ impl App {
     /// Overlays (sheet, popover, toast) are drawn in one immediate pass; otherwise the window
     /// is split in a base layer (chrome) and a scrolled content surface moved by DirectComposition.
     pub fn overlay_active(&self) -> bool {
-        self.detail.is_some() || self.slots_open || self.pop != Pop::None || self.toast.as_ref().map(|(_, t0)| t0.elapsed().as_secs_f32() < 1.8).unwrap_or(false)
+        self.detail.is_some() || self.slots_open || self.pop != Pop::None || self.toast_live()
     }
 
     fn body_model(&self) -> Body {
@@ -615,15 +637,20 @@ impl App {
         if let Some(i) = self.detail { self.detail_sheet(g, f, t, w, h, i); }
         if let Some((msg, t0)) = &self.toast {
             let age = t0.elapsed().as_secs_f32();
-            if age < 1.8 {
-                let a = if age < 0.15 { age / 0.15 } else if age > 1.5 { (1.8 - age) / 0.3 } else { 1.0 };
-                let tw = g.measure(msg, 12.0, 500) + 24.0;
+            let life = self.toast_life;
+            if age < life {
+                let a = if age < 0.15 { age / 0.15 } else if age > life - 0.3 { (life - age) / 0.3 } else { 1.0 };
+                // 2.0.10: one line when it fits, otherwise wrapped over the flyout's width
+                let lines = toast_lines(g, msg, w);
+                let room = w - 2.0 * 12.0 - 24.0;
+                let (tw, th) = if lines <= 1 { (g.measure(msg, 12.0, 500) + 24.0, 32.0) } else { (room + 24.0, 16.0 + TOAST_LINE_H * lines as f32) };
                 let tx = (w - tw) / 2.0;
-                let ty = h - FOOTER - 44.0;
-                g.shadow(tx, ty, tw, 32.0, 8.0, t.shadow.with_alpha(a), 10.0, 6.0);
-                g.fill_rr(tx, ty, tw, 32.0, 8.0, t.popover.with_alpha(a));
-                g.stroke_rr(tx, ty, tw, 32.0, 8.0, t.border_strong.with_alpha(a), 1.0);
-                g.text(msg, 12.0, 500, tx, ty, tw, 32.0, t.ink.with_alpha(a), Align::Center);
+                let ty = h - FOOTER - 44.0 - (th - 32.0);
+                g.shadow(tx, ty, tw, th, 8.0, t.shadow.with_alpha(a), 10.0, 6.0);
+                g.fill_rr(tx, ty, tw, th, 8.0, t.popover.with_alpha(a));
+                g.stroke_rr(tx, ty, tw, th, 8.0, t.border_strong.with_alpha(a), 1.0);
+                if lines <= 1 { g.text(msg, 12.0, 500, tx, ty, tw, th, t.ink.with_alpha(a), Align::Center); }
+                else { g.text_center_wrap(msg, 12.0, 500, tx + 12.0, ty, room, th, t.ink.with_alpha(a)); }
                 f.animating = true;
             }
         }
@@ -1310,7 +1337,7 @@ impl App {
         // In place (redrawn with the frame) when it would not look the same on top: the sheet
         // still moving, a toast that may cover it, or the box cut by the sheet's edge
         let inside = f.clip.map(|c| c.x <= rx && c.y <= ry && rx + RING_BOX <= c.x + c.w && ry + RING_BOX <= c.y + c.h).unwrap_or(true);
-        let toast = self.toast.as_ref().map(|(_, t)| t.elapsed().as_secs_f32() < 1.8).unwrap_or(false);
+        let toast = self.toast_live();
         if self.ring_split && inside && !toast && g.transform_is_identity() { f.ring = Some(RingSpec { x: rx, y: ry, c, t0 }); }
         else { self.draw_ring(g, rx, ry, c, t0); f.ring_inline = true; }
         if fits { g.text(lbl, 12.0, 500, bx, y, bw, 28.0, c, Align::Center); }
@@ -1957,6 +1984,32 @@ mod tests {
         let mut a = app_at("2026-12-16 10:00", 2, None);
         a.sync_failed = true;
         assert!(a.slots_copy_text().contains("Données du 09:58"), "{}", a.slots_copy_text());
+    }
+
+    #[test]
+    fn r210_a_failure_saved_by_the_last_run_shows_as_failed_at_the_next_start() {
+        // 2.0.10 review B1: the worker saves a failed sync; the next start reads it from
+        // cache.json and says so, with the events of the last good sync still on screen
+        let mut a = app_at("2026-12-16 10:00", 2, None);
+        let mut c = a.cache.clone();
+        c.events = vec![ev("k", "main", "2026-12-16T13:00:00Z", "2026-12-16T13:30:00Z", false)];
+        c.last_error = Some("workiq:exited".into());
+        c.sync_failed = true;
+        let n = a.now_override;
+        a = App::new(c, "test", a.st.clone(), true);
+        a.now_override = n;
+        assert!(a.sync_failed, "the saved failure is the flyout's state");
+        let note = a.data_note().unwrap_or_default();
+        assert!(note.contains("dernière synchro en échec"), "{note}");
+        assert_eq!(a.error_bar_text().as_deref(), Some(a.tr.x.workiq_failed), "the warning bar names it");
+        assert_eq!(a.cache.events.len(), 1, "no event lost");
+        // a partial sync saved (a page missing) stays "incomplete", not "failed"
+        let mut c = a.cache.clone();
+        c.last_error = Some("workiq:pages:1".into());
+        c.sync_failed = false;
+        let mut b = App::new(c, "test", a.st.clone(), true);
+        b.now_override = n;
+        assert!(!b.sync_failed && b.data_note().unwrap_or_default().contains("incomplètes"));
     }
 
     fn ev(id: &str, cal: &str, start: &str, end: &str, all_day: bool) -> Event {
