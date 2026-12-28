@@ -1,5 +1,5 @@
 //! UI strings and dates in the five languages of v1.3 (generated tables in i18n_gen.rs), and
-//! Simplified Chinese as a beta since 2.0.12 (i18n_zh.rs).
+//! Simplified Chinese since 2.0.12 (i18n_zh.rs, reviewed by a native speaker in 2.0.13).
 
 use crate::i18n_gen::{self, DateFmt, P, S};
 use chrono::{Datelike, NaiveDate};
@@ -50,21 +50,24 @@ pub struct Tr {
 
 /// The UI languages, in the order of the Settings list (ui::LANG_NAMES)
 pub const LANGS: [&str; 6] = ["fr", "en", "es", "nl", "pt", ZH];
-/// Simplified Chinese (2.0.12, beta: native review in progress, issue #2)
+/// Simplified Chinese (2.0.12; Beta label removed in 2.0.14)
 pub const ZH: &str = "zh-Hans";
-/// A language only partly reviewed by a native speaker: shown as Beta (Simplified Chinese: 18 of
-/// 164 strings reviewed in 2.0.13)
+/// The languages Settings lists as Beta (none since 2.0.14). A future language goes here until
+/// a native speaker reviews it
 #[cfg(test)]
-pub fn is_beta(lang: &str) -> bool { lang == ZH }
+const BETA: [&str; 0] = [];
+#[cfg(test)]
+pub fn is_beta(lang: &str) -> bool { BETA.contains(&lang) }
 
-/// Simplified Chinese locale names (zh-CN, zh-SG, zh-Hans, zh-Hans-*, bare zh) -> Some(ZH).
+/// Simplified Chinese locale names (zh-CN, zh-SG, zh-Hans, zh-Hans-*, bare zh, and zh-CHS, the
+/// legacy Windows name) -> Some(ZH).
 /// Traditional ones (zh-TW, zh-HK, zh-MO, zh-Hant, zh-Hant-*) -> None: never Simplified
 fn zh_hans(l: &str) -> Option<&'static str> {
     let l = l.to_ascii_lowercase().replace('_', "-");
     let mut p = l.split('-');
     if p.next() != Some("zh") { return None; }
     match p.next() {
-        None | Some("cn") | Some("sg") | Some("hans") => Some(ZH),
+        None | Some("cn") | Some("sg") | Some("hans") | Some("chs") => Some(ZH),
         _ => None,
     }
 }
@@ -412,11 +415,22 @@ mod tests {
     }
 
     #[test]
-    fn zh2_the_language_list_shows_simplified_chinese_as_beta() {
+    fn zh2_the_language_list_shows_simplified_chinese_without_beta() {
+        // 2.0.14: reviewed by a native speaker, as on the Store listing
         let i = LANGS.iter().position(|l| *l == "zh-Hans").expect("zh-Hans listed");
         assert_eq!(crate::ui::LANG_NAMES.len(), LANGS.len());
-        assert_eq!(crate::ui::LANG_NAMES[i], "简体中文 (Beta)");
-        assert!(is_beta("zh-Hans") && !is_beta("fr") && !is_beta("en"));
+        assert_eq!(crate::ui::LANG_NAMES[i], "简体中文");
+        assert!(!crate::ui::LANG_NAMES.iter().any(|n| n.contains("Beta")), "{:?}", crate::ui::LANG_NAMES);
+        assert!(LANGS.iter().all(|l| !is_beta(l)), "no beta language");
+    }
+
+    #[test]
+    fn zh15_the_legacy_windows_name_zh_chs_is_simplified_chinese() {
+        for l in ["zh-CHS", "zh-chs", "zh_CHS"] { assert_eq!(norm(l), "zh-Hans", "{l}"); }
+        assert_eq!(pick_auto("en-ie", "zh-chs"), "zh-Hans");
+        assert_eq!(default_language_for_ui("zh-CHS"), "zh-Hans");
+        // the legacy Traditional name and the Traditional regions stay English
+        for l in ["zh-CHT", "zh-TW", "zh-HK", "zh-MO", "zh-Hant", "zh-Hant-TW"] { assert_eq!(norm(l), "en", "{l}"); assert_eq!(default_language_for_ui(l), "en", "{l}"); }
     }
 
     #[test]

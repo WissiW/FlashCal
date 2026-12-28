@@ -115,6 +115,17 @@ pub fn oof_prefix(oof: bool, emoji_ok: bool, avail: f32, full: f32, palm: f32, t
     if avail >= full + title4 { OofPrefix::Full } else if avail >= palm + title4 { OofPrefix::Palm } else { OofPrefix::None }
 }
 /// The prefix an out-of-office title gets when drawn in `avail` DIP at this size and weight
+/// The card's second line: the location, else the organizer. An ICS feed stores a missing one
+/// as "" (golden ics.json), so blank text counts as none: a card without a second line is the
+/// 36 DIP one-line card, with the time and title on the same line.
+fn card_subtitle(e: &Event) -> Option<&str> {
+    e.location.as_deref().filter(|s| !s.trim().is_empty())
+        .or_else(|| e.organizer_name.as_deref().filter(|s| !s.trim().is_empty()))
+}
+
+/// Height of an Agenda card: 52 DIP with a second line, 36 without.
+fn agenda_row_h(e: &Event) -> f32 { if card_subtitle(e).is_some() { 52.0 } else { 36.0 } }
+
 fn oof_pre(g: &Gfx, e: &Event, size: f32, weight: u32, avail: f32) -> OofPrefix {
     if !e.is_oof() || !g.emoji_ok() { return OofPrefix::None; }
     let t4: String = e.title.chars().take(4).collect();
@@ -314,6 +325,8 @@ impl App {
     }
     pub fn toast(&mut self, s: &str) { self.toast = Some((s.to_string(), Instant::now())); self.toast_life = TOAST_S; }
     /// A message that says what went wrong and what to do (an answer not sent): longer on screen
+    /// A menu or panel of the header is open: no header tooltip, it would sit behind it (2.0.14)
+    pub fn tips_blocked(&self) -> bool { self.pop != Pop::None || self.slots_open || self.menu != 0 }
     pub fn toast_long(&mut self, s: &str) { self.toast(s); self.toast_life = ANSWER_TOAST_S; }
     /// Is the toast on screen at `now`?
     pub fn toast_live_at(&self, now: Instant) -> bool { self.toast.as_ref().map(|(_, t0)| now.saturating_duration_since(*t0).as_secs_f32() < self.toast_life).unwrap_or(false) }
@@ -516,9 +529,7 @@ impl App {
                 for (_, list) in groups {
                     y += 18.0 + 4.0 + 1.0 + 6.0;
                     for &i in list {
-                        let e = &self.cache.events[i];
-                        let has_sub = e.location.as_deref().filter(|s| !s.is_empty()).or(e.organizer_name.as_deref()).is_some();
-                        y += if has_sub { 52.0 } else { 36.0 } + 4.0;
+                        y += agenda_row_h(&self.cache.events[i]) + 4.0;
                     }
                     y += 10.0;
                 }
@@ -1084,8 +1095,7 @@ impl App {
             15.0
         };
         if h >= 38.0 {
-            let sub = e.location.as_deref().filter(|s| !s.is_empty()).or(e.organizer_name.as_deref());
-            if let Some(s) = sub {
+            if let Some(s) = card_subtitle(e) {
                 let sy = y + 3.0 + title_h + 1.0;
                 if sy + 14.0 <= y + h + 2.0 { g.text(s, 11.0, 400, tx, sy, x + w - 6.0 - tx, 15.0, muted, Align::Left); }
             }
@@ -1111,8 +1121,9 @@ impl App {
             for &i in list {
                 let e = &self.cache.events[i];
                 let c = event_colors(e.color_preset.as_deref(), t.dark);
-                let has_sub = e.location.as_deref().filter(|s| !s.is_empty()).or(e.organizer_name.as_deref()).is_some();
-                let rh = if has_sub { 52.0 } else { 36.0 };
+                let sub = card_subtitle(e);
+                let has_sub = sub.is_some();
+                let rh = agenda_row_h(e);
                 let (x, rw) = (12.0, w - 24.0);
                 if y + rh >= top && y <= bottom {
                     let hov = f.hov(x, y, rw, rh);
@@ -1141,8 +1152,7 @@ impl App {
                     let ty = if has_sub { y + 8.0 } else { y + 9.0 };
                     let pre = oof_pre(g, e, 12.5, 600, right - bx);
                     if e.is_declined() { g.text_strike_p(pre, &e.title, 12.5, 600, bx, ty, right - bx, 18.0, t.muted); } else { g.text_p(pre, &e.title, 12.5, 600, bx, ty, right - bx, 18.0, t.ink, Align::Left); }
-                    if has_sub {
-                        let s = e.location.as_deref().filter(|s| !s.is_empty()).or(e.organizer_name.as_deref()).unwrap_or("");
+                    if let Some(s) = sub {
                         g.text(s, 11.5, 400, bx, y + 26.0, right - bx, 17.0, t.muted, Align::Left);
                     }
                 }
@@ -2033,7 +2043,7 @@ fn known_ics_code(code: &str) -> bool {
 }
 
 /// i18n::LANGS as the Settings list shows them; a beta language says so
-pub const LANG_NAMES: [&str; 6] = ["Français", "English", "Español", "Nederlands", "Português", "简体中文 (Beta)"];
+pub const LANG_NAMES: [&str; 6] = ["Français", "English", "Español", "Nederlands", "Português", "简体中文"];
 /// `minutes`: "{} min" (i18n X::minutes)
 pub fn reminder_label(m: u32, off: &str, minutes: &str) -> String { if m == 0 { off.into() } else { Tr::fill(minutes, m) } }
 
@@ -2303,6 +2313,80 @@ mod tests {
         let mut b = App::new(c, "test", a.st.clone(), true);
         b.now_override = n;
         assert!(!b.sync_failed && b.data_note().unwrap_or_default().contains("incomplètes"));
+    }
+
+    fn sub_ev(loc: Option<&str>, org: Option<&str>) -> Event {
+        let mut e = ev("s1", "main", "2026-12-16T11:00:00Z", "2026-12-16T12:00:00Z", false);
+        e.location = loc.map(String::from);
+        e.organizer_name = org.map(String::from);
+        e
+    }
+
+    #[test]
+    fn r214_agenda_card_has_no_second_line_for_an_ics_event_without_location_or_organizer() {
+        // an ICS feed stores a missing location and organizer as "" (tests/golden/ics.json)
+        let e = sub_ev(Some(""), Some(""));
+        assert_eq!(card_subtitle(&e), None);
+        assert_eq!(agenda_row_h(&e), 36.0);
+    }
+
+    #[test]
+    fn r214_agenda_card_no_location_and_an_empty_organizer_is_one_line() {
+        let e = sub_ev(None, Some(""));
+        assert_eq!(card_subtitle(&e), None);
+        assert_eq!(agenda_row_h(&e), 36.0);
+    }
+
+    #[test]
+    fn r214_agenda_card_blank_location_and_organizer_count_as_none() {
+        let e = sub_ev(Some("  \t"), Some(" "));
+        assert_eq!(card_subtitle(&e), None);
+        assert_eq!(agenda_row_h(&e), 36.0);
+    }
+
+    #[test]
+    fn r214_agenda_card_empty_location_falls_back_to_the_organizer() {
+        let e = sub_ev(Some(""), Some("Alice"));
+        assert_eq!(card_subtitle(&e), Some("Alice"));
+        assert_eq!(agenda_row_h(&e), 52.0);
+    }
+
+    #[test]
+    fn r214_agenda_card_location_comes_before_the_organizer() {
+        let e = sub_ev(Some("Room 1"), Some("Alice"));
+        assert_eq!(card_subtitle(&e), Some("Room 1"));
+        assert_eq!(agenda_row_h(&e), 52.0);
+    }
+
+    #[test]
+    fn r214_agenda_content_is_16_dip_shorter_per_ics_event_without_location_or_organizer() {
+        let mut a = app_at("2026-12-16 10:00", 2, None);
+        a.view = View::Agenda;
+        let mut c = a.cache.clone();
+        c.events = vec![sub_ev(Some("Room 1"), Some("Alice")), sub_ev(Some("Room 1"), Some("Alice"))];
+        c.events[1].id = "s2".into();
+        let n = a.now_override;
+        let mut two = App::new(c.clone(), "test", a.st.clone(), true);
+        two.now_override = n; two.sel = a.sel; two.view = View::Agenda;
+        let h2 = two.body_height(&two.body_model());
+        for e in c.events.iter_mut() { e.location = Some(String::new()); e.organizer_name = Some(String::new()); }
+        let mut one = App::new(c, "test", a.st.clone(), true);
+        one.now_override = n; one.sel = a.sel; one.view = View::Agenda;
+        let h1 = one.body_height(&one.body_model());
+        assert_eq!(h2 - h1, 32.0, "two empty-metadata ICS events: 2 x 16 DIP less ({h2} -> {h1})");
+    }
+
+    #[test]
+    fn r214_all_day_label_fits_a_one_line_agenda_card_in_every_language() {
+        // an all-day ICS event without location or organizer is now a 36 DIP card: its wrapped
+        // "All day" label (74 DIP wide, 15 DIP lines) must stay at 2 lines or less
+        let g = Gfx::new(false).unwrap();
+        for l in crate::i18n::LANGS {
+            let t = crate::i18n::tr(l);
+            let lines = g.measure_wrap_lh(t.all_day, 11.5, 400, 74.0, 15.0) / 15.0;
+            let th = g.measure_wrap(t.all_day, 11.5, 400, 74.0);
+            assert!(lines <= 2.0 && th <= 36.0 - 4.0, "{l}: \"{}\" takes {lines} lines, {th} DIP", t.all_day);
+        }
     }
 
     fn ev(id: &str, cal: &str, start: &str, end: &str, all_day: bool) -> Event {
@@ -2609,7 +2693,7 @@ mod reopen_tests {
     fn zh7_every_string_drawn_in_chinese_is_chinese() {
         let (drawn, a) = drawn_everywhere(&|| app_zh("zh-Hans"));
         assert!(drawn.len() > 200, "{} strings drawn", drawn.len());
-        // the copied free slots stay English until the native review (tr_outbound): shown as copied
+        // the copied free slots are drawn as they are copied (tr_outbound, Chinese since 2.0.13)
         let outbound = a.slots().1;
         let mut left: Vec<&String> = drawn.iter().filter(|s| !is_data_or_name(s, &a) && !has_cjk(s) && **s != outbound && !s.starts_with("Availability (")).collect();
         left.sort(); left.dedup();

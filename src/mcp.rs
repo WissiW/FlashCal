@@ -538,13 +538,19 @@ pub fn rsvp(m: &mut Mcp, event_id: &str, verb: &str) -> Result<(), String> {
 /// The reply to an answer: refused when Work IQ flags an error or any status it gives (its own
 /// or one item's) is not 2xx. `call` lets an error with per-item results through for batched
 /// fetches; an answer must not read as sent then (2.0.10). Short codes only, never the reply text.
+/// 2.0.14: a status given as text ("403") counts, an item that carries an error is refused, and
+/// a reply given only as JSON text is read like structured content.
 pub fn answer_reply(r: &Value) -> Result<(), String> {
-    let code = |v: &Value| v.get("statusCode").or(v.get("status")).and_then(|c| c.as_i64());
+    let code = |v: &Value| v.get("statusCode").or(v.get("status")).and_then(|c| c.as_i64().or_else(|| c.as_str().and_then(|s| s.trim().parse().ok())));
     let bad = |c: i64| !(200..=299).contains(&c);
-    let sc = r.get("structuredContent");
+    let has_error = |v: &Value| v.get("error").is_some_and(|e| !e.is_null());
+    let text_json = r.get("content").and_then(|c| c.as_array()).and_then(|a| a.iter().filter_map(|c| c.get("text")?.as_str())
+        .find_map(|t| { let t = t.trim(); if t.starts_with('{') { serde_json::from_str::<Value>(t).ok() } else { None } }));
+    let sc = r.get("structuredContent").filter(|v| v.is_object()).or(text_json.as_ref());
     if let Some(c) = sc.and_then(code).filter(|c| bad(*c)) { return Err(format!("workiq:tool:do_action:{c}")); }
     let items = sc.and_then(|s| s.get("results")).and_then(|a| a.as_array()).cloned().unwrap_or_default();
     if let Some(c) = items.iter().filter_map(code).find(|c| bad(*c)) { return Err(format!("workiq:tool:do_action:{c}")); }
+    if sc.is_some_and(has_error) || items.iter().any(has_error) { return Err("workiq:tool:do_action".into()); }
     if r.get("isError").and_then(|b| b.as_bool()) == Some(true) { return Err("workiq:tool:do_action".into()); }
     Ok(())
 }
@@ -1678,6 +1684,33 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         // a short code only: the reply's text never reaches the UI or the log
         let e = answer_reply(&json!({"isError": true, "structuredContent": {"results": [{"statusCode": 403, "error": {"message": "Mailbox of someone@example.com"}}]}})).unwrap_err();
         assert!(e.starts_with("workiq:") && !e.contains('@'), "{e}");
+    }
+
+    #[test]
+    fn n14_a_refused_answer_in_any_shape_is_never_answer_sent() {
+        // 2.0.13 review question: can a refused do_action reply with isError and per-item
+        // statuses read as sent? No: isError fails whatever the items say (kept here)...
+        for r in [
+            json!({"isError": true, "structuredContent": {"results": [{"statusCode": 202}, {"statusCode": 202}]}}),
+            json!({"isError": true, "structuredContent": {"statusCode": 202, "results": [{"statusCode": 200}]}}),
+        ] { assert!(answer_reply(&r).is_err(), "{r}"); }
+        // ...but a refusal without isError passed when its status was text, when an item carried
+        // only an error, or when the reply came back as JSON text
+        let refused = [
+            json!({"structuredContent": {"results": [{"statusCode": "403"}]}}),
+            json!({"structuredContent": {"status": "500"}}),
+            json!({"structuredContent": {"results": [{"error": {"code": "ErrorAccessDenied"}}]}}),
+            json!({"content": [{"type": "text", "text": "{\"statusCode\":403,\"error\":{\"code\":\"ErrorAccessDenied\"}}"}]}),
+            json!({"content": [{"type": "text", "text": "{\"results\":[{\"statusCode\":409}]}"}]}),
+        ];
+        for r in refused { assert!(answer_reply(&r).is_err(), "{r}"); }
+        let sent = [
+            json!({"structuredContent": {"results": [{"statusCode": "202"}]}}),
+            json!({"structuredContent": {"results": [{"statusCode": 202, "error": null}]}}),
+            json!({"content": [{"type": "text", "text": "{\"statusCode\":202}"}]}),
+            json!({"content": [{"type": "text", "text": "Action completed"}]}),
+        ];
+        for r in sent { assert_eq!(answer_reply(&r), Ok(()), "{r}"); }
     }
 
 }

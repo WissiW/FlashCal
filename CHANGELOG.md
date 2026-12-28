@@ -8,27 +8,33 @@ All notable changes to FlashCal are documented in this file.
 - When the flyout hides, the Work IQ helper closes at the next once-a-minute check, so it can stay up to 60 s longer than needed.
 - The answer ring sits in its own layer, which Windows may show one frame after or before the rest of the flyout when the sheet closes or a message appears. A fix draws that view in a layer too, a change to the drawing code.
 - "Calendar could not be checked" looks only at the last sync: a clean quick sync after a partial full sync turns a missing meeting into "may have moved or been removed". Nothing is sent in either case.
-- `--cmdpal-join` refuses event ids that hold `@` or `/`, which some ICS feeds use: their meetings can be joined from the flyout but not from the Command Palette.
-- "No reply from Outlook yet, still waiting" and the 10-minute "not confirmed" message still last 1.8 s.
-- `--cmdpal-join` still opens a meeting that has already ended (the flyout's Join button is gone by then).
 - When settings.json is corrupt or locked, `--cmdpal-json` answers with the default settings (default calendar, default working hours), so its free slots can differ from what the user set.
-- `hasJoinLink` is true for any link in the meeting, while `--cmdpal-join` opens only what the Join button opens: a meeting with a non-meeting link shows a Join action that is then refused (exit 3), and a link found only in the invitation is not flagged.
 - Emoji typed in a title (a Christmas tree in "Annual Leave") are still drawn in one colour; only the out-of-office emoji are in colour.
 - The "Live now" banner shows an out-of-office block without the palm tree, sea and sun.
 - The out-of-office emoji are kept after a Windows update that redraws the emoji font; deleting `emoji-*.bin` in the data folder makes them again.
-- Simplified Chinese stays a beta: a native speaker reviewed the 18 strings asked in issue #2; the other strings are not reviewed yet.
 - The notification that explains how to reopen the flyout cannot tell whether the tray icon is really hidden under ^: it is shown once in any case.
 - Traditional Chinese (zh-TW, zh-HK, zh-MO) is not offered; those Windows languages keep English.
 - Typing with Microsoft Pinyin was tested with its message sequence, not with the IME on a real keyboard on the release PC (the Chinese language features need an administrator).
-- Search does not fold full-width and half-width letters (ＡＢＣ and ABC are different).
 - Free slots skip weekends as before: China's public holidays and make-up workdays (调休) are not known.
-- At startup, the notification that says the shortcut is taken is sent before FlashCal registers its notification name, so on a first run Windows may drop it.
-- The one-time notifications (how to reopen the flyout, shortcut taken) are marked as shown before Windows delivers them, and when only the tray balloon could be used the log still says "not shown".
-- A header button's tooltip can still appear behind a menu opened by a click less than 600 ms after the pointer came to rest on it.
-- Attendees separated with ､ (half-width), | or 。 are read as one address.
-- An attendee typed as a name and an address together (张三<a@x.com>) is sent as typed, not as the address alone.
-- An attendee address typed with a full-width ＠ is dropped without a message.
-- The old Windows language name zh-CHS keeps English instead of Simplified Chinese.
+
+## [v2.0.14] - 2026-12-28
+
+Simplified Chinese without the Beta label, and small fixes from the 2.0.13 review.
+
+### Changed
+- Simplified Chinese is no longer marked Beta in Settings, as on the Store listing. Wording feedback on any string is still welcome in [issue #2](https://github.com/WissiW/FlashCal/issues/2).
+- Search matches full-width letters and digits with half-width ones: ＡＢＣ finds ABC and the other way round. The titles shown do not change.
+- New event attendees: `､`, `|` and `。` separate addresses too, `张三 <a@example.com>` sends the address alone, and an address typed with a full-width `＠` works (it was dropped without a message).
+- A Windows that reports its language with the old name zh-CHS gets Simplified Chinese (zh-CHT and the Traditional Chinese regions keep English).
+- "No reply from Outlook yet, still waiting" and the 10-minute "not confirmed" message stay 4 s on screen, like the other answer messages (1.8 s before).
+- Command Palette: `--cmdpal-join` accepts event ids with `@` or `/`, used by some ICS feeds, and still refuses any raw URL or path and any id not in FlashCal's cache. A meeting that has ended is refused with exit code 2 (`"reason": "meeting-ended"`), as the live banner drops ended meetings. `hasJoinLink` is now true exactly when the Join button has a meeting link to open (a link found in the invitation counts, a plain web page does not). Field names, schemaVersion 1 and exit codes 0, 2 and 3 do not change.
+
+### Fixed
+- On a first run, the notification that says the shortcut is taken could be dropped by Windows: FlashCal now registers its notification name first.
+- The one-time notifications (how to reopen the flyout, shortcut taken) were marked as shown even when Windows showed nothing. They are now marked only once a notification or the tray balloon said them, and the log says which.
+- A header button's tooltip could appear behind the menu opened by a click less than 600 ms after the pointer rested on it. A click now cancels it, and no header tooltip shows while a menu or the free slots panel is open.
+- An answer to an invitation refused with a status given as text, an error on one item, or a reply given only as text could read as sent. It now says it was not confirmed.
+- In the Agenda, an ICS event with no location and no organizer got a card with room for an empty second line, so its time sat lower than its title. It is now a one-line card with the time and title side by side. Reported by [@gensm](https://github.com/gensm).
 
 ## [v2.0.13] - 2026-12-28
 
@@ -302,7 +308,8 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
-[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.13...HEAD
+[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.14...HEAD
+[v2.0.14]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.14
 [v2.0.13]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.13
 [v2.0.12]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.12
 [v2.0.11]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.11

@@ -254,14 +254,21 @@ pub fn agenda(events: &[Event], vis: &[usize], start: NaiveDate) -> Vec<(NaiveDa
     out
 }
 
+/// Full-width ASCII (U+FF01..U+FF5E, typed with a Chinese keyboard) as half-width, for matching
+/// only (2.0.14): ＡＢＣ finds ABC and the reverse. The text drawn or kept never changes
+pub fn fold_width(s: &str) -> String {
+    s.chars().map(|c| match c { '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c), _ => c }).collect()
+}
+
 pub fn search(events: &[Event], vis: &[usize], q: &str) -> Vec<(NaiveDate, Vec<usize>)> {
-    let q = q.trim().to_lowercase();
+    let key = |s: &str| fold_width(s).to_lowercase();
+    let q = key(q.trim());
     let mut hits: Vec<usize> = vis.iter().copied().filter(|&i| {
         let e = &events[i];
-        e.title.to_lowercase().contains(&q)
-            || e.location.as_deref().unwrap_or("").to_lowercase().contains(&q)
-            || e.organizer_name.as_deref().unwrap_or("").to_lowercase().contains(&q)
-            || e.attendees.iter().any(|a| a.name.as_deref().unwrap_or("").to_lowercase().contains(&q) || a.email.as_deref().unwrap_or("").to_lowercase().contains(&q))
+        key(&e.title).contains(&q)
+            || key(e.location.as_deref().unwrap_or("")).contains(&q)
+            || key(e.organizer_name.as_deref().unwrap_or("")).contains(&q)
+            || e.attendees.iter().any(|a| key(a.name.as_deref().unwrap_or("")).contains(&q) || key(a.email.as_deref().unwrap_or("")).contains(&q))
     }).collect();
     hits.sort_by_key(|&i| events[i].s);
     hits.truncate(60);
@@ -322,4 +329,25 @@ pub fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     if s2 != Equal { return s2; }
     let upper = |s: &str| s.chars().map(|c| c.is_uppercase()).collect::<Vec<bool>>();
     upper(a).cmp(&upper(b)).then(a.cmp(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(title: &str, s: i64) -> Event { Event { title: title.into(), s, e: s + 1800, ..Default::default() } }
+
+    #[test]
+    fn zh14_search_folds_full_width_letters_and_digits_for_matching_only() {
+        let evs = vec![ev("ABC review 2027", 1_798_000_000), ev("ＱＢＲ 第１季度", 1_798_003_600), ev("Lunch", 1_798_007_200)];
+        let vis = vec![0, 1, 2];
+        let hit = |q: &str| search(&evs, &vis, q).into_iter().flat_map(|(_, v)| v).collect::<Vec<usize>>();
+        assert_eq!(hit("ＡＢＣ"), vec![0], "full-width query, half-width title");
+        assert_eq!(hit("ａｂｃ"), vec![0]);
+        assert_eq!(hit("２０２７"), vec![0]);
+        assert_eq!(hit("qbr"), vec![1], "half-width query, full-width title");
+        assert_eq!(hit("第1季度"), vec![1]);
+        assert_eq!(hit("lunch"), vec![2], "plain search unchanged");
+        assert_eq!(evs[1].title, "ＱＢＲ 第１季度", "the title is drawn and kept as typed");
+    }
 }

@@ -1036,28 +1036,9 @@ fn main() {
         if _instance.is_some() { let _ = SetPropW(hwnd, READY_PROP, Some(HANDLE(1 as *mut _))); }
         app.hotkey_ok = hk_ok;
         if !hk_ok { let m = app.tr.s.shortcut_conflict; app.toast(m); }
-        // 2.0.13 (issue #2): the in-flyout message is lost when the flyout starts hidden (start
-        // with Windows): a shortcut taken by another app is said once in a notification too
-        if !offscreen {
-            let before = app.st.hotkey_warned.clone();
-            let chord = app.st.rust_hotkey.clone();
-            let due = hotkey_warning_due(&mut app.st, &chord, hk_ok);
-            if app.st.hotkey_warned != before { settings_changed(&mut app, &worker); }
-            if due {
-                let (title, body) = hotkey_taken_text(&app.tr, &chord);
-                let r = notify::hint_toast(&title, &body, None);
-                if r.is_err() && tray_ok { tray_balloon(&mut nid, &title, &body); }
-                model::log(&format!("[ui] shortcut taken: {}", if r.is_ok() { "said in a notification" } else { "notification not shown" }));
-            }
-        }
-        model::log(&format!("[ui] first frame {:.0}ms after process start (data {:.0}ms, gfx {:.0}ms)", since_process_start_ms(), t_data, t_gfx));
-        let mut down: Option<Option<Act>> = None;
-        // 2.0.7: the last loop's visibility (warm-up on show) and the ring timer's state
-        let mut was_visible = win.visible;
-        let mut spin_on: Option<u32> = None;
-        let mut notified: std::collections::HashSet<String> = std::collections::HashSet::new();
         // v1.3 start: the AUMID key and the start-with-Windows entry follow the settings. The
-        // sandboxed packaging test does it too (its registry writes are redirected)
+        // sandboxed packaging test does it too (its registry writes are redirected). Before the
+        // shortcut notification below: Windows drops one sent before the AUMID exists (2.0.14)
         if !offscreen || notify::sandbox().is_some() {
             notify::register_aumid();
             // 2.0.10: where the Command Palette extension finds this exe (only when it moved)
@@ -1069,6 +1050,25 @@ fn main() {
             let ok = notify::apply_autostart(app.st.auto_start);
             model::log(&format!("[ui] start with Windows {} ({})", if app.st.auto_start { "on" } else { "off" }, if ok { "applied" } else { "registry refused" }));
         }
+        // 2.0.13 (issue #2): the in-flyout message is lost when the flyout starts hidden (start
+        // with Windows): a shortcut taken by another app is said once in a notification too
+        if !offscreen {
+            let before = app.st.hotkey_warned.clone();
+            let chord = app.st.rust_hotkey.clone();
+            if hotkey_warning_due(&mut app.st, &chord, hk_ok) {
+                let (title, body) = hotkey_taken_text(&app.tr, &chord);
+                let said = say_once(&mut nid, tray_ok, &title, &body, None);
+                note_hotkey_warned(&mut app.st, &chord, said);
+                model::log(&format!("[ui] shortcut taken: {}", said.log()));
+            }
+            if app.st.hotkey_warned != before { settings_changed(&mut app, &worker); }
+        }
+        model::log(&format!("[ui] first frame {:.0}ms after process start (data {:.0}ms, gfx {:.0}ms)", since_process_start_ms(), t_data, t_gfx));
+        let mut down: Option<Option<Act>> = None;
+        // 2.0.7: the last loop's visibility (warm-up on show) and the ring timer's state
+        let mut was_visible = win.visible;
+        let mut spin_on: Option<u32> = None;
+        let mut notified: std::collections::HashSet<String> = std::collections::HashSet::new();
         if !offscreen { SetTimer(Some(hwnd), 6, 30_000, None); }
         // 2.0.12: the out-of-office emoji of this display scale are made in the background (once
         // per machine and scale), not by the first frame that needs them
@@ -1099,7 +1099,7 @@ fn main() {
                         if win.mouse.0 < 0.0 { let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 }; let _ = TrackMouseEvent(&mut tme); }
                         let k = win.dpi as f32 / 96.0; win.mouse = (x / k, y / k);
                         // 2.0.13: a tooltip once the pointer rests on the handle or a header button
-                        let under = if win.visible { header_tip_act(&win.hits, win.mouse) } else { None };
+                        let under = if win.visible { header_tip_act(&win.hits, win.mouse, app.tips_blocked()) } else { None };
                         if under != win.tip_at {
                             win.tip_at = under;
                             app.tip = None;
@@ -1108,7 +1108,8 @@ fn main() {
                     }
                     Ev::Leave => { win.mouse = (-1.0, -1.0); win.tip_at = None; app.tip = None; }
                     Ev::Down(x, y) => {
-                        app.tip = None;
+                        tip_press(&mut win.tip_at, &mut app.tip);
+                        let _ = KillTimer(Some(hwnd), 8);
                         let k = win.dpi as f32 / 96.0;
                         let p = (x / k, y / k);
                         if starts_drag(offscreen, win.hits.iter().rev().find(|(r, _)| r.has(p.0, p.1)).map(|(_, a)| a), GetKeyState(VK_LBUTTON.0 as i32) < 0) {
@@ -1281,14 +1282,14 @@ fn main() {
                         if id == 4 && app.busy_watchdog(Instant::now()) { let m = app.tr.x.workiq_failed; app.toast(m); }
                         // an answer with no reply in 30 s says "still waiting" once and keeps its buttons
                         // locked; with no result in 10 min (BUSY_LIMIT) they come back, "not confirmed"
-                        if id == 4 { if let Some(m) = app.rsvp_watchdog(Instant::now()) { app.toast(m); model::log(if m == app.tr.x.rsvp_still_waiting { "[ui] an answer got no reply in 30 s: still waiting" } else { "[ui] an answer got no reply in 10 min: its buttons are free again" }); } }
+                        if id == 4 { if let Some(m) = rsvp_watchdog_tick(&mut app, Instant::now()) { model::log(if m == app.tr.x.rsvp_still_waiting { "[ui] an answer got no reply in 30 s: still waiting" } else { "[ui] an answer got no reply in 10 min: its buttons are free again" }); } }
                         if id == 4 && !tray_ok { nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; tray_ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool(); if tray_ok { model::log("[ui] tray icon added"); } }
                         if id == 4 && !win.visible && win.gpu.is_some() && win.hidden_at.elapsed().as_secs() >= RELEASE_AFTER_S { win.release_gpu(); model::log("[ui] hidden 60 s: graphics released"); }
                         if id == 2 { request_sync(&mut app, &worker, mcp::Trigger::Timer, &mut queued); }
                         if id == 1 { set_tip(&mut nid, &app, &mut tip_now, !offscreen); }
                         if id == 6 { check_reminders(&app, &mut notified, hwnd, &mut nid); }
                         if id == 3 { if !app.search_focus { let _ = KillTimer(Some(hwnd), 3); } }
-                        if id == 8 { let _ = KillTimer(Some(hwnd), 8); if win.visible && win.tip_at.is_some() { app.tip = win.tip_at.clone(); } }
+                        if id == 8 { let _ = KillTimer(Some(hwnd), 8); if let Some(a) = tip_due(win.visible, win.tip_at.clone(), app.tips_blocked()) { app.tip = Some(a); } }
                         if id == 7 && win.visible {
                             match ring_tick(app.ring_phase(Instant::now()), win.ring_phase, win.ring.is_some(), win.ring_inline) {
                                 Tick::Full => win.dirty = true,
@@ -1393,13 +1394,13 @@ fn main() {
             // does not wait for it (it still closes once hidden, mcp::keep_child)
             if warm_on_show(was_visible, win.visible, offscreen, app.has_workiq) { let _ = worker.send(mcp::Cmd::Warm); }
             // 2.0.13 (issue #2): the first hide by a click outside or Escape says how to come back
-            if was_visible && !win.visible && reopen_hint_due(&mut app.st, win.hid_by, offscreen) {
-                settings_changed(&mut app, &worker);
+            if was_visible && !win.visible && reopen_hint_due(&app.st, win.hid_by, offscreen) {
                 let key = owned.as_ref().map(|_| app.st.rust_hotkey.clone());
                 let (title, body) = reopen_hint_text(&app.tr, key.as_deref());
-                let r = notify::hint_toast(&title, &body, Some((app.tr.x.taskbar_settings, "ms-settings:taskbar")));
-                if r.is_err() && tray_ok { tray_balloon(&mut nid, &title, &body); }
-                model::log(&format!("[ui] first hide by a {}: how to reopen {}", if win.hid_by == HideBy::Escape { "key" } else { "click outside" }, if r.is_ok() { "said in a notification" } else { "not shown (notifications off)" }));
+                let said = say_once(&mut nid, tray_ok, &title, &body, Some((app.tr.x.taskbar_settings, "ms-settings:taskbar")));
+                note_reopen_hint(&mut app.st, said);
+                if app.st.reopen_hint_shown { settings_changed(&mut app, &worker); }
+                model::log(&format!("[ui] first hide by a {}: how to reopen {}", if win.hid_by == HideBy::Escape { "key" } else { "click outside" }, said.log()));
             }
             if !win.visible && win.tip_at.is_some() { win.tip_at = None; app.tip = None; }
             was_visible = win.visible;
@@ -1472,8 +1473,6 @@ fn show_req_action(visible: bool, pinned: bool, toggle: bool, bounce: bool) -> R
     if visible && !pinned { if toggle { ReqDo::Hide } else { ReqDo::Show } } else if bounce { ReqDo::Nothing } else { ReqDo::Show }
 }
 
-/// The action under a point of the window: a layered frame maps the point into its content
-/// like the hover does; an immediate frame tests its hits
 /// A press that starts the window move loop: on the header, pinned or not (2.0.13)
 /// The left button must still be down: a quick click handled after it went up would start a
 /// move loop that follows the cursor with no button held
@@ -1532,11 +1531,35 @@ enum HideBy { ClickAway, Escape, Action, Toggle }
 /// Is this the first hide by a click outside or Escape (not by the icon, the shortcut or a Join
 /// that opened a meeting)? Then one notification says how to open FlashCal again (once per
 /// install, saved; never offscreen)
-fn reopen_hint_due(st: &mut model::Settings, how: HideBy, offscreen: bool) -> bool {
+fn reopen_hint_due(st: &model::Settings, how: HideBy, offscreen: bool) -> bool {
     if offscreen || matches!(how, HideBy::Toggle | HideBy::Action) || st.reopen_hint_shown { return false; }
-    st.reopen_hint_shown = true;
     true
 }
+/// Where a one-time notification went: a Windows notification, the tray balloon (notifications
+/// off), or nowhere. Only a said one is marked as shown (2.0.14)
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Said { Toast, Balloon, Nowhere }
+fn said_by(toast_ok: bool, balloon_ok: bool) -> Said { if toast_ok { Said::Toast } else if balloon_ok { Said::Balloon } else { Said::Nowhere } }
+impl Said {
+    fn log(self) -> &'static str {
+        match self { Said::Toast => "said in a notification", Said::Balloon => "said in a tray balloon", Said::Nowhere => "not shown (no notification, no tray icon): said again next time" }
+    }
+}
+/// A one-time notification: a Windows notification, else the tray balloon
+fn say_once(nid: &mut NOTIFYICONDATAW, tray_ok: bool, title: &str, body: &str, action: Option<(&str, &str)>) -> Said {
+    let toast = notify::hint_toast(title, body, action).is_ok();
+    said_by(toast, !toast && tray_ok && tray_balloon(nid, title, body))
+}
+fn note_reopen_hint(st: &mut model::Settings, said: Said) { if said != Said::Nowhere { st.reopen_hint_shown = true; } }
+fn note_hotkey_warned(st: &mut model::Settings, chord: &str, said: Said) { if said != Said::Nowhere { st.hotkey_warned = chord.to_string(); } }
+/// A press on the window: the tooltip that waited for its 600 ms is forgotten (its timer 8 is
+/// killed by the caller), so it never appears behind the menu the click opens
+fn tip_press(at: &mut Option<Act>, tip: &mut Option<Act>) { *at = None; *tip = None; }
+/// The tooltip timer fired: the tip to show, none while hidden or under an open menu
+fn tip_due(visible: bool, at: Option<Act>, blocked: bool) -> Option<Act> { if visible && !blocked { at } else { None } }
+/// An answer with no reply: "still waiting" at 30 s, "not confirmed" at 10 min, for about 4 s
+/// like the other answer messages (2.0.14; it was 1.8 s)
+fn rsvp_watchdog_tick(app: &mut App, now: Instant) -> Option<&'static str> { let m = app.rsvp_watchdog(now)?; app.toast_long(m); Some(m) }
 /// One space between sentences, none in Chinese
 fn join_sentences(t: &i18n::Tr, a: &str, b: &str) -> String { if t.lang == i18n::ZH { format!("{a}{b}") } else { format!("{a} {b}") } }
 /// (title, body) of that notification; the shortcut is named only when it is registered
@@ -1548,16 +1571,17 @@ fn reopen_hint_text(t: &i18n::Tr, key: Option<&str>) -> (String, String) {
 /// every start); a shortcut registered again clears it, so a later conflict is said again
 fn hotkey_warning_due(st: &mut model::Settings, chord: &str, ok: bool) -> bool {
     if ok { st.hotkey_warned.clear(); return false; }
-    if st.hotkey_warned == chord { return false; }
-    st.hotkey_warned = chord.to_string();
-    true
+    st.hotkey_warned != chord
 }
 fn hotkey_taken_text(t: &i18n::Tr, chord: &str) -> (String, String) { (i18n::Tr::fill(t.x.hotkey_taken_title, chord), t.x.hotkey_taken_body.to_string()) }
 /// The header element under the pointer that has a tooltip (the handle and the buttons)
-fn header_tip_act(hits: &[(ui::R, Act)], p: (f32, f32)) -> Option<Act> {
-    if p.1 >= 40.0 { return None; }
+/// (`blocked`: a menu or panel of the header is open, App::tips_blocked)
+fn header_tip_act(hits: &[(ui::R, Act)], p: (f32, f32), blocked: bool) -> Option<Act> {
+    if blocked || p.1 >= 40.0 { return None; }
     hit_at(hits, p).filter(|a| matches!(a, Act::BeginDrag | Act::Pin | Act::Refresh | Act::Settings | Act::Calendars | Act::FreeSlots))
 }
+/// The action under a point of the window: a layered frame maps the point into its content
+/// like the hover does; an immediate frame tests its hits
 fn win_hit(w: &Win, p: (f32, f32)) -> Option<Act> { match &w.layered_hits { Some(l) => layered_hit(l, p), None => hit_at(&w.hits, p) } }
 
 /// The action under a point (the topmost hit)
@@ -2043,10 +2067,14 @@ fn wide_clamp(s: &str, max: usize) -> Vec<u16> {
     out
 }
 
-/// Attendee addresses of the new event form: split on , ; and spaces, and on the full-width
-/// ，；、 a Chinese keyboard types (2.0.12)
-fn split_attendees(s: &str) -> Vec<&str> {
-    s.split(|c: char| matches!(c, ',' | ';' | '，' | '；' | '、') || c.is_whitespace()).map(|x| x.trim()).filter(|x| x.contains('@')).collect()
+/// Attendee addresses of the new event form: split on , ; | and spaces, and on the ，；、､｜。 a
+/// Chinese keyboard types (2.0.12, 2.0.14). Full-width ＠＜＞ and letters count as half-width,
+/// and from "张三 <a@example.com>" only the address is kept
+fn split_attendees(s: &str) -> Vec<String> {
+    layout::fold_width(s)
+        .split(|c: char| matches!(c, ',' | ';' | '|' | '、' | '､' | '。') || c.is_whitespace())
+        .map(|x| { let x = match x.rfind('<') { Some(a) => &x[a + 1..], None => x }; x.split('>').next().unwrap_or("").trim().to_string() })
+        .filter(|x| x.contains('@')).collect()
 }
 
 /// WM_CHAR delivers a character outside the BMP (an emoji from the emoji panel) as two UTF-16
@@ -2095,14 +2123,15 @@ fn check_reminders(app: &App, notified: &mut std::collections::HashSet<String>, 
     if notified.len() > 400 { notified.clear(); }
 }
 
-/// The tray balloon, when Windows notifications are off for FlashCal (as for reminders)
-fn tray_balloon(nid: &mut NOTIFYICONDATAW, title: &str, body: &str) {
+/// The tray balloon, when Windows notifications are off for FlashCal (as for reminders); false
+/// when the shell refused it
+fn tray_balloon(nid: &mut NOTIFYICONDATAW, title: &str, body: &str) -> bool {
     nid.uFlags = NIF_INFO;
     let t = wide_clamp(title, 63); let b = wide_clamp(body, 255);
     nid.szInfoTitle = [0; 64]; nid.szInfo = [0; 256];
     nid.szInfoTitle[..t.len()].copy_from_slice(&t);
     nid.szInfo[..b.len()].copy_from_slice(&b);
-    unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, nid); }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, nid).as_bool() }
 }
 
 /// characters a field takes (typing and pasting alike)
@@ -3769,6 +3798,29 @@ mod rsvp_208 {
     }
 
     #[test]
+    fn n14_the_long_answer_messages_last_4_s() {
+        // 2.0.10 list: "No reply from Outlook yet, still waiting" and the 10-minute "not
+        // confirmed" lasted 1.8 s, too short to read
+        use std::time::Duration as D;
+        let (mut app, mut win, tx, _rx) = invited();
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        let t0 = app.rsvp_waiting("A").unwrap().t0;
+        assert_eq!(rsvp_watchdog_tick(&mut app, t0 + D::from_secs(31)), Some(app.tr.x.rsvp_still_waiting));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.tr.x.rsvp_still_waiting));
+        assert_eq!(app.toast_life, ui::ANSWER_TOAST_S, "still waiting");
+        app.toast("x");
+        assert_eq!(rsvp_watchdog_tick(&mut app, t0 + ui::BUSY_LIMIT + D::from_secs(1)), Some(app.tr.x.rsvp_unconfirmed));
+        assert_eq!(app.toast_life, ui::ANSWER_TOAST_S, "not confirmed after 10 minutes");
+        // an answer that failed lasts as long (since 2.0.9)
+        handle(Act::Rsvp(app.ek(0), "accept"), &mut app, &mut win, &tx);
+        app.toast("x");
+        let mut queued = None;
+        let n = seq_of(&app, "A"); on_rsvp_done(&mut app, &tx, &mut queued, "A", "accept", n, Err("workiq:tool:do_action".into()));
+        assert_eq!(app.toast_life, ui::ANSWER_TOAST_S, "answer failure");
+        assert!(ui::ANSWER_TOAST_S >= 3.5 && ui::ANSWER_TOAST_S <= 4.5);
+    }
+
+    #[test]
     fn r208_no_reply_in_30_s_says_still_waiting_and_keeps_the_buttons_locked() {
         // 2.0.7 freed the buttons at 30 s with an error while the answer could still go out,
         // and a second click sent it again
@@ -3974,6 +4026,19 @@ mod zh_212 {
     fn zh13_attendees_typed_with_a_chinese_keyboard_are_split_too() {
         assert_eq!(split_attendees("a@example.com，b@example.com；c@example.com、d@example.com, e@example.com"), vec!["a@example.com", "b@example.com", "c@example.com", "d@example.com", "e@example.com"]);
         assert_eq!(split_attendees("a@example.com;b@example.com x"), vec!["a@example.com", "b@example.com"]);
+    }
+
+    #[test]
+    fn zh16_attendees_with_cjk_separators_names_and_a_full_width_at_are_read() {
+        // ､ (half-width ideographic comma), | and 。 separate addresses too
+        assert_eq!(split_attendees("a@example.com､b@example.com|c@example.com。d@example.com"), vec!["a@example.com", "b@example.com", "c@example.com", "d@example.com"]);
+        // a name with the address: the address alone is sent
+        assert_eq!(split_attendees("张三<a@example.com>，李四 <b@example.com>; Pat Doe <c@example.com>"), vec!["a@example.com", "b@example.com", "c@example.com"]);
+        assert_eq!(split_attendees("张三＜a@example.com＞"), vec!["a@example.com"], "full-width angle brackets");
+        // a full-width ＠ typed with a Chinese keyboard is an @
+        assert_eq!(split_attendees("a＠example.com，ｂ＠ｅｘａｍｐｌｅ．ｃｏｍ"), vec!["a@example.com", "b@example.com"]);
+        // nothing else is invented: a bare name is still not an address
+        assert!(split_attendees("张三，李四").is_empty());
     }
 
     #[test]
@@ -4289,15 +4354,16 @@ mod gensm_tests {
     fn g13_the_first_hide_by_a_click_away_explains_how_to_reopen_once() {
         let mut st = model::Settings::default();
         assert!(!st.reopen_hint_shown);
-        assert!(!reopen_hint_due(&mut st, HideBy::Toggle, false), "hidden by the icon or the shortcut: the user knows the way back");
-        assert!(!reopen_hint_due(&mut st, HideBy::ClickAway, true), "never in an offscreen run");
-        assert!(reopen_hint_due(&mut st, HideBy::ClickAway, false));
+        assert!(!reopen_hint_due(&st, HideBy::Toggle, false), "hidden by the icon or the shortcut: the user knows the way back");
+        assert!(!reopen_hint_due(&st, HideBy::ClickAway, true), "never in an offscreen run");
+        assert!(reopen_hint_due(&st, HideBy::ClickAway, false));
+        note_reopen_hint(&mut st, Said::Toast);
         assert!(st.reopen_hint_shown, "saved: once per install");
-        assert!(!reopen_hint_due(&mut st, HideBy::Escape, false), "once");
-        let mut st2 = model::Settings::default();
-        assert!(reopen_hint_due(&mut st2, HideBy::Escape, false));
-        let mut st3 = model::Settings::default();
-        assert!(!reopen_hint_due(&mut st3, HideBy::Action, false), "hidden by a Join or a Chat that opened: the user is in a meeting, no notification on top");
+        assert!(!reopen_hint_due(&st, HideBy::Escape, false), "once");
+        let st2 = model::Settings::default();
+        assert!(reopen_hint_due(&st2, HideBy::Escape, false));
+        let st3 = model::Settings::default();
+        assert!(!reopen_hint_due(&st3, HideBy::Action, false), "hidden by a Join or a Chat that opened: the user is in a meeting, no notification on top");
         assert!(!st3.reopen_hint_shown, "kept for the next click away");
         // an upgrade from 2.0.12 (no such field in settings.json) sees it once too
         let old: model::Settings = serde_json::from_str(r#"{"language":"zh-Hans","isPinned":false}"#).unwrap();
@@ -4323,8 +4389,10 @@ mod gensm_tests {
     fn g13_a_shortcut_taken_by_another_app_is_said_once_per_shortcut() {
         let mut st = model::Settings::default();
         assert!(hotkey_warning_due(&mut st, "Ctrl+Alt+C", false));
+        note_hotkey_warned(&mut st, "Ctrl+Alt+C", Said::Toast);
         assert!(!hotkey_warning_due(&mut st, "Ctrl+Alt+C", false), "not at every start");
         assert!(hotkey_warning_due(&mut st, "Ctrl+Alt+K", false), "another shortcut taken: said again");
+        note_hotkey_warned(&mut st, "Ctrl+Alt+K", Said::Toast);
         assert!(!hotkey_warning_due(&mut st, "Ctrl+Alt+K", true));
         assert!(st.hotkey_warned.is_empty(), "registered: a later conflict is said again");
         assert!(hotkey_warning_due(&mut st, "Ctrl+Alt+K", false));
@@ -4368,9 +4436,67 @@ mod gensm_tests {
     fn g13_a_tooltip_follows_the_header_only() {
         let a = app205(&[]);
         let hits = hits_of(&a);
-        assert_eq!(header_tip_act(&hits, (60.0, 20.0)), Some(Act::BeginDrag));
+        assert_eq!(header_tip_act(&hits, (60.0, 20.0), false), Some(Act::BeginDrag));
         let pin = hits.iter().find(|(_, x)| *x == Act::Pin).unwrap().0;
-        assert_eq!(header_tip_act(&hits, (pin.x + 5.0, pin.y + 5.0)), Some(Act::Pin));
-        assert_eq!(header_tip_act(&hits, (60.0, 300.0)), None, "nothing in the body");
+        assert_eq!(header_tip_act(&hits, (pin.x + 5.0, pin.y + 5.0), false), Some(Act::Pin));
+        assert_eq!(header_tip_act(&hits, (60.0, 300.0), false), None, "nothing in the body");
+    }
+
+    #[test]
+    fn n14_no_tooltip_behind_a_menu_opened_by_a_click() {
+        // 2.0.13 review: a click less than 600 ms after the pointer rested on a header button
+        // opened its menu, then the tooltip appeared behind it
+        let mut a = app205(&[]);
+        let hits = hits_of(&a);
+        let s = hits.iter().find(|(_, x)| *x == Act::Settings).unwrap().0;
+        let p = (s.x + 5.0, s.y + 5.0);
+        assert_eq!(header_tip_act(&hits, p, a.tips_blocked()), Some(Act::Settings));
+        // the press forgets the tooltip that waited (its timer is killed with it)
+        let (mut at, mut tip) = (Some(Act::Settings), Some(Act::Pin));
+        tip_press(&mut at, &mut tip);
+        assert_eq!((at, tip), (None, None));
+        // the click opened Settings: no tooltip over the header while it is open
+        a.pop = ui::Pop::Settings;
+        assert_eq!(header_tip_act(&hits, p, a.tips_blocked()), None);
+        assert_eq!(tip_due(true, Some(Act::Settings), a.tips_blocked()), None, "a timer already running shows nothing");
+        a.pop = ui::Pop::None;
+        a.slots_open = true;
+        assert_eq!(header_tip_act(&hits, p, a.tips_blocked()), None, "the free slots panel");
+        a.slots_open = false;
+        assert_eq!(tip_due(true, Some(Act::Settings), a.tips_blocked()), Some(Act::Settings));
+        assert_eq!(tip_due(false, Some(Act::Settings), false), None, "hidden");
+    }
+
+    #[test]
+    fn n14_the_notification_name_is_registered_before_the_startup_notification() {
+        // a brand-new install: Windows drops a notification sent before FlashCal registered
+        // its name (AUMID)
+        let src = include_str!("main.rs");
+        let reg = src.find("notify::register_aumid();").expect("registered");
+        let said = src.find("hotkey_taken_text(&app.tr, &chord)").expect("startup notification");
+        assert!(reg < said, "register_aumid at byte {reg}, the shortcut notification at byte {said}");
+    }
+
+    #[test]
+    fn n14_a_one_time_notification_is_marked_only_once_it_was_said() {
+        let mut st = model::Settings::default();
+        assert!(reopen_hint_due(&st, HideBy::ClickAway, false));
+        note_reopen_hint(&mut st, said_by(false, false));
+        assert!(!st.reopen_hint_shown, "neither a notification nor a balloon: said at the next click away");
+        assert!(reopen_hint_due(&st, HideBy::ClickAway, false));
+        note_reopen_hint(&mut st, said_by(false, true));
+        assert!(st.reopen_hint_shown, "a tray balloon said it");
+        assert!(!reopen_hint_due(&st, HideBy::Escape, false), "once");
+        let mut st = model::Settings::default();
+        assert!(hotkey_warning_due(&mut st, "Ctrl+Alt+C", false));
+        note_hotkey_warned(&mut st, "Ctrl+Alt+C", Said::Nowhere);
+        assert!(hotkey_warning_due(&mut st, "Ctrl+Alt+C", false), "not said: said at the next start");
+        note_hotkey_warned(&mut st, "Ctrl+Alt+C", said_by(true, false));
+        assert!(!hotkey_warning_due(&mut st, "Ctrl+Alt+C", false), "said once");
+        // the log says where it went
+        assert_eq!(said_by(true, true), Said::Toast);
+        assert_eq!(Said::Toast.log(), "said in a notification");
+        assert_eq!(Said::Balloon.log(), "said in a tray balloon");
+        assert!(Said::Nowhere.log().starts_with("not shown"));
     }
 }

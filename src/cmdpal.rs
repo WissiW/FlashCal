@@ -5,8 +5,9 @@
 //!                                         lock, no writes. Handled before the GUI starts.
 //!   `FlashCal.exe --cmdpal-join <id>`  -> validates the id against FlashCal's own cache, then opens
 //!                                         what that meeting's Join button opens. Never accepts a
-//!                                         raw URL; exit 2 for an unknown id, 3 when the
-//!                                         meeting has no link the Join button would open.
+//!                                         raw URL; exit 2 for an unknown id or a meeting that
+//!                                         has ended, 3 when the meeting has no link the Join
+//!                                         button would open.
 //!
 //! Privacy: no invite bodies, no attendee lists, no organiser addresses in the output.
 //! Staleness: free slots are refused, never rendered as free time, when the last sync failed,
@@ -109,21 +110,32 @@ pub enum JoinDecision {
     UnknownId,
     /// The id belongs to a cancelled event or to one whose link the Join button would not open.
     NoLink,
+    /// The meeting has ended (2.0.14), as the live banner drops ended meetings. Exit 2.
+    Ended,
 }
 
 /// Validates a requested id against the cache. This is the only gate a join passes through, which
 /// is why a raw URL can never reach the shell: a URL is not an event id.
-pub fn validate_join(cache: &Cache, requested: &str) -> JoinDecision {
+pub fn validate_join(cache: &Cache, requested: &str) -> JoinDecision { validate_join_at(cache, requested, Utc::now()) }
+
+/// A raw URL or a path, never an event id: a backslash, or a colon (a scheme: https:, mailto:,
+/// msteams:, ms-settings:, file:...) in anything but FlashCal's own ICS ids, which start with
+/// ics:<feed>:: and keep the feed's UID, @ and / included (2.0.14). Work IQ ids have no colon
+fn url_or_path(id: &str) -> bool {
+    let ics = id.strip_prefix(crate::ics::ID_PREFIX).and_then(|r| r.split_once("::"))
+        .is_some_and(|(feed, _)| !feed.is_empty() && feed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    id.contains('\\') || (!ics && id.contains(':'))
+}
+
+/// validate_join at `now`: a meeting that has ended is refused too
+pub fn validate_join_at(cache: &Cache, requested: &str, now: chrono::DateTime<Utc>) -> JoinDecision {
     let id = requested.trim();
-    if id.is_empty() { return JoinDecision::UnknownId; }
-    // A URL or path is not an id. Refuse anything that looks like one.
-    if id.contains("://") || id.contains('\\') || id.contains('/') || id.contains('@') {
-        return JoinDecision::UnknownId;
-    }
+    if id.is_empty() || url_or_path(id) { return JoinDecision::UnknownId; }
     match cache.events.iter().find(|e| e.id == id) {
         None => JoinDecision::UnknownId,
         // a cancelled meeting is never joined; the link must pass the Join button's own filter
         Some(ev) if ev.is_cancelled => JoinDecision::NoLink,
+        Some(ev) if ev.e <= now.timestamp() => JoinDecision::Ended,
         Some(ev) => match crate::links::join_target(ev) {
             Some(target) => JoinDecision::Allowed { id: ev.id.clone(), target },
             None => JoinDecision::NoLink,
@@ -134,7 +146,7 @@ pub fn validate_join(cache: &Cache, requested: &str) -> JoinDecision {
 /// Exit code of `--cmdpal-join` (frozen contract): 0 when the link was handed to Windows, 2 for
 /// an unknown or refused id, 3 for a known meeting without a link the Join button would open
 pub fn join_exit_code(d: &JoinDecision) -> i32 {
-    match d { JoinDecision::Allowed { .. } => 0, JoinDecision::UnknownId => 2, JoinDecision::NoLink => 3 }
+    match d { JoinDecision::Allowed { .. } => 0, JoinDecision::UnknownId | JoinDecision::Ended => 2, JoinDecision::NoLink => 3 }
 }
 
 /// Exit code and the one JSON line `--cmdpal-join` prints; `opened` says whether Windows took
@@ -145,6 +157,7 @@ pub fn join_reply(d: &JoinDecision, opened: bool) -> (i32, Value) {
         JoinDecision::Allowed { .. } => (2, json!({"ok": false, "reason": "open-failed"})),
         JoinDecision::UnknownId => (join_exit_code(d), json!({"ok": false, "reason": "unknown-event-id"})),
         JoinDecision::NoLink => (join_exit_code(d), json!({"ok": false, "reason": "no-join-link"})),
+        JoinDecision::Ended => (join_exit_code(d), json!({"ok": false, "reason": "meeting-ended"})),
     }
 }
 
@@ -159,7 +172,9 @@ fn event_json(e: &crate::model::Event) -> Value {
         "isCancelled": e.is_cancelled,
         "calendarId": e.calendar_id,
         "location": e.location,
-        "hasJoinLink": e.join_url.as_deref().map(|u| !u.trim().is_empty()).unwrap_or(false),
+        // what the Join button opens (2.0.14): a meeting link from Outlook, the location or the
+        // invitation; a plain web page or a file is no join link
+        "hasJoinLink": crate::links::join_target(e).is_some(),
         "isOnline": e.is_online_meeting,
     })
 }
@@ -266,6 +281,13 @@ mod tests {
         }
     }
 
+    /// validate_join on a fixed day before every fixture meeting (the real clock would end them)
+    fn vj(c: &Cache, id: &str) -> JoinDecision {
+        let mut c = c.clone();
+        c.finalize();
+        validate_join_at(&c, id, "2026-12-01T00:00:00Z".parse().unwrap())
+    }
+
     fn cache_with(events: Vec<Event>, failed: bool, synced: Option<&str>) -> Cache {
         Cache {
             events,
@@ -354,33 +376,33 @@ mod tests {
     #[test]
     fn unknown_event_id_is_rejected() {
         let c = cache_with(vec![ev("known", Some("https://teams.example/x"))], false, Some("2026-12-22T10:00:00Z"));
-        assert_eq!(validate_join(&c, "not-an-id"), JoinDecision::UnknownId);
+        assert_eq!(vj(&c, "not-an-id"), JoinDecision::UnknownId);
     }
 
     #[test]
     fn tampered_id_is_rejected() {
         let c = cache_with(vec![ev("known", Some("https://teams.example/x"))], false, Some("2026-12-22T10:00:00Z"));
-        assert_eq!(validate_join(&c, "known' OR 1=1"), JoinDecision::UnknownId);
-        assert_eq!(validate_join(&c, "../../etc/passwd"), JoinDecision::UnknownId);
+        assert_eq!(vj(&c, "known' OR 1=1"), JoinDecision::UnknownId);
+        assert_eq!(vj(&c, "../../etc/passwd"), JoinDecision::UnknownId);
     }
 
     #[test]
     fn raw_url_is_rejected_even_when_the_value_matches_a_link() {
         let c = cache_with(vec![ev("known", Some("https://teams.example/x"))], false, Some("2026-12-22T10:00:00Z"));
-        assert_eq!(validate_join(&c, "https://teams.example/x"), JoinDecision::UnknownId);
+        assert_eq!(vj(&c, "https://teams.example/x"), JoinDecision::UnknownId);
     }
 
     #[test]
     fn event_without_link_is_refused() {
         let c = cache_with(vec![ev("no-link", None)], false, Some("2026-12-22T10:00:00Z"));
-        assert_eq!(validate_join(&c, "no-link"), JoinDecision::NoLink);
+        assert_eq!(vj(&c, "no-link"), JoinDecision::NoLink);
     }
 
     #[test]
     fn known_id_with_link_is_allowed() {
         // 2.0.10: the link must be a real meeting link (the Join button's filter)
         let c = cache_with(vec![ev("known", Some(TEAMS))], false, Some("2026-12-22T10:00:00Z"));
-        assert!(matches!(validate_join(&c, "known"), JoinDecision::Allowed { ref id, .. } if id == "known"));
+        assert!(matches!(vj(&c, "known"), JoinDecision::Allowed { ref id, .. } if id == "known"));
     }
 
     #[test]
@@ -547,11 +569,11 @@ mod tests {
         assert_eq!(join_reply(&opened, false).0, 2);
         assert_eq!(join_reply(&opened, false).1["ok"], false);
         // the ids the extension sends are the ids --cmdpal-json printed
-        assert!(matches!(validate_join(&ok, "e1"), JoinDecision::Allowed { .. }));
+        assert!(matches!(vj(&ok, "e1"), JoinDecision::Allowed { .. }));
         let mut nolink = ok.clone();
         nolink.events[0].join_url = None;
-        assert_eq!(join_exit_code(&validate_join(&nolink, "e1")), 3);
-        assert_eq!(join_exit_code(&validate_join(&ok, "nope")), 2);
+        assert_eq!(join_exit_code(&vj(&nolink, "e1")), 3);
+        assert_eq!(join_exit_code(&vj(&ok, "nope")), 2);
     }
 
     #[test]
@@ -600,7 +622,7 @@ mod tests {
         let mut e = tev("x", "main", at("2026-12-16 10:00"), 30);
         e.is_cancelled = true;
         let c = day(now, 1, true, vec![e]);
-        assert_eq!(validate_join(&c, "x"), JoinDecision::NoLink);
+        assert_eq!(vj(&c, "x"), JoinDecision::NoLink);
     }
 
     #[test]
@@ -612,10 +634,67 @@ mod tests {
         web.join_url = Some("https://example.com/agenda".into());
         let good = tev("good", "main", at("2026-12-16 12:00"), 30);
         let c = day(now, 1, true, vec![bad, web, good.clone()]);
-        assert_eq!(validate_join(&c, "bad"), JoinDecision::NoLink);
-        assert_eq!(validate_join(&c, "web"), JoinDecision::NoLink);
+        assert_eq!(vj(&c, "bad"), JoinDecision::NoLink);
+        assert_eq!(vj(&c, "web"), JoinDecision::NoLink);
         let want = crate::links::join_target(&good).unwrap();
-        assert_eq!(validate_join(&c, "good"), JoinDecision::Allowed { id: "good".into(), target: want });
+        assert_eq!(vj(&c, "good"), JoinDecision::Allowed { id: "good".into(), target: want });
+    }
+
+    #[test]
+    fn n14_join_takes_ics_ids_with_at_and_slash_and_never_a_raw_url() {
+        let now = at("2026-12-16 09:30");
+        let ics = "ics:0123456789ab::abc/def@example.com::20261216T100000Z";
+        let graph = "AAMkADk2/x+y==";
+        let mut evs = vec![tev(ics, "main", at("2026-12-16 10:00"), 30), tev(graph, "main", at("2026-12-16 11:00"), 30)];
+        // a raw URL or path is refused even when an event of the cache carries it as its id
+        let raw = ["https://evil.example/x", "http://evil.example", "mailto:a@example.com", "msteams:/l/meetup-join/x", "ms-settings:taskbar", "file:///C:/Windows/System32/calc.exe", "\\\\server\\share\\x", "tel:+353100"];
+        for r in raw { evs.push(tev(r, "main", at("2026-12-16 12:00"), 30)); }
+        let c = day(now, 1, true, evs);
+        let utc = now.with_timezone(&Utc);
+        let want = crate::links::join_target(&c.events[0]).unwrap();
+        assert_eq!(validate_join_at(&c, ics, utc), JoinDecision::Allowed { id: ics.into(), target: want.clone() }, "an ICS id with @ and /");
+        assert_eq!(validate_join_at(&c, graph, utc), JoinDecision::Allowed { id: graph.into(), target: want }, "a Work IQ id with /");
+        for r in raw { assert_eq!(validate_join_at(&c, r, utc), JoinDecision::UnknownId, "{r}"); }
+        assert_eq!(validate_join_at(&c, "ics:0123456789ab::nope@example.com::20261216T100000Z", utc), JoinDecision::UnknownId, "only ids of the cache");
+    }
+
+    #[test]
+    fn n14_join_refuses_a_meeting_that_has_ended() {
+        // the live banner drops ended meetings; the palette said 0 and opened it
+        let e = tev("x", "main", at("2026-12-16 10:00"), 30);
+        let c = day(at("2026-12-16 09:30"), 1, true, vec![e]);
+        let utc = |s: &str| at(s).with_timezone(&Utc);
+        assert!(matches!(validate_join_at(&c, "x", utc("2026-12-16 09:30")), JoinDecision::Allowed { .. }), "before");
+        assert!(matches!(validate_join_at(&c, "x", utc("2026-12-16 10:29")), JoinDecision::Allowed { .. }), "joining late");
+        let d = validate_join_at(&c, "x", utc("2026-12-16 10:30"));
+        assert_eq!(d, JoinDecision::Ended);
+        assert_eq!(join_exit_code(&d), 2);
+        assert_eq!(join_reply(&d, false), (2, json!({"ok": false, "reason": "meeting-ended"})));
+    }
+
+    #[test]
+    fn n14_has_join_link_is_what_the_join_button_opens() {
+        let now = at("2026-12-16 09:30");
+        let mut web = tev("web", "main", at("2026-12-16 10:00"), 30);
+        web.join_url = Some("https://example.com/agenda".into());
+        let mut file = tev("file", "main", at("2026-12-16 10:30"), 30);
+        file.join_url = Some("file:///C:/Windows/System32/calc.exe".into());
+        let teams = tev("teams", "main", at("2026-12-16 11:00"), 30);
+        // a link found in the invitation (links::apply_one) and none at all
+        let mut body = tev("body", "main", at("2026-12-16 11:30"), 30);
+        body.join_url = None;
+        crate::links::apply_one(&mut body, Some("https://zoom.us/j/123456789"));
+        let mut none = tev("none", "main", at("2026-12-16 12:00"), 30);
+        none.join_url = None;
+        let c = day(now, 1, true, vec![web, file, teams, body, none]);
+        let v = status_at(&c, &en(), now);
+        let has: Vec<(String, bool)> = v["events"].as_array().unwrap().iter().map(|e| (e["id"].as_str().unwrap().to_string(), e["hasJoinLink"].as_bool().unwrap())).collect();
+        for (id, h) in &has {
+            let ev = c.events.iter().find(|e| e.id == *id).unwrap();
+            assert_eq!(*h, crate::links::join_target(ev).is_some(), "{id}: {has:?}");
+        }
+        let get = |id: &str| has.iter().find(|x| x.0 == id).map(|x| x.1);
+        assert_eq!((get("web"), get("file"), get("teams"), get("body"), get("none")), (Some(false), Some(false), Some(true), Some(true), Some(false)), "{has:?}");
     }
 
     #[test]
