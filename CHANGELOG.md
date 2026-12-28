@@ -16,6 +16,42 @@ All notable changes to FlashCal are documented in this file.
 - Emoji typed in a title (a Christmas tree in "Annual Leave") are still drawn in one colour; only the out-of-office emoji are in colour.
 - The "Live now" banner shows an out-of-office block without the palm tree, sea and sun.
 - The out-of-office emoji are kept after a Windows update that redraws the emoji font; deleting `emoji-*.bin` in the data folder makes them again.
+- Simplified Chinese is AI-drafted: 18 strings wait for a native speaker's answer (issue #2), and copied free slots stay in English until then.
+- Traditional Chinese (zh-TW, zh-HK, zh-MO) is not offered; those Windows languages keep English.
+- Typing with Microsoft Pinyin was tested with its message sequence, not with the IME on a real keyboard on the release PC (the Chinese language features need an administrator).
+- Search does not fold full-width and half-width letters (ＡＢＣ and ABC are different).
+- Free slots skip weekends as before: China's public holidays and make-up workdays (调休) are not known.
+- Not tested: physical move between two monitors with different scales.
+- Attendees separated with ､ (half-width), | or 。 are read as one address.
+- An attendee typed as a name and an address together (张三<a@x.com>) is sent as typed, not as the address alone.
+- An attendee address typed with a full-width ＠ is dropped without a message.
+- The old Windows language name zh-CHS keeps English instead of Simplified Chinese.
+
+## [v2.0.12] - 2026-12-28
+
+Simplified Chinese, as a beta. Requested in issue #2 by @gensm.
+
+### Added
+- Simplified Chinese (简体中文, beta): every screen, the tray tooltip, reminders and messages. Settings lists it as "简体中文 (Beta)", and a Windows displayed in Simplified Chinese (zh-CN, zh-SG, zh-Hans) picks it on a new install. Traditional Chinese Windows (zh-TW, zh-HK, zh-MO) keeps English. The strings were drafted by four AI models and merged by a reviewer; a native speaker's review is in progress in issue #2. Dates follow Chinese usage (12月23日 星期三, 24-hour times, 14:15–15:03).
+- Chinese text is drawn with Microsoft YaHei UI (the zh-CN locale, never a Japanese face), with nothing bundled.
+- Typing with an input method (Microsoft Pinyin and others) in the search box, the new event fields and the ICS fields: the text being composed shows underlined in the box, the candidate list opens at the caret, Enter and Escape choose or cancel the candidate instead of creating the event or closing the flyout, and the chosen text is inserted once.
+- Emoji typed from the Windows emoji panel (Win + .) reach the text boxes.
+- Attendees typed with a Chinese keyboard can be separated with ，；、 too.
+- [docs/translations.md](docs/translations.md): which languages ship, the Chinese glossary, review status and how to send a correction.
+
+### Changed
+- Copied free slots and the Command Palette's free slots stay in English while the UI is in Chinese, until the native review.
+- Each Chinese string keeps a fingerprint of its English: when the English changes, that string shows in English until someone checks the Chinese again.
+- The out-of-office emoji are made in the background a few seconds after start, so the first open never waits for them, and a failure to make them is remembered until FlashCal restarts.
+
+### Fixed
+- An ICS feed with non-Latin text in a recurrence day list or an organizer address could stop FlashCal while it read the feed. An all-day date with non-Latin text in the cache could do the same.
+- A tray balloon (the fallback when notifications are off) could end with half of an emoji.
+- An emoji cache file that was damaged but well formed was used as it was, without its emoji, and never made again.
+- An ICS event with a huge length (a DURATION of millions of days) or a repeat rule with a huge interval stopped FlashCal at every sync. Earlier versions had the same bug. Such an event now lasts at most a hundred years, so the rest of the calendar still reads as busy, never as free time.
+- With an input method, a letter committed as typed could eat the same letter typed next: "a" committed, then "aron@example.com" typed, gave "aron@example.com".
+- An input method could still type into the search box or the new event form after the flyout was hidden.
+- Clicking Create while a word was still being composed sent the title without that word.
 
 ## [v2.0.11] - 2026-12-23
 
@@ -250,7 +286,8 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
-[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.11...HEAD
+[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.12...HEAD
+[v2.0.12]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.12
 [v2.0.11]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.11
 [v2.0.10]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.10
 [v2.0.9]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.9

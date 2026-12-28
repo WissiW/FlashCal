@@ -520,7 +520,10 @@ mod tests {
         cache.feed_errors.insert(old.id.clone(), "http:503".into());
         let prev = cache.clone();
         let mut f = Fake { routes: HashMap::new(), seen: vec![] };
-        f.routes.insert("https://n.example/new.ics".into(), ok(CAL, None));
+        // a meeting tomorrow: a fixed date fell out of the sync window days after it was written
+        let d = (chrono::Utc::now() + chrono::Duration::days(1)).format("%Y%m%d").to_string();
+        let cal = CAL.replace("20261216T09", &format!("{d}T09")).replace("20261216T10", &format!("{d}T10"));
+        f.routes.insert("https://n.example/new.ics".into(), ok(&cal, None));
         sync_into(&mut f, std::slice::from_ref(&new), &mut cache);
         keep_other_feeds(&mut cache, &prev, std::slice::from_ref(&new), &[]);
         forget(&new.id);

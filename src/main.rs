@@ -17,6 +17,8 @@ mod feeds;
 mod gfx;
 mod i18n;
 mod i18n_gen;
+mod i18n_zh;
+mod ime;
 mod ics;
 mod notify;
 mod layout;
@@ -73,13 +75,91 @@ const WM_SHOWREQ_OPEN: u32 = WM_APP + 5;
 const READY_PROP: PCWSTR = w!("FlashCalReady");
 const ICO: &[u8] = include_bytes!("../assets/flashcal.ico");
 
-enum Ev { ShowReq(Option<(i32, i32)>, bool), Move(f32, f32), Leave, Down(f32, f32), Up(f32, f32), Wheel(f32), Char(u16), Key(u32, u32), Deactivate, Tray(u32), Hotkey(i32), Timer(usize), Sync, Dpi(u32, Option<RECT>), Theme, Close, TaskbarCreated }
+enum Ev { ShowReq(Option<(i32, i32)>, bool), Move(f32, f32), Leave, Down(f32, f32), Up(f32, f32), Wheel(f32), Char(u16), Key(u32, u32), Ime(ime::ImeEv), Deactivate, Tray(u32), Hotkey(i32), Timer(usize), Sync, Dpi(u32, Option<RECT>), Theme, Close, TaskbarCreated }
 
 thread_local! {
     static QUEUE: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
     static HAND: Cell<bool> = const { Cell::new(false) };
     /// the shortcut field is listening: Alt combinations arrive as WM_SYSKEYDOWN
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
+    /// 2.0.12: the focused text box's caret in client pixels (x, y, height), for the IME's
+    /// candidate list
+    static CARET_PX: Cell<Option<(i32, i32, i32)>> = const { Cell::new(None) };
+}
+
+/// The IME's candidate list (and its own composition window, for an IME that keeps one) at the
+/// caret of the focused text box, below the line
+unsafe fn ime_place(hwnd: HWND) {
+    use windows::Win32::UI::Input::Ime::*;
+    let Some((x, y, h)) = CARET_PX.with(|c| c.get()) else { return };
+    let himc = unsafe { ImmGetContext(hwnd) };
+    if himc.is_invalid() { return; }
+    let cf = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x, y }, rcArea: RECT::default() };
+    let cand = CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_EXCLUDE, ptCurrentPos: POINT { x, y: y + h }, rcArea: RECT { left: x, top: y, right: x + 1, bottom: y + h } };
+    unsafe {
+        let _ = ImmSetCompositionWindow(himc, &cf);
+        let _ = ImmSetCandidateWindow(himc, &cand);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
+/// WM_IME_COMPOSITION as an event: the committed text, the text still composed, its cursor.
+/// lParam 0 (Escape) clears the composition
+unsafe fn ime_read(hwnd: HWND, flags: u32) -> ime::ImeEv {
+    use windows::Win32::UI::Input::Ime::*;
+    let himc = unsafe { ImmGetContext(hwnd) };
+    let get = |k: IME_COMPOSITION_STRING| -> Option<String> {
+        if himc.is_invalid() || flags & k.0 == 0 { return None; }
+        let n = unsafe { ImmGetCompositionStringW(himc, k, None, 0) };
+        if n < 0 { return None; }
+        let mut buf = vec![0u16; (n as usize / 2).min(4096)];
+        if !buf.is_empty() { unsafe { ImmGetCompositionStringW(himc, k, Some(buf.as_mut_ptr() as *mut _), (buf.len() * 2) as u32); } }
+        Some(String::from_utf16_lossy(&buf))
+    };
+    let result = get(GCS_RESULTSTR);
+    let comp = if flags == 0 { Some(String::new()) } else { get(GCS_COMPSTR) };
+    let cursor = if !himc.is_invalid() && flags & GCS_CURSORPOS.0 != 0 { let c = unsafe { ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0) }; (c >= 0).then_some(c as u32) } else { None };
+    if !himc.is_invalid() { unsafe { let _ = ImmReleaseContext(hwnd, himc); } }
+    ime::ImeEv::Comp { result, comp, cursor }
+}
+
+/// The IME on while a text box has the keyboard, off otherwise (shortcuts, arrows and Escape
+/// then reach the flyout whatever keyboard is active); a composition left open is dropped
+unsafe fn ime_enable(hwnd: HWND, on: bool, cancel: bool) {
+    use windows::Win32::UI::Input::Ime::*;
+    unsafe {
+        if cancel {
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_invalid() { let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0); let _ = ImmReleaseContext(hwnd, himc); }
+        }
+        let _ = ImmAssociateContextEx(hwnd, HIMC::default(), if on { IACE_DEFAULT } else { 0 });
+    }
+}
+/// Asks the IME to commit its composition now (CPS_COMPLETE) and returns the IME messages it sent
+/// meanwhile, taken off the queue so they apply before the click that asked
+unsafe fn ime_complete(hwnd: HWND) -> Vec<ime::ImeEv> {
+    use windows::Win32::UI::Input::Ime::*;
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() { return vec![]; }
+        let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+    QUEUE.with(|q| {
+        let mut out = vec![];
+        q.borrow_mut().retain(|e| if let Ev::Ime(x) = e { out.push(x.clone()); false } else { true });
+        out
+    })
+}
+/// Drops what the IME is still composing (its text was kept as shown)
+unsafe fn ime_cancel(hwnd: HWND) {
+    use windows::Win32::UI::Input::Ime::*;
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() { return; }
+        let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
 }
 fn push(e: Ev) { QUEUE.with(|q| q.borrow_mut().push(e)); }
 
@@ -107,6 +187,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_LBUTTONUP => { let (x, y) = lp_xy(lp); push(Ev::Up(x, y)); LRESULT(0) }
             WM_MOUSEWHEEL => { push(Ev::Wheel(((wp.0 >> 16) & 0xFFFF) as i16 as f32)); LRESULT(0) }
             WM_CHAR => { push(Ev::Char(wp.0 as u16)); LRESULT(0) }
+            // 2.0.12: the flyout draws the text being composed itself (ime.rs)
+            WM_IME_SETCONTEXT => DefWindowProcW(hwnd, msg, wp, LPARAM(lp.0 & !(0x8000_0000u32 as isize))),
+            WM_IME_STARTCOMPOSITION => { ime_place(hwnd); push(Ev::Ime(ime::ImeEv::Start)); LRESULT(0) }
+            WM_IME_COMPOSITION => { let e = ime_read(hwnd, lp.0 as u32); ime_place(hwnd); push(Ev::Ime(e)); LRESULT(0) }
+            WM_IME_ENDCOMPOSITION => { push(Ev::Ime(ime::ImeEv::End)); LRESULT(0) }
             WM_KEYDOWN => { push(Ev::Key(wp.0 as u32, key_mods())); LRESULT(0) }
             WM_SYSKEYDOWN if CAPTURING.with(|c| c.get()) => { push(Ev::Key(wp.0 as u32, key_mods())); LRESULT(0) }
             WM_ACTIVATE => { if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE { push(Ev::Deactivate); } LRESULT(0) }
@@ -238,6 +323,8 @@ fn apply_overrides(app: &mut App, o: &Opts) {
             app.rsvp_begin(k, verb, Instant::now() - std::time::Duration::from_secs(1), 1);
         }
         app.reduce_motion = std::env::var("FCR_SNAP_REDUCED").is_ok();
+        // 2.0.12: a settings dropdown open (1 language, 2 reminders) for the review pictures
+        if let Ok(m) = std::env::var("FCR_SNAP_MENU") { app.menu = m.parse().unwrap_or(0); }
     }
     match o.pop.as_deref() {
         Some("calendars") => app.pop = ui::Pop::Calendars,
@@ -513,6 +600,12 @@ fn apply_backdrop(hwnd: HWND, dark: bool, mica: bool) {
     }
 }
 
+/// The caret of the last frame in client pixels (the IME's candidate list goes there)
+fn caret_px(c: Option<(f32, f32)>, dpi: f32) {
+    let k = dpi / 96.0;
+    CARET_PX.with(|p| p.set(c.map(|(x, y)| ((x * k).round() as i32, (y * k).round() as i32, (14.0 * k).round() as i32))));
+}
+
 fn render(w: &mut Win, app: &mut App) -> f64 {
     let t0 = Instant::now();
     #[cfg(feature = "proof")]
@@ -542,6 +635,7 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
         app.draw(g, &mut f);
         if g.end().is_err() { g.unbind(); drawn_ok = false; }
         unsafe { drawn_ok &= t.swap.Present(1, DXGI_PRESENT(0)).is_ok(); }
+        caret_px(f.caret, dpi);
         // 2.0.8: the answer ring goes to its own surface on top (or away)
         let spec = f.ring;
         drawn_ok &= g.set_ring(t, dpi, spec.map(|s| (s.x, s.y)), ui::RING_BOX, &mut |g, dx, dy| if let Some(s) = spec { app.draw_ring(g, dx, dy, s.c, s.t0) }).is_ok();
@@ -569,6 +663,7 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
             let (top, bottom, ch) = app.draw_base(g, &mut f);
             if g.end().is_err() { g.unbind(); drawn_ok = false; }
             unsafe { drawn_ok &= t.swap.Present(1, DXGI_PRESENT(0)).is_ok(); }
+            caret_px(f.caret, dpi);
             w.base_hits = f.hits;
             w.top = top;
             w.view_h = bottom - top;
@@ -929,7 +1024,14 @@ fn main() {
             model::log(&format!("[ui] start with Windows {} ({})", if app.st.auto_start { "on" } else { "off" }, if ok { "applied" } else { "registry refused" }));
         }
         if !offscreen { SetTimer(Some(hwnd), 6, 30_000, None); }
+        // 2.0.12: the out-of-office emoji of this display scale are made in the background (once
+        // per machine and scale), not by the first frame that needs them
+        if !offscreen { gfx::emoji_warm_up((win.dpi as f32 * 100.0 / 96.0).round() as u32); }
         let mut msg = MSG::default();
+        // 2.0.12: half of a character typed as two UTF-16 units; the text box the IME types into
+        // (a value no box has, so the first loop turns the IME off until a box takes the keyboard)
+        let mut hi16: Option<u16> = None;
+        let mut ime_tgt: Option<Option<ui::Field>> = None;
         'outer: loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT { break 'outer; }
@@ -973,12 +1075,17 @@ fn main() {
                         else if app.detail.is_none() && !app.slots_open { app.scroll_target -= d / 120.0 * 100.0; }
                     }
                     Ev::Char(c) => {
-                        if app.capturing_hotkey { }
-                        else if let (cap, Some(fs)) = (field_cap(app.focus), field_mut(&mut app)) { if c >= 32 { if let Some(ch) = char::from_u32(c as u32) { if fs.chars().count() < cap { fs.push(ch); } } } }
-                        else if app.search_focus && c >= 32 { if let Some(ch) = char::from_u32(c as u32) { app.query.push(ch); app.scroll = 0.0; app.scroll_target = 0.0; } }
+                        // a character outside the BMP comes in two halves; an IME result already
+                        // inserted is never inserted again (ime.rs)
+                        let Some(ch) = utf16_feed(&mut hi16, c) else { continue };
+                        type_char(&mut app, ch);
                     }
+                    Ev::Ime(e) => ime_event(&mut app, win.visible, e),
                     Ev::Key(vk, mods) => {
                         let ctrl = mods & 2 != 0;
+                        // a key the IME took, or any key while a composition is open (Enter picks,
+                        // Escape cancels): never the form's Enter or the flyout's Escape
+                        if app.ime.owns_key(vk) && app.ime_target().is_some() { continue; }
                         if app.capturing_hotkey {
                             if vk == VK_ESCAPE.0 as u32 { app.capturing_hotkey = false; continue; }
                             if let Some(combo) = capture_chord(vk, mods) {
@@ -1202,6 +1309,10 @@ fn main() {
                 }
             }
             CAPTURING.with(|c| c.set(app.capturing_hotkey));
+            // 2.0.12: the IME follows the text box that has the keyboard
+            // (none while hidden: a hidden flyout's composition is cancelled)
+            let tgt = if win.visible { app.ime_target() } else { None };
+            if ime_tgt != Some(tgt) { ime_enable(hwnd, tgt.is_some(), app.ime.composing); app.ime.reset(); ime_tgt = Some(tgt); }
             if app.search_focus { SetTimer(Some(hwnd), 3, 530, None); }
             // the flyout just opened: Work IQ starts now, so an answer clicked a moment later
             // does not wait for it (it still closes once hidden, mcp::keep_child)
@@ -1416,7 +1527,11 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
         Act::ToggleTeams => app.form.teams = !app.form.teams,
         Act::CreateDate => { app.month_view = app.form.date; app.month_for_create = true; app.pop = ui::Pop::Month; app.pop_t0 = Instant::now() - std::time::Duration::from_millis(400); }
         Act::MoreInOutlook => { let _ = open_url("https://outlook.office.com/calendar/deeplink/compose"); }
-        Act::Create => submit_create(app, worker),
+        Act::Create => {
+            // a composition still open is part of the title (2.0.12 review)
+            if ime_commit_now(app, || unsafe { ime_complete(win.hwnd) }) { unsafe { ime_cancel(win.hwnd) } }
+            submit_create(app, worker)
+        }
         // 2.0.9: by hand, Work IQ is tried again even inside its 60 s back-off after a failed start
         Act::Refresh => { let _ = worker.send(mcp::Cmd::Retry); app.want_sync = Some(mcp::Trigger::Manual); }
         Act::Pin => {
@@ -1674,7 +1789,7 @@ fn submit_create(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>) {
     });
     if !f.location.trim().is_empty() { body["location"] = serde_json::json!({ "displayName": f.location.trim() }); }
     if f.teams { body["isOnlineMeeting"] = true.into(); body["onlineMeetingProvider"] = "teamsForBusiness".into(); }
-    let att: Vec<serde_json::Value> = f.attendees.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).map(|x| x.trim()).filter(|x| x.contains('@')).map(|a| serde_json::json!({ "emailAddress": { "address": a }, "type": "required" })).collect();
+    let att: Vec<serde_json::Value> = split_attendees(&f.attendees).into_iter().map(|a| serde_json::json!({ "emailAddress": { "address": a }, "type": "required" })).collect();
     if !att.is_empty() { body["attendees"] = att.into(); }
     let cal = app.cache.calendars.iter().find(|c| c.is_default).map(|c| c.id.clone()).unwrap_or_else(|| "default".into());
     app.form.error = None;
@@ -1742,6 +1857,39 @@ fn settings_changed(app: &mut App, worker: &std::sync::mpsc::Sender<mcp::Cmd>) -
     saved
 }
 
+/// A reminder's second line: its time range in the UI language, then its place
+fn reminder_sub(tr: &i18n::Tr, e: &model::Event) -> String {
+    let tl = tr.range(&layout::hm(e.start_local()), &layout::hm(e.end_local()));
+    match e.location.as_deref().filter(|l| !l.is_empty()) { Some(l) => format!("{tl} | {l}"), None => tl }
+}
+
+/// At most `max` UTF-16 units of `s`, cut between characters (a tray balloon field)
+fn wide_clamp(s: &str, max: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(max.min(s.len()));
+    for c in s.chars() {
+        if out.len() + c.len_utf16() > max { break; }
+        let mut b = [0u16; 2];
+        out.extend_from_slice(c.encode_utf16(&mut b));
+    }
+    out
+}
+
+/// Attendee addresses of the new event form: split on , ; and spaces, and on the full-width
+/// ，；、 a Chinese keyboard types (2.0.12)
+fn split_attendees(s: &str) -> Vec<&str> {
+    s.split(|c: char| matches!(c, ',' | ';' | '，' | '；' | '、') || c.is_whitespace()).map(|x| x.trim()).filter(|x| x.contains('@')).collect()
+}
+
+/// WM_CHAR delivers a character outside the BMP (an emoji from the emoji panel) as two UTF-16
+/// units: the high half waits in `hi` for the low one. A lone half is dropped.
+fn utf16_feed(hi: &mut Option<u16>, u: u16) -> Option<char> {
+    match u {
+        0xD800..=0xDBFF => { *hi = Some(u); None }
+        0xDC00..=0xDFFF => hi.take().and_then(|h| char::decode_utf16([h, u]).next()?.ok()),
+        _ => { *hi = None; char::from_u32(u as u32) }
+    }
+}
+
 /// v1.3 ToastReminderService: every 30 s, events starting within the lead time, once each
 fn check_reminders(app: &App, notified: &mut std::collections::HashSet<String>, hwnd: HWND, nid: &mut NOTIFYICONDATAW) {
     let lead = app.st.reminder_lead_minutes as i64 * 60;
@@ -1753,8 +1901,7 @@ fn check_reminders(app: &App, notified: &mut std::collections::HashSet<String>, 
         let d = e.s - now;
         if d <= 0 || d > lead { continue; }
         if !notified.insert(format!("{}|{}", e.id, e.s)) { continue; }
-        let tl = format!("{} - {}", layout::hm(e.start_local()), layout::hm(e.end_local()));
-        let sub = match e.location.as_deref().filter(|l| !l.is_empty()) { Some(l) => format!("{tl} | {l}"), None => tl.clone() };
+        let sub = reminder_sub(&app.tr, e);
         let url = links::join_target(e).filter(|u| safe_to_open(u));
         let label = match e.join_url.as_deref() {
             Some(u) if u.contains("teams.") => app.tr.s.join_teams,
@@ -1768,10 +1915,10 @@ fn check_reminders(app: &App, notified: &mut std::collections::HashSet<String>, 
         if r.is_err() {
             // fallback: tray balloon, like v1.3
             nid.uFlags = NIF_INFO;
-            let t = wide(&e.title); let b = wide(&sub);
+            let t = wide_clamp(&e.title, 63); let b = wide_clamp(&sub, 255);
             nid.szInfoTitle = [0; 64]; nid.szInfo = [0; 256];
-            nid.szInfoTitle[..t.len().min(63)].copy_from_slice(&t[..t.len().min(63)]);
-            nid.szInfo[..b.len().min(255)].copy_from_slice(&b[..b.len().min(255)]);
+            nid.szInfoTitle[..t.len()].copy_from_slice(&t);
+            nid.szInfo[..b.len()].copy_from_slice(&b);
             unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, nid); }
             let _ = hwnd;
         }
@@ -1781,6 +1928,47 @@ fn check_reminders(app: &App, notified: &mut std::collections::HashSet<String>, 
 
 /// characters a field takes (typing and pasting alike)
 fn field_cap(f: ui::Field) -> usize { if f == ui::Field::IcsUrl { 4096 } else { 160 } }
+
+/// Text typed, or committed by the IME, into the box that has the keyboard (one path for both,
+/// 2.0.12): control characters dropped, the field's length cap kept
+/// A typed character (WM_CHAR) into the focused box
+fn type_char(app: &mut App, ch: char) {
+    if app.capturing_hotkey || (ch as u32) < 32 { return; }
+    insert_text(app, &ch.to_string());
+}
+
+/// One IME message into the focused box; none while the flyout is hidden (2.0.12 review: the
+/// shortcut hides it with a form or the search still focused, and an IME still sending typed
+/// into them unseen)
+fn ime_event(app: &mut App, visible: bool, e: ime::ImeEv) {
+    if !visible { app.ime.reset(); return; }
+    if app.ime_target().is_some() { if let Some(t) = app.ime.on(e) { insert_text(app, &t); } }
+}
+
+/// Create clicked while a composition is open (2.0.12 review): `complete` asks the IME to commit
+/// what it shows (CPS_COMPLETE) and returns the messages it sent meanwhile, applied before the
+/// title is read; text still composed after them is kept as shown. True when a composition is
+/// left to cancel: it must never land in a form already sent
+fn ime_commit_now(app: &mut App, complete: impl FnOnce() -> Vec<ime::ImeEv>) -> bool {
+    if !app.ime.composing || app.ime_target().is_none() { return false; }
+    for e in complete() { ime_event(app, true, e); }
+    if !app.ime.composing { return false; }
+    let rest = std::mem::take(&mut app.ime.preedit);
+    app.ime.reset();
+    insert_text(app, &rest);
+    true
+}
+
+fn insert_text(app: &mut App, t: &str) {
+    let cap = field_cap(app.focus);
+    if let Some(fs) = field_mut(app) {
+        let room = cap.saturating_sub(fs.chars().count());
+        fs.extend(t.chars().filter(|c| !c.is_control()).take(room));
+    } else if app.search_focus {
+        app.query.extend(t.chars().filter(|c| !c.is_control()));
+        app.scroll = 0.0; app.scroll_target = 0.0;
+    }
+}
 
 fn paste_into(app: &mut App, hwnd: HWND) {
     let cap = field_cap(app.focus);
@@ -3571,5 +3759,140 @@ mod rsvp_208 {
         app.rsvp_begin(app.ek(0), "accept", Instant::now() - std::time::Duration::from_secs(1), 1);
         app.toast("x");
         let _ = g.render_offscreen(app.w as u32, app.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); app.draw(g, &mut f); assert!(f.ring.is_none() && f.ring_inline); });
+    }
+}
+
+#[cfg(test)]
+mod zh_212 {
+    use super::*;
+
+    fn ev(title: &str, s: &str, e: &str, loc: Option<&str>) -> model::Event {
+        let mut x = model::Event { id: "r1".into(), title: title.into(), start_utc: s.into(), end_utc: e.into(), location: loc.map(String::from), ..Default::default() };
+        x.finalize();
+        x
+    }
+
+    #[test]
+    fn zh11_the_reminder_toast_says_its_time_range_in_the_ui_language() {
+        let e = ev("周会", "2026-12-16T14:15:00Z", "2026-12-16T15:03:00Z", Some("大会议室"));
+        let (zh, en) = (i18n::tr("zh-Hans"), i18n::tr("en"));
+        let hm = |t: &str| layout::hm(chrono::DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&Local));
+        let (a, b) = (hm("2026-12-16T14:15:00Z"), hm("2026-12-16T15:03:00Z"));
+        assert_eq!(reminder_sub(&zh, &e), format!("{a}–{b} | 大会议室"));
+        assert_eq!(reminder_sub(&en, &e), format!("{a} - {b} | 大会议室"));
+    }
+
+    #[test]
+    fn zh12_a_tray_balloon_never_cuts_an_emoji_in_half() {
+        let s: String = "a".to_string() + &"🌴".repeat(40);
+        let w = wide_clamp(&s, 63);
+        assert!(w.len() <= 63);
+        assert!(String::from_utf16(&w).is_ok(), "a lone half of a surrogate pair");
+        assert_eq!(wide_clamp("年假", 63), wide("年假"));
+    }
+
+    #[test]
+    fn zh13_attendees_typed_with_a_chinese_keyboard_are_split_too() {
+        assert_eq!(split_attendees("a@example.com，b@example.com；c@example.com、d@example.com, e@example.com"), vec!["a@example.com", "b@example.com", "c@example.com", "d@example.com", "e@example.com"]);
+        assert_eq!(split_attendees("a@example.com;b@example.com x"), vec!["a@example.com", "b@example.com"]);
+    }
+
+    #[test]
+    fn ime5_typed_and_composed_text_share_one_path_with_the_field_cap() {
+        let mut app = App::new(model::Cache::default(), "test", model::Settings::default(), true);
+        app.search_focus = true;
+        insert_text(&mut app, "会议
+室");
+        assert_eq!(app.query, "会议室", "no control character");
+        open_create(&mut app);
+        app.focus = ui::Field::Title;
+        app.search_focus = false;
+        insert_text(&mut app, &"夏".repeat(200));
+        assert_eq!(app.form.title.chars().count(), 160, "the title cap, counted in characters");
+        app.focus = ui::Field::Location;
+        insert_text(&mut app, "上海🌴");
+        assert_eq!(app.form.location, "上海🌴");
+        assert_eq!(app.ime_target(), Some(ui::Field::Location));
+    }
+
+    #[test]
+    fn zh14_characters_typed_as_two_utf16_units_arrive_whole() {
+        let mut hi = None;
+        let units: Vec<u16> = "a🌴年".encode_utf16().collect();
+        let got: Vec<char> = units.iter().filter_map(|u| utf16_feed(&mut hi, *u)).collect();
+        assert_eq!(got, vec!['a', '🌴', '年']);
+        // a lone half is dropped, and does not swallow the next character
+        let mut hi = None;
+        let got: Vec<char> = [0xD83Cu16, 'b' as u16].iter().filter_map(|u| utf16_feed(&mut hi, *u)).collect();
+        assert_eq!(got, vec!['b']);
+    }
+}
+
+/// 2.0.12 review: the IME in the flyout's text boxes, as the event loop feeds it
+#[cfg(test)]
+mod ime_212 {
+    use super::*;
+    use ime::ImeEv;
+
+    fn comp(c: &str) -> ImeEv { ImeEv::Comp { result: None, comp: Some(c.into()), cursor: Some(c.encode_utf16().count() as u32) } }
+    fn done(r: &str) -> ImeEv { ImeEv::Comp { result: Some(r.into()), comp: None, cursor: None } }
+    fn form(field: ui::Field) -> App {
+        let mut app = fixes_205::app205(&[]);
+        open_create(&mut app);
+        app.focus = field;
+        app
+    }
+
+    #[test]
+    fn r212_a_raw_commit_never_eats_the_next_typed_letter() {
+        let mut app = form(ui::Field::Attendees);
+        // the IME commits "a" as typed (no WM_CHAR copy follows: WM_IME_COMPOSITION never
+        // reaches DefWindowProc), then the user types on
+        for e in [ImeEv::Start, comp("a"), done("a"), ImeEv::End] { ime_event(&mut app, true, e); }
+        for c in "aron@example.com".chars() { type_char(&mut app, c); }
+        assert_eq!(app.form.attendees, "aaron@example.com");
+    }
+
+    #[test]
+    fn r212_ime_results_are_ignored_while_the_flyout_is_hidden() {
+        let mut app = form(ui::Field::Title);
+        app.form.title = "周会".into();
+        // hidden by the shortcut with the form still open: an IME still sending reaches no field
+        for e in [ImeEv::Start, comp("xiatian"), done("夏天"), ImeEv::End] { ime_event(&mut app, false, e); }
+        assert_eq!((app.form.title.as_str(), app.ime.composing, app.ime.preedit.as_str()), ("周会", false, ""));
+        // the search box too
+        app.pop = ui::Pop::None;
+        app.search_focus = true;
+        ime_event(&mut app, false, done("会"));
+        assert_eq!(app.query, "");
+        // shown again, it types
+        ime_event(&mut app, true, done("会"));
+        assert_eq!(app.query, "会");
+    }
+
+    #[test]
+    fn r212_create_clicked_during_a_composition_sends_the_whole_title() {
+        let mut app = form(ui::Field::Title);
+        app.form.title = "周".into();
+        for e in [ImeEv::Start, comp("hui")] { ime_event(&mut app, true, e); }
+        // asked to complete (CPS_COMPLETE), the IME commits what it shows before Create reads the title
+        let cancel = ime_commit_now(&mut app, || vec![ImeEv::Comp { result: Some("会".into()), comp: Some(String::new()), cursor: Some(0) }, ImeEv::End]);
+        assert_eq!((app.form.title.as_str(), cancel, app.ime.composing), ("周会", false, false));
+        // an IME that does not answer at once: the text on screen is kept as typed, and its
+        // composition is cancelled (it can never land in a form already sent)
+        for e in [ImeEv::Start, comp("yi")] { ime_event(&mut app, true, e); }
+        let cancel = ime_commit_now(&mut app, Vec::new);
+        assert_eq!((app.form.title.as_str(), cancel, app.ime.composing, app.ime.preedit.as_str()), ("周会yi", true, false, ""));
+        // no composition open: the IME is not asked
+        let mut asked = false;
+        assert!(!ime_commit_now(&mut app, || { asked = true; vec![] }));
+        assert!(!asked);
+        // through the click: the meeting sent carries the whole title
+        for e in [ImeEv::Start, comp("ba")] { ime_event(&mut app, true, e); }
+        let mut win = Win::new(HWND::default(), 96, false);
+        let (tx, rx) = std::sync::mpsc::channel::<mcp::Cmd>();
+        handle(Act::Create, &mut app, &mut win, &tx);
+        let sent: Vec<String> = rx.try_iter().filter_map(|c| if let mcp::Cmd::Create(_, body, _, _) = c { body["subject"].as_str().map(String::from) } else { None }).collect();
+        assert_eq!(sent, vec!["周会yiba".to_string()]);
     }
 }

@@ -7,7 +7,8 @@ use chrono::{TimeZone, Utc};
 pub const MAX_LEN: usize = 63;
 
 pub fn format<Tz: TimeZone>(events: &[Event], enabled: &[String], now_utc: i64, tz: &Tz, lang: &str) -> String {
-    let lang = match lang.trim().to_ascii_lowercase().as_str() { "fr" => "fr", "es" => "es", "nl" => "nl", "pt" => "pt", _ => "en" };
+    let lang = match lang.trim().to_ascii_lowercase().as_str() { "fr" => "fr", "es" => "es", "nl" => "nl", "pt" => "pt", "zh-hans" => crate::i18n::ZH, _ => "en" };
+    let x = crate::i18n::extra(lang);
     let local = |ts: i64| tz.from_utc_datetime(&chrono::DateTime::<Utc>::from_timestamp(ts, 0).unwrap_or_default().naive_utc());
     let today = local(now_utc).date_naive();
     let eligible: Vec<&Event> = events.iter().filter(|e| {
@@ -26,15 +27,14 @@ pub fn format<Tz: TimeZone>(events: &[Event], enabled: &[String], now_utc: i64, 
         if live.is_none() || (n.s - now_utc) as f64 / 60.0 <= 5.0 {
             let st = { use chrono::Timelike; let l = local(n.s); format!("{:02}:{:02}", l.hour(), l.minute()) };
             let mins = ((n.s - now_utc) as f64 / 60.0).ceil() as i64;
-            let prefix = if mins > 0 && mins <= 60 { format!("FlashCal · {st} ({mins}m) ") } else { format!("FlashCal · {st} ") };
+            let prefix = if mins > 0 && mins <= 60 { format!("FlashCal · {st} {} ", crate::i18n::Tr::fill(x.tip_next, mins)) } else { format!("FlashCal · {st} ") };
             return clamp(&(prefix + n.title.trim()), MAX_LEN);
         }
     }
     if let Some(l) = live {
-        let p = match lang { "fr" => "FlashCal · En cours: ", "es" => "FlashCal · En curso: ", "nl" => "FlashCal · Bezig: ", "pt" => "FlashCal · Em curso: ", _ => "FlashCal · Live: " };
-        return clamp(&(p.to_string() + l.title.trim()), MAX_LEN);
+        return clamp(&(x.tip_live.to_string() + l.title.trim()), MAX_LEN);
     }
-    match lang { "fr" => "FlashCal · Aucun autre RDV", "es" => "FlashCal · Sin más reuniones", "nl" => "FlashCal · Geen afspraken meer", "pt" => "FlashCal · Sem mais reuniões", _ => "FlashCal · Clear for today" }.to_string()
+    x.tip_clear.to_string()
 }
 
 /// "Clear for today" is a claim: when today's data is not known for every calendar (never
@@ -120,5 +120,26 @@ mod tests {
         assert_eq!(with_trust(clear.clone(), "en", Some("Sync incomplete")), "FlashCal · Sync incomplete");
         assert_eq!(with_trust(clear.clone(), "en", None), clear);
         assert_eq!(with_trust("FlashCal · 15:00 Next".into(), "en", Some("Sync incomplete")), "FlashCal · 15:00 Next", "a meeting it knows is still said");
+    }
+
+    #[test]
+    fn zh9_the_tooltip_in_simplified_chinese() {
+        let now = t("2026-12-11T13:50:00Z");
+        let tz = FixedOffset::east_opt(0).unwrap();
+        let cal = vec!["cal-1".to_string()];
+        let up = ev("u1", "2026-12-11T14:00:00Z", "2026-12-11T15:00:00Z", "周会");
+        assert_eq!(format(std::slice::from_ref(&up), &cal, now, &tz, "zh-Hans"), "FlashCal · 14:00 (10 分钟后) 周会");
+        let live = ev("l1", "2026-12-11T13:30:00Z", "2026-12-11T14:30:00Z", "周会");
+        assert_eq!(format(std::slice::from_ref(&live), &cal, now, &tz, "zh-Hans"), "FlashCal · 正在进行：周会");
+        assert_eq!(format(&[], &cal, now, &tz, "zh-Hans"), "FlashCal · 今天没有其他会议");
+        assert_eq!(with_trust(format(&[], &cal, now, &tz, "zh-Hans"), "zh-Hans", Some("同步不完整")), "FlashCal · 同步不完整");
+        // a long Chinese title is cut on a character, never inside one (63 UTF-16 units)
+        let long: String = "季度规划会议".repeat(20);
+        let tip = format(&[ev("u2", "2026-12-11T14:00:00Z", "2026-12-11T15:00:00Z", &long)], &cal, now, &tz, "zh-Hans");
+        assert!(tip.encode_utf16().count() <= MAX_LEN && tip.ends_with('…'), "{tip}");
+        // emoji (two UTF-16 units each) are never split
+        let emoji: String = "🌴".repeat(40);
+        let tip = format(&[ev("u3", "2026-12-11T14:00:00Z", "2026-12-11T15:00:00Z", &emoji)], &cal, now, &tz, "en");
+        assert!(tip.encode_utf16().count() <= MAX_LEN && !tip.contains('\u{FFFD}'), "{tip}");
     }
 }

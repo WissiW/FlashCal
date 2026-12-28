@@ -217,25 +217,30 @@ impl Zone {
     }
 }
 
-/// ISO 8601 duration (P1D, PT1H30M, -P2W) in seconds
+/// Longest event read (2.0.12 review): a longer DURATION is cut to a hundred years, never dropped
+/// (a dropped or shrunk event would leave the rest of the window reading as free time)
+const MAX_DURATION_S: i64 = 36_500 * 86_400;
+
+/// ISO 8601 duration (P1D, PT1H30M, -P2W) in seconds, at most a hundred years either way
 fn parse_duration(s: &str) -> Option<i64> {
     let s = s.trim();
     let (neg, s) = match s.strip_prefix('-') { Some(r) => (true, r), None => (false, s.strip_prefix('+').unwrap_or(s)) };
     let s = s.strip_prefix('P')?;
     let mut total = 0i64;
-    let mut num = String::new();
+    // saturating: a number past i64 (P99999999999999999999W) is a very long event, not an error
+    let mut num: Option<i64> = None;
     let mut in_time = false;
     for c in s.chars() {
         match c {
             'T' => in_time = true,
-            '0'..='9' => num.push(c),
+            '0'..='9' => num = Some(num.unwrap_or(0).saturating_mul(10).saturating_add(i64::from(c as u8 - b'0'))),
             _ => {
-                let n: i64 = num.parse().ok()?;
-                num.clear();
-                total += n * match (c, in_time) { ('W', _) => 7 * 86400, ('D', _) => 86400, ('H', true) => 3600, ('M', true) => 60, ('S', true) => 1, _ => return None };
+                let n = num.take()?;
+                total = total.saturating_add(n.saturating_mul(match (c, in_time) { ('W', _) => 7 * 86400, ('D', _) => 86400, ('H', true) => 3600, ('M', true) => 60, ('S', true) => 1, _ => return None }));
             }
         }
     }
+    let total = total.min(MAX_DURATION_S);
     Some(if neg { -total } else { total })
 }
 
@@ -252,6 +257,10 @@ struct Rule {
     byyearday: Vec<i32>, byweekno: Vec<i32>, bymonth: Vec<u32>, bysetpos: Vec<i32>, wkst: Weekday,
 }
 
+/// Longest RRULE step read, in days (2.0.12 review): a larger INTERVAL has the same meetings
+/// (DTSTART only) and overflowed the date of the next period
+const MAX_STEP_DAYS: i64 = 36_500;
+
 fn weekday(s: &str) -> Option<Weekday> {
     Some(match s.to_ascii_uppercase().as_str() { "MO" => Weekday::Mon, "TU" => Weekday::Tue, "WE" => Weekday::Wed, "TH" => Weekday::Thu, "FR" => Weekday::Fri, "SA" => Weekday::Sat, "SU" => Weekday::Sun, _ => return None })
 }
@@ -265,6 +274,8 @@ fn parse_rule(v: &str, dtstart: &Dt) -> Option<Rule> {
         let (k, val) = part.split_once('=')?;
         match k.trim().to_ascii_uppercase().as_str() {
             "FREQ" => { has_freq = true; r.freq = match val.trim().to_ascii_uppercase().as_str() { "SECONDLY" => Freq::Secondly, "MINUTELY" => Freq::Minutely, "HOURLY" => Freq::Hourly, "DAILY" => Freq::Daily, "WEEKLY" => Freq::Weekly, "MONTHLY" => Freq::Monthly, "YEARLY" => Freq::Yearly, _ => return None }; }
+            // 2.0.12 review: at most a hundred years of days between two periods; a larger step
+            // has the same meetings (DTSTART only) and overflowed the date of the next period
             "INTERVAL" => r.interval = val.trim().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or(1),
             "COUNT" => r.count = val.trim().parse().ok(),
             "UNTIL" => {
@@ -283,8 +294,9 @@ fn parse_rule(v: &str, dtstart: &Dt) -> Option<Rule> {
             "BYDAY" => {
                 for d in val.split(',') {
                     let d = d.trim();
-                    if d.len() < 2 { continue; }
-                    let (n, wd) = d.split_at(d.len() - 2);
+                    // the weekday is the last two bytes: a non-ASCII value has no weekday (and no
+                    // byte cut inside a character, 2.0.12)
+                    let Some((n, wd)) = d.len().checked_sub(2).filter(|k| d.is_char_boundary(*k)).map(|k| d.split_at(k)) else { continue };
                     if let Some(w) = weekday(wd) { r.byday.push((n.parse().unwrap_or(0), w)); }
                 }
             }
@@ -292,6 +304,7 @@ fn parse_rule(v: &str, dtstart: &Dt) -> Option<Rule> {
         }
     }
     if !has_freq { return None; }
+    r.interval = r.interval.min(MAX_STEP_DAYS * match r.freq { Freq::Secondly => 86_400, Freq::Minutely => 1_440, Freq::Hourly => 24, _ => 1 });
     Some(r)
 }
 
@@ -316,6 +329,12 @@ fn week_no(d: NaiveDate, wkst: Weekday) -> (i32, i32) {
     (n, total)
 }
 
+/// start of period `p` of an hourly, minutely or secondly rule (None past the calendar's end)
+fn timed_at(r: &Rule, start: &NaiveDateTime, p: i64) -> Option<NaiveDateTime> {
+    let step = match r.freq { Freq::Hourly => 3600, Freq::Minutely => 60, _ => 1 } * r.interval;
+    Duration::try_seconds(step.saturating_mul(p)).and_then(|d| start.checked_add_signed(d))
+}
+
 /// candidate wall times of one period, sorted (RFC 5545 BYxxx expand/limit table)
 fn period_set(r: &Rule, start: &NaiveDateTime, p: i64, cut: &mut bool) -> Vec<NaiveDateTime> {
     let d0 = start.date();
@@ -338,8 +357,7 @@ fn period_set(r: &Rule, start: &NaiveDateTime, p: i64, cut: &mut bool) -> Vec<Na
         _ => (vec![], true),
     };
     if timed_freq {
-        let step = match r.freq { Freq::Hourly => 3600, Freq::Minutely => 60, _ => 1 } * r.interval;
-        let t = *start + Duration::seconds(step * p);
+        let Some(t) = timed_at(r, start, p) else { return vec![] };
         let ok = (r.bymonth.is_empty() || r.bymonth.contains(&t.month()))
             && (r.bymonthday.is_empty() || month_day_match(&r.bymonthday, t.date()))
             && (r.byday.is_empty() || r.byday.iter().any(|(_, w)| *w == t.weekday()))
@@ -514,7 +532,8 @@ fn expand_rule(r: &Rule, start: &Dt, lo_wall: NaiveDateTime, hi_ts: i64, keep: u
             Freq::Weekly => s0.date() + Duration::days(7 * p * r.interval) > hi_wall.date() + Duration::days(8),
             Freq::Monthly => s0.year() as i64 * 12 + s0.month0() as i64 + p * r.interval > hi_wall.year() as i64 * 12 + hi_wall.month0() as i64 + 1,
             Freq::Yearly => s0.year() as i64 + p * r.interval > hi_wall.year() as i64 + 1,
-            _ => false,
+            // the next start is later still: an empty period (BYMONTH) never steps past the calendar
+            _ => timed_at(r, &s0, p).is_none_or(|t| t > hi_wall),
         };
         if past { break; }
         p += 1;
@@ -547,14 +566,15 @@ fn shift(start: &Dt, wall: NaiveDateTime) -> Dt {
 /// unix seconds of an occurrence start: dates at UTC midnight (v1.3 stores all-day that way)
 fn occ_bounds(o: &Occ) -> (i64, i64) {
     if o.all_day {
-        let d = match &o.start { Dt::Date(d) => *d, x => Utc.timestamp_opt(x.ts(), 0).unwrap().date_naive() };
-        let days = (o.dur_s as f64 / 86400.0).round() as i64;
-        let e = if days <= 0 { d + Duration::days(1) } else { d + Duration::days(days) };
+        let d = match &o.start { Dt::Date(d) => *d, x => utc_at(x.ts()).date_naive() };
+        let days = ((o.dur_s as f64 / 86400.0).round() as i64).clamp(1, MAX_DURATION_S / 86400);
+        let e = d.checked_add_signed(Duration::days(days)).unwrap_or(NaiveDate::MAX);
         (d.and_time(NaiveTime::MIN).and_utc().timestamp(), e.and_time(NaiveTime::MIN).and_utc().timestamp())
     } else {
+        // a DTEND a century away is read like a DURATION as long: busy to the window's end
         let s = o.start.ts();
-        let mut e = s + o.dur_s;
-        if e <= s { e = s + 30 * 60; }
+        let mut e = s.saturating_add(o.dur_s.min(MAX_DURATION_S));
+        if e <= s { e = s.saturating_add(30 * 60); }
         (s, e)
     }
 }
@@ -576,12 +596,12 @@ fn expand_in(feed: &Feed, cal_id: &str, preset: &str, start: i64, end: i64, day_
     let mut cut = feed.truncated;
     // order of the 1,000 cap: an all-day event (stored at UTC midnight) counts from the start of
     // its local date, so where the cap stops is a local date west of UTC too
-    let key = |a: i64, all_day: bool| if all_day { day_start(Utc.timestamp_opt(a, 0).unwrap().date_naive()) } else { a };
-    let lo_wall = Utc.timestamp_opt(start, 0).unwrap().naive_utc() - Duration::days(2);
+    let key = |a: i64, all_day: bool| if all_day { day_start(utc_at(a).date_naive()) } else { a };
+    let lo_wall = utc_at(start).naive_utc() - Duration::days(2);
     let eval_end = end + 86400;
     // the days read (wall times, the margins of expand_rule): only starts there, or that last
     // into them, count in the budget
-    let hi_wall = Utc.timestamp_opt(eval_end, 0).unwrap().naive_utc() + Duration::days(2);
+    let hi_wall = utc_at(eval_end).naive_utc() + Duration::days(2);
     let in_read = |d: &Dt, dur: i64| {
         let w = d.wall();
         w <= hi_wall && Duration::try_seconds(dur.max(0)).and_then(|x| w.checked_add_signed(x)).is_none_or(|e| e >= lo_wall)
@@ -701,9 +721,9 @@ fn expand_in(feed: &Feed, cal_id: &str, preset: &str, start: i64, end: i64, day_
             // a UID can be 100 KB: the id and series id keep a hash of it instead
             Some(u) if u.len() > MAX_UID => crate::util::hash16(&u),
             Some(u) => u,
-            None => crate::util::hash16(&format!("{}|{}", summary_raw.clone().unwrap_or_default(), Utc.timestamp_opt(s, 0).unwrap().format("%Y-%m-%dT%H:%M:%S.0000000+00:00"))),
+            None => crate::util::hash16(&format!("{}|{}", summary_raw.clone().unwrap_or_default(), utc_at(s).format("%Y-%m-%dT%H:%M:%S.0000000+00:00"))),
         };
-        let id = format!("{cal_id}::{uid}::{}", Utc.timestamp_opt(s, 0).unwrap().format("%Y%m%dT%H%M%SZ"));
+        let id = format!("{cal_id}::{uid}::{}", utc_at(s).format("%Y%m%dT%H%M%SZ"));
         if !ids.insert(id.clone()) { continue; }
         // counted after duplicates: a meeting sent twice is not a dropped one
         if out.len() >= MAX_OCCURRENCES { capped_at = Some(k); break; }
@@ -760,10 +780,17 @@ fn rid_key(d: &Dt) -> i64 { match d { Dt::Date(x) => x.and_time(NaiveTime::MIN).
 
 fn strip_mailto(v: &str) -> String {
     let t = v.trim();
-    if t.len() >= 7 && t[..7].eq_ignore_ascii_case("mailto:") { t[7..].trim().to_string() } else { t.to_string() }
+    match t.get(..7) { Some(p) if p.eq_ignore_ascii_case("mailto:") => t[7..].trim().to_string(), _ => t.to_string() }
 }
 
-fn iso(ts: i64) -> String { Utc.timestamp_opt(ts, 0).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string() }
+fn iso(ts: i64) -> String { utc_at(ts).format("%Y-%m-%dT%H:%M:%SZ").to_string() }
+
+/// First and last second of the years 1 to 9999 (the cache's ISO strings, and what chrono formats)
+const MIN_TS: i64 = -62_135_596_800;
+const MAX_TS: i64 = 253_402_300_799;
+/// A unix time as a UTC date and time, held to the years 1 to 9999 (2.0.12 review: a time past
+/// them, from a century-long event or a date at the edge of the calendar, panicked every sync)
+fn utc_at(ts: i64) -> chrono::DateTime<Utc> { Utc.timestamp_opt(ts.clamp(MIN_TS, MAX_TS), 0).single().unwrap_or_default() }
 
 #[allow(clippy::too_many_arguments)]
 fn map_event(src: &VEvent, id: String, cal_id: &str, uid: &str, preset: &str, s: i64, e: i64, all_day: bool) -> Event {

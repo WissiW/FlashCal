@@ -650,3 +650,192 @@ fn polish_series_that_end_near_the_window_stay_bounded() {
     // d6f443b (each start next to UNTIL converted outside the budget): 4.1 s alone on ARM64
     within("2,000 minutely series ending by UNTIL", w, [17_000, 120_000, 110_000, 220_000]);
 }
+
+/// 2.0.12, guarantee 4 (no crash): non-ASCII where the parser cuts text by bytes. Each property
+/// once in Chinese and emoji, with a 3-byte character across the byte where an ASCII cut falls
+#[test]
+fn zh15_chinese_and_emoji_in_every_cut_field_never_panic() {
+    let long: String = "季度规划会议🌴".repeat(200);
+    let feed = format!("BEGIN:VCALENDAR\r\nX-WR-CALNAME:团队日历🌊\r\nBEGIN:VEVENT\r\nUID:中文-1\r\nDTSTART:20261216T090000Z\r\nDTEND:20261216T100000Z\r\n\
+SUMMARY:{long}\r\nLOCATION:上海 · 4.2 会议室\r\nDESCRIPTION:加入会议 https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0 详情\r\n\
+ORGANIZER;CN=王芳:mailto€€€x\r\nATTENDEE;CN=李明:abcdef€x@example.com\r\nATTENDEE:ma€\r\n\
+RRULE:FREQ=WEEKLY;BYDAY=1€,€,MO,中文,2🌴;COUNT=3\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:中文-2\r\nDTSTART;VALUE=DATE:2026121€\r\nSUMMARY:年假\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+    let f = parse(&feed).unwrap();
+    let (a, b) = window();
+    let evs = expand(&f, "ics:t", "preset4", a, b);
+    let e = evs.iter().find(|e| e.title.starts_with("季度")).expect("the meeting is read");
+    assert!(long.starts_with(e.title.as_str()) && e.title.chars().count() == 512, "the title cut by its cap, on a character: {}", e.title.chars().count());
+    assert_eq!(calendar_name(&f).as_deref(), Some("团队日历🌊"));
+    assert_eq!(strip_mailto("abcdef€x"), "abcdef€x");
+    assert_eq!(strip_mailto("mailto:王芳@example.com"), "王芳@example.com");
+}
+
+// ---- 2.0.12 review: a huge DURATION crashed every sync (pre-existing since 2.0.x) ----
+
+fn one_event(dtstart: &str, duration: &str) -> String {
+    cal(&format!("BEGIN:VEVENT\r\nUID:big\r\n{dtstart}\r\nDURATION:{duration}\r\nSUMMARY:big\r\nEND:VEVENT\r\n"))
+}
+
+#[test]
+fn r212_a_huge_duration_never_crashes_and_stays_busy_to_the_end_of_the_window() {
+    let (a, b) = window();
+    for (st, d) in [("DTSTART:20261216T100000Z", "P99999999D"), ("DTSTART:20261216T100000Z", "PT192026121630M"), ("DTSTART:20261216T100000Z", "P1000000000D"),
+                    ("DTSTART;VALUE=DATE:20261216", "P1000000000D"), ("DTSTART:20261216T100000Z", "P99999999999999999999W"), ("DTSTART;TZID=Europe/Dublin:20261216T100000", "PT99999999999999999999S")] {
+        let f = parse(&one_event(st, d)).unwrap();
+        let (evs, _, _) = expand_checked(&f, "ics:t", "preset4", a, b);
+        assert_eq!(evs.len(), 1, "{st} {d}: the event is kept");
+        let e = &evs[0];
+        // never shrunk: the rest of the window reads busy, not free
+        assert!(ts(&e.end_utc) >= b, "{st} {d}: ends {} before the window end", e.end_utc);
+    }
+}
+
+#[test]
+fn r212_durations_saturate_at_a_hundred_years() {
+    let cap = 36_500 * 86_400;
+    assert_eq!(parse_duration("P99999999D"), Some(cap));
+    assert_eq!(parse_duration("P1000000000D"), Some(cap));
+    assert_eq!(parse_duration("PT192026121630M"), Some(cap));
+    assert_eq!(parse_duration("P99999999999999999999W"), Some(cap), "a number past i64 saturates, it is never dropped");
+    assert_eq!(parse_duration("-P1000000000D"), Some(-cap));
+    // ordinary values are unchanged
+    assert_eq!(parse_duration("PT1H30M"), Some(5400));
+    assert_eq!(parse_duration("P1W2D"), Some(9 * 86400));
+    assert_eq!(parse_duration("P36500D"), Some(cap));
+    assert_eq!(parse_duration("PX"), None);
+}
+
+#[test]
+fn r212_instants_out_of_range_never_panic() {
+    for t in [i64::MIN, i64::MIN / 2, -62_135_596_801, 253_402_300_800, i64::MAX / 2, i64::MAX] { assert!(!iso(t).is_empty()); }
+    assert_eq!(iso(0), "1970-01-01T00:00:00Z");
+    // an all-day occurrence placed on a timed start at the edge of the calendar, a day count past it
+    let f = parse(&one_event("DTSTART;VALUE=DATE:99991231", "P1D")).unwrap();
+    let e = &f.events[0];
+    for (start, dur) in [(Dt::Utc(NaiveDate::from_ymd_opt(9999, 12, 31).unwrap().and_hms_opt(23, 0, 0).unwrap()), i64::MAX), (Dt::Date(NaiveDate::from_ymd_opt(9999, 12, 31).unwrap()), 400 * 86400),
+                         (Dt::Utc(NaiveDate::from_ymd_opt(1, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap()), i64::MIN)] {
+        for all_day in [true, false] {
+            let (s, x) = occ_bounds(&Occ { src: e, start: start.clone(), dur_s: dur, all_day });
+            assert!(x > s, "{start:?} {dur} {all_day}: {s}..{x}");
+        }
+    }
+}
+
+/// Seeded ICS feeds built from hostile pieces (2.0.12 review fuzz, kept as a test): dates at the
+/// edges of the calendar and in clock-change gaps, odd zones, huge or broken DURATION, DTEND and
+/// rule parts, CJK text in every field. No feed may panic, and every event read keeps a real
+/// start and an end after it. `cargo test` runs 20,000 feeds; r212_fuzz_long runs 500,000.
+fn fuzz_feed(seed: u64) -> String {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut r = move |n: usize| -> usize { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n as u64) as usize };
+    let pick = |r: &mut dyn FnMut(usize) -> usize, v: &[&str]| -> String { v[r(v.len())].to_string() };
+    let num = |r: &mut dyn FnMut(usize) -> usize| -> String {
+        match r(6) { 0 => "0".into(), 1 => (r(10) + 1).to_string(), 2 => (r(400)).to_string(), 3 => "99999999".into(), 4 => "99999999999999999999".into(), _ => (r(100_000) as u64 * 1_000_003).to_string() }
+    };
+    let date = |r: &mut dyn FnMut(usize) -> usize| -> String {
+        let y = [0, 1, 1970, 2025, 2026, 2026, 2026, 2027, 2027, 9998, 9999][r(11)];
+        let (m, d) = if r(8) == 0 { (r(14), r(33)) } else { ([12, 1][r(2)], 1 + r(28)) };
+        format!("{y:04}{:02}{:02}", m % 100, d % 100)
+    };
+    let time = |r: &mut dyn FnMut(usize) -> usize| -> String {
+        if r(10) == 0 { format!("T{:02}{:02}{:02}", r(26), r(61), r(62)) } else { format!("T{:02}{:02}00", r(24), [0, 15, 30, 45][r(4)]) }
+    };
+    let zones = ["Europe/Dublin", "Asia/Shanghai", "America/New_York", "Pacific/Kiritimati", "Pacific/Pago_Pago", "中国标准时间", "Nope/Zone", "W. Europe Standard Time", "China Standard Time", ""];
+    let dtprop = |r: &mut dyn FnMut(usize) -> usize, name: &str| -> String {
+        match r(6) {
+            0 => format!("{name};VALUE=DATE:{}", date(r)),
+            1 => format!("{name}:{}", date(r)),
+            2 => format!("{name}:{}{}Z", date(r), time(r)),
+            3 => format!("{name}:{}{}", date(r), time(r)),
+            4 => format!("{name};TZID={}:{}{}", zones[r(zones.len())], date(r), time(r)),
+            _ => format!("{name}:2027{:02}{:02}T013000", [3, 10][r(2)], 20 + r(12)),
+        }
+    };
+    let dur = |r: &mut dyn FnMut(usize) -> usize| -> String {
+        let mut s = String::from(["", "-", "+", " "][r(4)]);
+        s.push('P');
+        for _ in 0..1 + r(3) {
+            if r(3) == 0 { s.push('T'); }
+            s.push_str(&num(r));
+            s.push(['W', 'D', 'H', 'M', 'S', 'Y', '时'][r(7)]);
+        }
+        s
+    };
+    let mut body = String::new();
+    for i in 0..1 + r(4) {
+        body.push_str("BEGIN:VEVENT\r\n");
+        body.push_str(&format!("UID:u{}\r\n", r(3) + i * (r(2))));
+        body.push_str(&dtprop(&mut r, "DTSTART")); body.push_str("\r\n");
+        match r(4) { 0 => { body.push_str(&dtprop(&mut r, "DTEND")); body.push_str("\r\n"); } 1 | 2 => body.push_str(&format!("DURATION:{}\r\n", dur(&mut r))), _ => {} }
+        if r(3) == 0 {
+            let freq = pick(&mut r, &["DAILY", "WEEKLY", "MONTHLY", "YEARLY", "DAILY", "WEEKLY", "HOURLY", "MINUTELY", "SECONDLY", "每天"]);
+            let mut rule = format!("RRULE:FREQ={freq}");
+            let fast = matches!(freq.as_str(), "HOURLY" | "MINUTELY" | "SECONDLY");
+            if fast || r(3) == 0 { rule.push_str(&format!(";COUNT={}", if fast { r(40) } else { r(5000) })); }
+            if r(3) == 0 { rule.push_str(&format!(";INTERVAL={}", num(&mut r))); }
+            if r(4) == 0 { rule.push_str(&format!(";UNTIL={}{}", date(&mut r), if r(2) == 0 { time(&mut r) + "Z" } else { String::new() })); }
+            if r(3) == 0 { rule.push_str(&format!(";BYDAY={}", pick(&mut r, &["MO,WE,FR", "1MO,-1FR", "周一", "+53SU,99TU", "-5SA", "MO,周二,TU", "", "SU"]))); }
+            if r(4) == 0 { rule.push_str(&format!(";BYMONTHDAY={}", pick(&mut r, &["1,15,-1", "31", "0", "-32", "30,31", "二"]))); }
+            if r(5) == 0 { rule.push_str(&format!(";BYSETPOS={}", pick(&mut r, &["1", "-1", "0", "366", "-367"]))); }
+            if r(5) == 0 { rule.push_str(&format!(";BYMONTH={}", pick(&mut r, &["2", "13", "0", "1,12", "十二"]))); }
+            if r(6) == 0 { rule.push_str(&format!(";BYYEARDAY={}", pick(&mut r, &["1", "-1", "366", "60"]))); }
+            if r(6) == 0 { rule.push_str(&format!(";BYWEEKNO={}", pick(&mut r, &["1", "53", "-1", "20"]))); }
+            if r(6) == 0 { rule.push_str(&format!(";WKST={}", pick(&mut r, &["SU", "MO", "周日"]))); }
+            body.push_str(&rule); body.push_str("\r\n");
+        }
+        for _ in 0..r(3) { let k = r(3); let p = dtprop(&mut r, ["RDATE", "EXDATE", "RECURRENCE-ID"][k]); body.push_str(&p); body.push_str("\r\n"); }
+        body.push_str(&format!("SUMMARY:{}\r\n", pick(&mut r, &["周会", "会议 🌴", "x", "", "\u{200b}\u{fe0f}", "a\\nb\\,c"])));
+        if r(3) == 0 { body.push_str(&format!("ATTENDEE;CN={}:{}\r\n", pick(&mut r, &["张三", "", "李四<a@x.com>"]), pick(&mut r, &["mailto:张三@例子.公司", "MAILTO:a@x.com", "mailto:", "邮件:a@x.com", "mail"]))); }
+        if r(4) == 0 { body.push_str(&format!("X-MICROSOFT-CDO-BUSYSTATUS:{}\r\n", pick(&mut r, &["OOF", "FREE", "忙", ""]))); }
+        if r(5) == 0 { body.push_str("STATUS:CANCELLED\r\n"); }
+        body.push_str("END:VEVENT\r\n");
+    }
+    cal(&body)
+}
+
+fn fuzz_run(from: u64, n: u64) {
+    let (a, b) = window();
+    let (mut feeds, mut events) = (0u64, 0usize);
+    for seed in from..from + n {
+        let text = fuzz_feed(seed);
+        let got = std::panic::catch_unwind(|| {
+            let Ok(f) = parse(&text) else { return 0 };
+            let (evs, _, _) = expand_checked(&f, "ics:t", "preset4", a, b);
+            for e in &evs {
+                let (s, x) = (ts(&e.start_utc), ts(&e.end_utc));
+                assert!(x > s, "an event ends after it starts: {} .. {}", e.start_utc, e.end_utc);
+            }
+            evs.len()
+        });
+        match got { Ok(k) => { feeds += 1; events += k; } Err(_) => panic!("seed {seed} panicked on:\n{text}") }
+    }
+    eprintln!("fuzz: {feeds} feeds, {events} events, no panic");
+    assert_eq!(feeds, n);
+}
+
+#[test]
+fn r212_fuzz_20k_hostile_feeds_never_panic() { fuzz_run(1, 20_000); }
+
+#[test]
+#[ignore]
+fn r212_fuzz_long() { fuzz_run(1_000_000, std::env::var("FCR_FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(500_000)); }
+
+
+#[test]
+fn r212_a_huge_interval_never_crashes_and_keeps_its_first_meeting() {
+    let (a, b) = window();
+    for freq in ["DAILY", "WEEKLY", "MONTHLY", "YEARLY", "HOURLY", "MINUTELY", "SECONDLY"] {
+        for iv in ["31069093207", "9223372036854775807"] {
+            let body = format!("BEGIN:VEVENT\r\nUID:i\r\nDTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nRRULE:FREQ={freq};INTERVAL={iv}\r\nSUMMARY:i\r\nEND:VEVENT\r\n");
+            let f = parse(&cal(&body)).unwrap();
+            let (evs, _, _) = expand_checked(&f, "ics:t", "preset4", a, b);
+            assert_eq!(evs.iter().map(|e| e.start_utc.as_str()).collect::<Vec<_>>(), vec!["2026-12-16T10:00:00Z"], "{freq} INTERVAL={iv}: the first meeting, then none in the window");
+        }
+    }
+    // a real long step in a small unit is unchanged: every 30 days in minutes, hours and seconds
+    for (freq, iv) in [("MINUTELY", 43_200), ("HOURLY", 720), ("SECONDLY", 2_592_000)] {
+        let body = format!("BEGIN:VEVENT\r\nUID:i\r\nDTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nRRULE:FREQ={freq};INTERVAL={iv}\r\nSUMMARY:i\r\nEND:VEVENT\r\n");
+        let evs = expand(&parse(&cal(&body)).unwrap(), "ics:t", "preset4", a, b);
+        assert_eq!(evs.iter().map(|e| e.start_utc.as_str()).collect::<Vec<_>>(), vec!["2026-12-16T10:00:00Z", "2027-01-15T10:00:00Z"], "{freq} INTERVAL={iv}");
+    }
+}

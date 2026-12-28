@@ -131,9 +131,11 @@ pub fn cut_off_button(a: &Act, r: &R, shown: &R) -> bool {
 
 /// ring: the answer ring left to its own surface (App::ring_split); ring_inline: one was drawn
 /// in the frame (it turns only by redrawing the frame)
-pub struct Frame { pub hits: Vec<(R, Act)>, clip: Option<R>, pub mouse: (f32, f32), pub content_h: f32, pub view_h: f32, pub animating: bool, pub ring: Option<RingSpec>, pub ring_inline: bool }
+/// caret: where the focused text box's caret is (DIP, top of its 14 DIP line): the IME puts its
+/// candidate list there (2.0.12)
+pub struct Frame { pub hits: Vec<(R, Act)>, clip: Option<R>, pub mouse: (f32, f32), pub content_h: f32, pub view_h: f32, pub animating: bool, pub ring: Option<RingSpec>, pub ring_inline: bool, pub caret: Option<(f32, f32)> }
 impl Frame {
-    pub fn new(mouse: (f32, f32)) -> Frame { Frame { hits: vec![], clip: None, mouse, content_h: 0.0, view_h: 0.0, animating: false, ring: None, ring_inline: false } }
+    pub fn new(mouse: (f32, f32)) -> Frame { Frame { hits: vec![], clip: None, mouse, content_h: 0.0, view_h: 0.0, animating: false, ring: None, ring_inline: false, caret: None } }
     fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, a: Act) {
         let mut r = R { x, y, w, h };
         if let Some(c) = &self.clip {
@@ -216,6 +218,8 @@ pub struct App {
     pub rsvp_seq: u64,
     /// Windows animations are off (SPI_GETCLIENTAREAANIMATION): a static mark, no spinning
     pub reduce_motion: bool,
+    /// 2.0.12: the IME composition of the focused text box
+    pub ime: crate::ime::Ime,
 }
 
 /// ICS sheet state; `hosts` caches each feed's host (the URL is decrypted once, never shown)
@@ -238,7 +242,7 @@ impl App {
             pop: Pop::None, pop_t0: Instant::now(), menu: 0, month_view: Local::now().date_naive(), month_for_create: false,
             form: CreateForm { title: String::new(), date: Local::now().date_naive(), start: "09:00".into(), end: "09:30".into(), all_day: false, teams: true, attendees: String::new(), location: String::new(), error: None, busy: false, session: 0 }, form_seq: 0,
             focus: Field::None, capturing_hotkey: false, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, busy_t: [None; 4], has_workiq: true, link_pending: None,
-            rsvp_pending: vec![], rsvp_seq: 0, reduce_motion: false,
+            rsvp_pending: vec![], rsvp_seq: 0, reduce_motion: false, ime: crate::ime::Ime::default(),
         };
         // a failure the worker saved in cache.json (2.0.10) is still the state at the next start
         a.sync_failed = a.cache.sync_failed;
@@ -314,20 +318,22 @@ impl App {
     /// "Données du 09:42, incomplètes" when the data behind free slots is doubtful: last sync
     /// failed, partial (a page, a calendar or an ICS feed missing) or older than 15 minutes.
     /// Rule of the ics-calendar plugin: a failed feed must never pass for free time.
-    pub fn data_note(&self) -> Option<String> {
+    pub fn data_note(&self) -> Option<String> { self.data_note_in(&self.tr) }
+    /// data_note in the language `tr` (the copied text uses the outbound one)
+    fn data_note_in(&self, tr: &Tr) -> Option<String> {
         let now = self.now();
         let synced = self.cache.synced_local();
         let partial = self.cache.last_error.as_deref().map(|e| !e.is_empty()).unwrap_or(false);
-        if let Some(d) = self.uncovered_slot_date() { return Some(Tr::fill(self.tr.x.not_synced, self.tr.date_short(d))); }
+        if let Some(d) = self.uncovered_slot_date() { return Some(Tr::fill(tr.x.not_synced, tr.date_short(d))); }
         if !self.data_doubtful() { return None; }
-        let x = self.tr.x;
+        let x = tr.x;
         let when = match synced {
             Some(s) if s.date_naive() == now.date_naive() => layout::hm(s),
-            Some(s) => format!("{} {}", self.tr.date_short(s.date_naive()), layout::hm(s)),
+            Some(s) => format!("{} {}", tr.date_short(s.date_naive()), layout::hm(s)),
             None => "-".into(),
         };
         let mut t = Tr::fill(x.data_from, when);
-        if self.sync_failed { t = format!("{t}, {}", x.sync_failed); } else if partial { t = format!("{t}, {}", x.incomplete); }
+        if self.sync_failed { t = format!("{t}{}{}", tr.list_sep(), x.sync_failed); } else if partial { t = format!("{t}{}{}", tr.list_sep(), x.incomplete); }
         Some(t)
     }
 
@@ -342,7 +348,7 @@ impl App {
             let t = if p == "no-source" { self.tr.s.no_source_notice.to_string() }
                 else if p.starts_with("workiq:pages:") { x.workiq_partial.to_string() }
                 else if p.starts_with("workiq:") { x.workiq_failed.to_string() }
-                else if let Some((who, code)) = p.rsplit_once(": ").filter(|(who, code)| self.is_feed_label(who) && known_ics_code(code)) { format!("{who}: {}", self.ics_error_text(code)) }
+                else if let Some((who, code)) = p.rsplit_once(": ").filter(|(who, code)| self.is_feed_label(who) && known_ics_code(code)) { format!("{who}{}{}", self.tr.colon(), self.ics_error_text(code)) }
                 else { x.sync_incomplete.to_string() };
             if !parts.contains(&t) { parts.push(t); }
         }
@@ -458,17 +464,21 @@ impl App {
 
     /// Free slots over the calendars the day view shows (an empty choice = the default
     /// calendar only, like the flyout); nothing when the dates were never synced
+    /// Text sent to other people (2.0.12): a beta UI language copies English (i18n::tr_outbound)
+    fn tr_out(&self) -> Tr { crate::i18n::tr_outbound(self.tr.lang) }
+    /// The panel shows the text as it will be copied
     pub fn slots(&self) -> (usize, String) {
-        if let Some(d) = self.uncovered_slot_date() { return (0, Tr::fill(self.tr.x.not_synced, self.tr.date_short(d))); }
+        let out = self.tr_out();
+        if let Some(d) = self.uncovered_slot_date() { return (0, Tr::fill(out.x.not_synced, out.date_short(d))); }
         let mut st = self.st.clone();
         st.enabled_calendar_ids = layout::enabled_ids(&self.st, &self.cache.calendars);
-        layout::free_slots(&self.cache.events, &st, self.sel, self.slot_week, self.now(), &self.tr)
+        layout::free_slots(&self.cache.events, &st, self.sel, self.slot_week, self.now(), &out)
     }
 
     /// Text put on the clipboard by "Copy free slots" (with the data note when doubtful)
     pub fn slots_copy_text(&self) -> String {
         let text = self.slots().1;
-        match self.data_note() { Some(n) if !text.contains(&n) => format!("{text}\n({n})"), _ => text }
+        match self.data_note_in(&self.tr_out()) { Some(n) if !text.contains(&n) => format!("{text}\n({n})"), _ => text }
     }
 
     fn anim(&self, t0: Instant, ms: f32) -> f32 {
@@ -566,6 +576,7 @@ impl App {
     }
 
     pub fn draw(&self, g: &Gfx, f: &mut Frame) {
+        g.set_locale(self.tr.lang);
         let t = self.th();
         self.paint_bg(g, &t);
         if crate::gfx::dbg("clear") { return; }
@@ -578,6 +589,7 @@ impl App {
 
     /// Base layer only: background + chrome + footer. Returns (body top, body bottom, body height).
     pub fn draw_base(&self, g: &Gfx, f: &mut Frame) -> (f32, f32, f32) {
+        g.set_locale(self.tr.lang);
         let t = self.th();
         self.paint_bg(g, &t);
         // clear-only floor (FCR_DBG=clear): the same exe drawing a plain colour, layered too
@@ -600,6 +612,7 @@ impl App {
     /// Scrolled content from s0, transparent background, `hgt` tall.
     pub fn draw_content(&self, g: &Gfx, f: &mut Frame, s0: f32, hgt: f32) -> f32 {
         if crate::gfx::dbg("clear") { return 1.0; }
+        g.set_locale(self.tr.lang);
         let t = self.th();
         let body = self.body_model();
         let ch = self.body_height(&body);
@@ -634,7 +647,7 @@ impl App {
     pub fn base_key(&self, hover: Option<usize>) -> u64 {
         let caret = self.search_focus && (self.started.elapsed().as_millis() / 530) % 2 == 0;
         let spin = if self.syncing { self.started.elapsed().as_millis() / 8 } else { 0 };
-        self.key(("base", hover, self.search_focus, caret, spin, self.syncing, self.pinned, self.cache.last_error.is_some(), self.slots_open))
+        self.key(("base", hover, self.search_focus, caret, spin, self.syncing, self.pinned, self.cache.last_error.is_some(), self.slots_open, (&self.ime.preedit, self.ime.cursor)))
     }
 
     fn overlays(&self, g: &Gfx, f: &mut Frame, t: &Theme) {
@@ -714,18 +727,50 @@ impl App {
         let tx = x + 10.0 + 15.0 + 8.0 + 3.0;
         let tw = bw - (tx - x) - 34.0;
         f.hit(x, y, bw, 32.0, Act::SearchFocus);
-        if self.query.is_empty() {
+        let pre = if self.search_focus { self.ime.preedit.as_str() } else { "" };
+        if self.query.is_empty() && pre.is_empty() {
             g.text(self.tr.search, 12.5, 400, tx, y, tw, 32.0, t.muted, Align::Left);
-            if self.search_focus { self.caret(g, t, tx, y); }
+            if self.search_focus { self.caret(g, t, tx, y); f.caret = Some((tx, y + 9.0)); }
+        } else if !pre.is_empty() {
+            // 2.0.12: the text being composed by the IME, underlined after what was typed
+            self.edit_text(g, f, t, tx, y, tw, &self.query, pre, false);
         } else {
             let qw = g.text(&self.query, 12.5, 400, tx, y, tw, 32.0, t.ink, Align::Left);
-            if self.search_focus { self.caret(g, t, tx + qw + 1.0, y); }
+            if self.search_focus { self.caret(g, t, tx + qw + 1.0, y); f.caret = Some((tx + qw + 1.0, y + 9.0)); }
             let cx = x + bw - 6.0 - 20.0;
             let hov = f.hov(cx, y + 6.0, 20.0, 20.0);
             if hov { g.fill_rr(cx, y + 6.0, 20.0, 20.0, 4.0, t.surface_hover); }
             g.icon("close", cx + 3.5, y + 9.5, 13.0, if hov { t.ink } else { t.muted }, 2.0);
             f.hit(cx, y + 6.0, 20.0, 20.0, Act::SearchClear);
         }
+    }
+    /// The text box that has the keyboard (Field::None = the search box), None when no box
+    /// does: the IME is on only then (main.rs)
+    pub fn ime_target(&self) -> Option<Field> {
+        if self.capturing_hotkey { return None; }
+        let form = match self.pop { Pop::Create => !matches!(self.focus, Field::None | Field::IcsUrl | Field::IcsName), Pop::Ics => matches!(self.focus, Field::IcsUrl | Field::IcsName), _ => false };
+        if form { Some(self.focus) } else if self.search_focus { Some(Field::None) } else { None }
+    }
+    /// A focused box's value and the IME preedit after it (underlined), the caret in the
+    /// preedit; `tail`: keep the end visible when too long (the form fields)
+    #[allow(clippy::too_many_arguments)]
+    fn edit_text(&self, g: &Gfx, f: &mut Frame, t: &Theme, x: f32, y: f32, tw: f32, value: &str, pre: &str, tail: bool) {
+        let full = format!("{value}{pre}");
+        let fw = g.measure(&full, 12.5, 400);
+        let shown: String = if tail && fw > tw {
+            let mut s: Vec<char> = full.chars().collect();
+            while !s.is_empty() && g.measure(&s.iter().collect::<String>(), 12.5, 400) > tw - 4.0 { s.remove(0); }
+            s.into_iter().collect()
+        } else { full.clone() };
+        // the part cut off on the left (0 when nothing was cut)
+        let off = if shown.len() < full.len() { fw - g.measure(&shown, 12.5, 400) } else { 0.0 };
+        g.text(&shown, 12.5, 400, x, y, tw, 32.0, t.ink, Align::Left);
+        let a = (g.measure(value, 12.5, 400) - off).clamp(0.0, tw);
+        let b = (fw - off).clamp(0.0, tw);
+        if !pre.is_empty() && b > a { g.fill_rect(x + a, y + 23.0, b - a, 1.0, t.ink); }
+        let cx = x + (g.measure(&format!("{value}{}", self.ime.before_cursor()), 12.5, 400) - off).clamp(0.0, tw) + 1.0;
+        self.caret(g, t, cx, y);
+        f.caret = Some((cx, y + 9.0));
     }
     fn caret(&self, g: &Gfx, t: &Theme, x: f32, y: f32) {
         let on = self.no_anim || (self.started.elapsed().as_millis() / 530) % 2 == 0;
@@ -1039,7 +1084,7 @@ impl App {
                     g.fill_rr(x, y, rw, rh, 8.0, if hov { t.surface_hover } else { t.surface });
                     g.stroke_rr(x, y, rw, rh, 8.0, if hov { t.border_strong } else { t.border }, 1.0);
                     g.fill_rr(x + 8.0, y + 8.0, 3.0, rh - 16.0, 2.0, c.accent);
-                    let time = if e.is_all_day { self.tr.all_day.to_string() } else { format!("{} - {}", layout::hm(e.start_local()), layout::hm(e.end_local())) };
+                    let time = if e.is_all_day { self.tr.all_day.to_string() } else { self.tr.range(&layout::hm(e.start_local()), &layout::hm(e.end_local())) };
                     if e.is_all_day && g.measure(&time, 11.5, 400) > 74.0 {
                         let th = g.measure_wrap(&time, 11.5, 400, 74.0);
                         g.text_wrap(&time, 11.5, 400, x + 8.0 + 3.0 + 10.0, y + ((rh - th) / 2.0).max(2.0), 74.0, th + 1.0, t.ink2, Some(15.0));
@@ -1180,7 +1225,7 @@ impl App {
         // rows
         let s = e.start_local();
         let en = e.end_local();
-        let when = if e.is_all_day { format!("{} ({})", self.tr.date_detail(s.date_naive()), self.tr.all_day) } else { format!("{}, {} - {}", self.tr.date_detail(s.date_naive()), layout::hm(s), layout::hm(en)) };
+        let when = if e.is_all_day { format!("{} ({})", self.tr.date_detail(s.date_naive()), self.tr.all_day) } else { self.tr.when(&self.tr.date_detail(s.date_naive()), &layout::hm(s), &layout::hm(en)) };
         let mut rows: Vec<(&str, String)> = vec![(self.tr.when, when)];
         if self.cache.calendars.len() > 1 {
             if let Some(cal) = self.cache.calendars.iter().find(|c| Some(&c.id) == e.calendar_id.as_ref()) { rows.push((self.tr.calendar, cal.name.clone())); }
@@ -1253,12 +1298,12 @@ impl App {
                 bx += bw + 8.0;
                 if crate::ics::teams_chat_link(u).is_some() {
                     // compact, like Outlook's Chat next to Join: icon + label, nothing more
-                    let bw = 10.0 + 15.0 + 6.0 + g.measure("Chat", 12.5, 500) + 11.0;
+                    let bw = 10.0 + 15.0 + 6.0 + g.measure(self.tr.x.chat, 12.5, 500) + 11.0;
                     let hv = f.hov(bx, y, bw, 32.0);
                     g.fill_rr(bx, y, bw, 32.0, 7.0, if hv { t.surface_hover } else { t.surface });
                     g.stroke_rr(bx, y, bw, 32.0, 7.0, t.border_strong, 1.0);
                     g.icon("chat", bx + 10.0, y + 8.5, 15.0, t.ink, 1.8);
-                    g.text("Chat", 12.5, 500, bx + 10.0 + 15.0 + 6.0, y, bw - 31.0, 32.0, t.ink, Align::Left);
+                    g.text(self.tr.x.chat, 12.5, 500, bx + 10.0 + 15.0 + 6.0, y, bw - 31.0, 32.0, t.ink, Align::Left);
                     f.hit(bx, y, bw, 32.0, Act::Chat(self.ek(i)));
                     bx += bw + 8.0;
                 }
@@ -1500,8 +1545,8 @@ impl App {
         y += 26.0 + 10.0;
         // reminders
         g.text(s.reminders, 12.5, 400, ix, y, 120.0, 26.0, t.ink2, Align::Left);
-        let rem = reminder_label(self.st.reminder_lead_minutes, self.tr.x.reminder_off);
-        let rem_opts: Vec<String> = [0u32, 5, 10, 15].iter().map(|m| reminder_label(*m, self.tr.x.reminder_off)).collect();
+        let rem = reminder_label(self.st.reminder_lead_minutes, self.tr.x.reminder_off, self.tr.x.minutes);
+        let rem_opts: Vec<String> = [0u32, 5, 10, 15].iter().map(|m| reminder_label(*m, self.tr.x.reminder_off, self.tr.x.minutes)).collect();
         let rem_box = self.select_box(g, f, t, right, y, &rem, &rem_opts, Act::OpenMenu(2), self.menu == 2);
         let rem_y = y;
         y += 26.0 + 10.0;
@@ -1566,7 +1611,7 @@ impl App {
             let items: Vec<(String, Act, bool)> = LANG_NAMES.iter().enumerate().map(|(i, n)| (n.to_string(), Act::SetLang(i), i == li)).collect();
             self.menu_list(g, f, t, lang_box.0, lang_y + 30.0, lang_box.1.max(120.0), &items);
         } else if self.menu == 2 {
-            let items: Vec<(String, Act, bool)> = [0u32, 5, 10, 15].iter().map(|m| (reminder_label(*m, self.tr.x.reminder_off), Act::SetReminder(*m), *m == self.st.reminder_lead_minutes)).collect();
+            let items: Vec<(String, Act, bool)> = [0u32, 5, 10, 15].iter().map(|m| (reminder_label(*m, self.tr.x.reminder_off, self.tr.x.minutes), Act::SetReminder(*m), *m == self.st.reminder_lead_minutes)).collect();
             self.menu_list(g, f, t, rem_box.0, rem_y + 30.0, rem_box.1.max(90.0), &items);
         }
         g.pop_layer();
@@ -1634,15 +1679,18 @@ impl App {
         g.fill_rr(x, y, w, 32.0, 7.0, t.surface);
         g.stroke_rr(x, y, w, 32.0, 7.0, if focused { t.accent } else { t.border_strong }, 1.0);
         let tw = w - 20.0 - if icon.is_some() { 20.0 } else { 0.0 };
-        if value.is_empty() {
+        let pre = if focused { self.ime.preedit.as_str() } else { "" };
+        if value.is_empty() && pre.is_empty() {
             g.text(ph, 12.5, 400, x + 10.0, y, tw, 32.0, t.muted, Align::Left);
-            if focused { self.caret(g, t, x + 10.0, y); }
+            if focused { self.caret(g, t, x + 10.0, y); f.caret = Some((x + 10.0, y + 9.0)); }
+        } else if !pre.is_empty() {
+            self.edit_text(g, f, t, x + 10.0, y, tw, value, pre, true);
         } else {
             // keep the end of long values visible while typing
             let vw = g.measure(value, 12.5, 400);
             let shown: String = if vw > tw && focused { let mut s: String = value.chars().rev().collect(); while g.measure(&s.chars().rev().collect::<String>(), 12.5, 400) > tw - 4.0 && !s.is_empty() { s.pop(); } s.chars().rev().collect() } else { value.to_string() };
             let qw = g.text(&shown, 12.5, 400, x + 10.0, y, tw, 32.0, t.ink, Align::Left);
-            if focused { self.caret(g, t, x + 10.0 + qw + 1.0, y); }
+            if focused { self.caret(g, t, x + 10.0 + qw + 1.0, y); f.caret = Some((x + 10.0 + qw + 1.0, y + 9.0)); }
         }
         if let Some(ic) = icon { g.icon(ic, x + w - 10.0 - 15.0, y + 8.5, 15.0, t.ink, 1.7); }
         f.hit(x, y, w, 32.0, if field == Field::None { Act::CreateDate } else { Act::Focus(field) });
@@ -1681,7 +1729,7 @@ impl App {
         // 1.3fr 0.85fr 0.85fr, gap 6
         let unit = (iw - 12.0) / 3.0;
         let (w1, w2) = (unit * 1.3, unit * 0.85);
-        let date_txt = if self.tr.lang == "en" { fm.date.format("%d/%m/%Y").to_string() } else { fm.date.format("%d/%m/%Y").to_string() };
+        let date_txt = fm.date.format(self.tr.x.date_input).to_string();
         self.input(g, f, t, ix, y, w1, &date_txt, "", Field::None, Some("cal"));
         if fm.all_day {
             for (x, v) in [(ix + w1 + 6.0, &fm.start), (ix + w1 + 6.0 + w2 + 6.0, &fm.end)] {
@@ -1696,7 +1744,7 @@ impl App {
         y += 32.0 + 10.0;
         // quick durations, all day, Teams
         let mut x = ix;
-        for (lbl, m) in [("30 min", 30i64), ("1 h", 60)] {
+        for (lbl, m) in [(self.tr.x.dur_30, 30i64), (self.tr.x.dur_60, 60)] {
             let cw = g.measure(lbl, 11.5, 400) + 16.0;
             let hv = f.hov(x, y, cw, 24.0);
             g.fill_rr(x, y, cw, 24.0, 6.0, if hv { t.surface_hover } else { t.surface });
@@ -1942,8 +1990,10 @@ fn known_ics_code(code: &str) -> bool {
     }
 }
 
-pub const LANG_NAMES: [&str; 5] = ["Français", "English", "Español", "Nederlands", "Português"];
-pub fn reminder_label(m: u32, off: &str) -> String { if m == 0 { off.into() } else { format!("{m} min") } }
+/// i18n::LANGS as the Settings list shows them; a beta language says so
+pub const LANG_NAMES: [&str; 6] = ["Français", "English", "Español", "Nederlands", "Português", "简体中文 (Beta)"];
+/// `minutes`: "{} min" (i18n X::minutes)
+pub fn reminder_label(m: u32, off: &str, minutes: &str) -> String { if m == 0 { off.into() } else { Tr::fill(minutes, m) } }
 
 #[cfg(test)]
 mod tests {
@@ -2043,15 +2093,15 @@ mod tests {
     #[test]
     fn r211_emoji_cache_file_round_trips_and_refuses_damaged_files() {
         use crate::gfx::{EmojiSet, EmojiBmp};
-        let set = EmojiSet { scale100: 150, items: vec![
-            ((crate::gfx::OofPrefix::Full, 120), EmojiBmp { w: 3, h: 2, base: 1.5, adv: 2.5, px: (0..24).collect() }),
-            ((crate::gfx::OofPrefix::Palm, 150), EmojiBmp { w: 1, h: 1, base: 0.5, adv: 1.0, px: vec![1, 2, 3, 4] }),
-        ] };
+        // 2.0.12: a file holds the eight bitmaps (emoji1 below), two of them with their own data here
+        let mut set = super::reopen_tests::emoji_items(&super::reopen_tests::all_keys());
+        set.items[0].1 = EmojiBmp { w: 3, h: 2, base: 1.5, adv: 2.5, px: (0..24).collect() };
+        set.items[1].1 = EmojiBmp { w: 1, h: 1, base: 0.5, adv: 1.0, px: vec![1, 2, 3, 4] };
         let bytes = set.to_bytes();
         let back = EmojiSet::from_bytes(&bytes, 150).expect("round trip");
-        assert_eq!(back.items.len(), 2);
+        assert_eq!(back.items.len(), 8);
         assert_eq!(back.items[0].1.px, (0..24).collect::<Vec<u8>>());
-        assert_eq!((back.items[1].0, back.items[1].1.w, back.items[1].1.base), ((crate::gfx::OofPrefix::Palm, 150), 1, 0.5));
+        assert_eq!((back.items[1].0, back.items[1].1.w, back.items[1].1.base), ((crate::gfx::OofPrefix::Palm, 115), 1, 0.5));
         assert!(EmojiSet::from_bytes(&bytes, 125).is_none(), "another scale's file");
         assert!(EmojiSet::from_bytes(&bytes[..bytes.len() - 1], 150).is_none(), "cut short");
         let mut big = bytes.clone(); big.push(0);
@@ -2443,4 +2493,337 @@ mod reopen_tests {
         assert!(reopen_is_fresh(Some(t(16, 23, 59, 30)), t(17, 0, 0, 10))); // 40 s but a new day
         assert!(reopen_is_fresh(Some(t(16, 10, 0, 0)), t(16, 9, 59, 0)));   // clock went back
     }
+
+    // ---- 2.0.12: Simplified Chinese (beta)
+
+    fn has_cjk(s: &str) -> bool { s.chars().any(|c| ('\u{3000}'..='\u{9FFF}').contains(&c) || ('\u{FF00}'..='\u{FFEF}').contains(&c)) }
+
+    /// the Chinese demo calendar (tests/fixtures/zh_demo.json) on Wed 16 Dec 2026 at 10:35
+    fn app_zh(lang: &str) -> App {
+        let mut c: Cache = serde_json::from_str(include_str!("../tests/fixtures/zh_demo.json")).unwrap();
+        c.finalize();
+        let n = chrono::NaiveDateTime::parse_from_str("2026-12-16 10:35", "%Y-%m-%d %H:%M").unwrap();
+        let now = Local.from_local_datetime(&n).earliest().unwrap();
+        let d = now.date_naive();
+        for id in ["cal-primary", "ics:demo01"] { c.add_coverage(id, d - Duration::days(7), d + Duration::days(35)); }
+        let mut st = Settings::default();
+        st.language = lang.into();
+        st.ics_feeds = vec![crate::model::IcsFeed { id: "ics:demo01".into(), name: "团队截止日期".into(), color_preset: "preset8".into(), enabled: true, ..Default::default() }];
+        let mut a = App::new(c, "test", st, true);
+        a.now_override = Some(now);
+        a.sel = d;
+        a.no_anim = true;
+        a.mica = false;
+        a
+    }
+
+    /// Every string drawn on the screens of the app (each popover, sheet and state once)
+    fn drawn_everywhere(mk: &dyn Fn() -> App) -> (Vec<String>, App) {
+        let g = Gfx::new(false).unwrap();
+        crate::gfx::DRAWN.with(|d| d.borrow_mut().clear());
+        let shot = |a: &App| { let _ = g.render_offscreen(a.w as u32, a.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); }); };
+        let base = mk();
+        shot(&base);
+        let mut a = mk(); a.view = View::Agenda; shot(&a);
+        let mut a = mk(); a.view = View::Agenda; a.query = "zzz-nothing".into(); shot(&a);
+        let mut a = mk(); a.sel = a.sel + Duration::days(1); shot(&a);
+        let mut a = mk(); a.sel = a.sel + Duration::days(4); shot(&a);
+        // the detail sheet of the meeting to answer, and of an all-day block
+        // the meeting to answer, an all-day block, an out-of-office block (ids of zh_demo.json)
+        for id in ["z2", "z0", "z7"] {
+            let mut a = mk(); a.detail = a.cache.events.iter().position(|e| e.id == id); assert!(a.detail.is_some()); shot(&a);
+        }
+        let mut a = mk(); a.detail = a.cache.events.iter().position(|e| e.id == "z2"); a.link_pending = None; a.cache.events[a.detail.unwrap()].join_url = None; a.link_pending = Some(a.cache.events[a.detail.unwrap()].id.clone()); shot(&a);
+        let mut a = mk(); a.slots_open = true; shot(&a);
+        let mut a = mk(); a.slots_open = true; a.slot_week = true; shot(&a);
+        for (p, m) in [(Pop::Settings, 0), (Pop::Settings, 1), (Pop::Settings, 2), (Pop::Calendars, 0), (Pop::Month, 0), (Pop::Create, 0), (Pop::Ics, 0)] {
+            let mut a = mk(); a.pop = p; a.menu = m; shot(&a);
+        }
+        let mut a = mk(); a.pop = Pop::Settings; a.capturing_hotkey = true; a.update = Some(Err("x".into())); shot(&a);
+        let mut a = mk(); a.pop = Pop::Settings; a.update_busy = true; shot(&a);
+        let mut a = mk(); a.pop = Pop::Create; a.form.error = Some(a.tr.s.invalid_range.into()); a.form.busy = true; shot(&a);
+        let mut a = mk(); a.pop = Pop::Ics; a.st.ics_feeds.clear(); a.ics.error = Some(a.ics_error_text("too-big")); shot(&a);
+        let mut a = mk(); a.pop = Pop::Ics; a.ics.busy = true; a.cache.feed_errors.insert("ics:demo01".into(), "http:503".into()); shot(&a);
+        let mut a = mk(); a.syncing = true; shot(&a);
+        let mut a = mk(); a.cache.last_error = Some("workiq:pages:2 | no-source | 团队截止日期: net:example.com".into()); a.sync_failed = true; a.slots_open = true; shot(&a);
+        let mut a = mk(); a.toast(a.tr.x.rsvp_unconfirmed); shot(&a);
+        let out = crate::gfx::DRAWN.with(|d| d.borrow().clone());
+        (out, base)
+    }
+
+    /// event data and names that are the same in every language
+    fn is_data_or_name(s: &str, a: &App) -> bool {
+        let c = &a.cache;
+        let num = s.chars().all(|ch| ch.is_ascii_digit() || " :.-–/()%+".contains(ch));
+        num || s == "zzz-nothing" || ["FlashCal", "ICS", "Teams", "Work IQ + ICS", "Work IQ MCP", "Ctrl+Alt+C", "-", "\u{2026}"].contains(&s) || LANG_NAMES.contains(&s)
+            || c.events.iter().any(|e| e.title == s || e.location.as_deref() == Some(s) || e.organizer_name.as_deref() == Some(s) || e.attendees.iter().any(|x| x.name.as_deref() == Some(s) || x.email.as_deref() == Some(s)))
+            || c.calendars.iter().any(|x| x.name == s) || a.st.ics_feeds.iter().any(|f| f.name == s)
+    }
+
+    #[test]
+    fn zh7_every_string_drawn_in_chinese_is_chinese() {
+        let (drawn, a) = drawn_everywhere(&|| app_zh("zh-Hans"));
+        assert!(drawn.len() > 200, "{} strings drawn", drawn.len());
+        // the copied free slots stay English until the native review (tr_outbound): shown as copied
+        let outbound = a.slots().1;
+        let mut left: Vec<&String> = drawn.iter().filter(|s| !is_data_or_name(s, &a) && !has_cjk(s) && **s != outbound && !s.starts_with("Availability (")).collect();
+        left.sort(); left.dedup();
+        assert!(left.is_empty(), "English left on a Chinese screen: {left:?}");
+    }
+
+    #[test]
+    fn zh6_copied_free_slots_stay_english_in_the_chinese_ui() {
+        let zh = app_zh("zh-Hans");
+        let en = app_zh("en");
+        let t = zh.slots_copy_text();
+        assert!(!has_cjk(&t), "{t}");
+        assert_eq!(t, en.slots_copy_text());
+        assert!(t.starts_with("Availability ("), "{t}");
+        // the panel's own labels are Chinese
+        assert_eq!(zh.tr.free_slots, "空闲时段");
+        // a doubtful sync: the note in the copied text is English too, the one on screen Chinese
+        let mut z = app_zh("zh-Hans"); z.sync_failed = true;
+        assert!(!has_cjk(&z.slots_copy_text()), "{}", z.slots_copy_text());
+        assert!(z.data_note().map(|n| has_cjk(&n)).unwrap_or(false));
+        assert!(z.data_note().unwrap().contains("，"), "Chinese joins its clauses with a full-width comma");
+    }
+
+    #[test]
+    fn zh8_chinese_ranges_and_dates_in_the_sheets() {
+        let mut a = app_zh("zh-Hans");
+        let i = a.cache.events.iter().position(|e| e.title.starts_with("设计评审")).unwrap();
+        a.detail = Some(i);
+        crate::gfx::DRAWN.with(|d| d.borrow_mut().clear());
+        let g = Gfx::new(false).unwrap();
+        let _ = g.render_offscreen(a.w as u32, a.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); });
+        let d = crate::gfx::DRAWN.with(|d| d.borrow().clone());
+        assert!(d.iter().any(|s| s == "12月16日 周三 10:00–11:00"), "{d:?}");
+        assert!(d.iter().any(|s| s == "聊天"));
+        let mut a = app_zh("zh-Hans"); a.view = View::Agenda;
+        crate::gfx::DRAWN.with(|d| d.borrow_mut().clear());
+        let _ = g.render_offscreen(a.w as u32, a.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); });
+        let d = crate::gfx::DRAWN.with(|d| d.borrow().clone());
+        assert!(d.iter().any(|s| s == "14:00–15:00"), "{d:?}");
+        assert!(d.iter().any(|s| s == "12月16日 星期三"), "{d:?}");
+        let mut a = app_zh("zh-Hans"); a.pop = Pop::Create;
+        crate::gfx::DRAWN.with(|d| d.borrow_mut().clear());
+        let _ = g.render_offscreen(a.w as u32, a.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); });
+        let d = crate::gfx::DRAWN.with(|d| d.borrow().clone());
+        let today = a.form.date.format("%Y/%m/%d").to_string();
+        assert!(d.iter().any(|s| *s == today) && d.iter().any(|s| s == "30 分钟") && d.iter().any(|s| s == "1 小时"), "{d:?}");
+        // English unchanged
+        let mut e = app_zh("en"); e.detail = Some(i);
+        crate::gfx::DRAWN.with(|d| d.borrow_mut().clear());
+        let _ = g.render_offscreen(e.w as u32, e.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); e.draw(g, &mut f); });
+        let d = crate::gfx::DRAWN.with(|d| d.borrow().clone());
+        assert!(d.iter().any(|s| s == "Wed 16 Dec, 10:00 - 11:00") && d.iter().any(|s| s == "Chat"), "{d:?}");
+    }
+
+    #[test]
+    fn zh16_long_chinese_emoji_and_mixed_titles_go_through_every_cut_without_a_crash() {
+        let mixed = ["季度规划：2027 年第一季度目标、预算与招聘计划评审🌴🌊☀️ with Contoso 上海办公室 and the 👩‍💻 team", "🎉", "年", "a\u{301}b\u{200D}c 中文 ½ ＡＢＣ"];
+        let mk = || {
+            let mut a = app_zh("zh-Hans");
+            a.w = 400.0;
+            for (k, e) in a.cache.events.iter_mut().enumerate() {
+                e.title = mixed[k % mixed.len()].repeat(1 + k % 3);
+                e.location = Some(mixed[(k + 1) % mixed.len()].into());
+            }
+            a.query = String::new();
+            a
+        };
+        let (drawn, _) = drawn_everywhere(&mk);
+        assert!(drawn.iter().any(|s| s.starts_with("季度规划")));
+        // the typed search and form fields keep the end of a long value visible, cut on characters
+        let mut a = mk();
+        a.pop = Pop::Create;
+        a.focus = Field::Title;
+        a.form.title = mixed[0].repeat(4);
+        let g = Gfx::new(false).unwrap();
+        let _ = g.render_offscreen(a.w as u32, a.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); });
+        let mut a = mk();
+        a.search_focus = true;
+        a.query = mixed[0].repeat(3);
+        let _ = g.render_offscreen(a.w as u32, a.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); });
+        for m in mixed { assert!(toast_lines(&g, &m.repeat(3), 400.0) >= 1); }
+    }
+
+    /// the ink of `s` drawn at 40 DIP (its bounding box, alpha only), with an explicit font
+    /// family or (None) through the app's own text path
+    fn glyph_ink(g: &Gfx, s: &str, family: Option<&str>, weight: u32, scale: f32) -> (usize, usize, Vec<u8>) {
+        use windows::Win32::Graphics::DirectWrite::*;
+        let (w, h) = ((200.0 * scale) as usize, (70.0 * scale) as usize);
+        let px = g.render_offscreen(w as u32, h as u32, 96.0 * scale, &mut |g| {
+            match family {
+                None => { g.text(s, 40.0, weight, 4.0, 4.0, 190.0, 60.0, crate::palette::Color::hex(0x000000), Align::Left); }
+                Some(fam) => unsafe {
+                    let fw: Vec<u16> = fam.encode_utf16().chain(Some(0)).collect();
+                    let loc: Vec<u16> = "zh-CN".encode_utf16().chain(Some(0)).collect();
+                    let f = g.dwrite.CreateTextFormat(windows::core::PCWSTR(fw.as_ptr()), None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 40.0, windows::core::PCWSTR(loc.as_ptr())).unwrap();
+                    let ws: Vec<u16> = s.encode_utf16().collect();
+                    let l = g.dwrite.CreateTextLayout(&ws, &f, 190.0, 60.0).unwrap();
+                    let b = g.dc.CreateSolidColorBrush(&crate::gfx::c2d(crate::palette::Color::hex(0x000000)), None).unwrap();
+                    g.dc.DrawTextLayout(windows_numerics::Vector2 { x: 4.0, y: 4.0 }, &l, &b, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                },
+            }
+        }).unwrap();
+        let a = |x: usize, y: usize| px[(y * w + x) * 4 + 3];
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for y in 0..h { for x in 0..w { if a(x, y) > 40 { x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y); } } }
+        assert!(x1 > x0, "nothing drawn");
+        let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+        (bw, bh, (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (y, x))).map(|(y, x)| a(x, y)).collect())
+    }
+    /// mean alpha difference of two inks laid on each other from their top-left corners
+    fn ink_diff(a: &(usize, usize, Vec<u8>), b: &(usize, usize, Vec<u8>)) -> f32 {
+        let (w, h) = (a.0.max(b.0), a.1.max(b.1));
+        let at = |k: &(usize, usize, Vec<u8>), x: usize, y: usize| if x < k.0 && y < k.1 { k.2[y * k.0 + x] as f32 } else { 0.0 };
+        let mut d = 0.0;
+        for y in 0..h { for x in 0..w { d += (at(a, x, y) - at(b, x, y)).abs(); } }
+        d / (w * h) as f32
+    }
+
+    #[test]
+    fn zh17_chinese_text_is_drawn_with_microsoft_yahei_ui_at_every_scale() {
+        // 骨 has different Chinese and Japanese shapes: the app's text with the zh-CN locale
+        // must be Microsoft YaHei UI, never a Japanese face (Han unification)
+        let g = Gfx::new(false).unwrap();
+        let a = app_zh("zh-Hans");
+        let _ = g.render_offscreen(a.w as u32, 50, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); });
+        assert_eq!(g.locale(), "zh-CN", "drawing a Chinese UI sets its locale");
+        let mut report = vec![];
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for weight in [400, 600] {
+                // measured again (up to 3 times) when the comparison misses: under the full
+                // parallel suite a reference face was once drawn with another font (font cache
+                // still loading); the app's own path never differs once loaded
+                let ok = (0..3).any(|_| {
+                    let app = glyph_ink(&g, "骨", None, weight, scale);
+                    let (yh, jp) = (ink_diff(&app, &glyph_ink(&g, "骨", Some("Microsoft YaHei UI"), weight, scale)), ink_diff(&app, &glyph_ink(&g, "骨", Some("Yu Gothic UI"), weight, scale)));
+                    report.push(format!("{scale}x w{weight}: YaHei {yh:.1}, Yu Gothic {jp:.1}"));
+                    yh < 6.0 && yh * 4.0 < jp
+                });
+                assert!(ok, "not Microsoft YaHei UI: {report:?}");
+            }
+        }
+        eprintln!("{report:?}");
+        // YaHei UI has no semibold face: 600 is drawn with its bold
+        assert!(ink_diff(&glyph_ink(&g, "骨", Some("Microsoft YaHei UI"), 600, 1.5), &glyph_ink(&g, "骨", Some("Microsoft YaHei UI"), 700, 1.5)) < 1.0);
+        // another UI language keeps its locale (the five languages draw as before)
+        let e = app_zh("en");
+        let _ = g.render_offscreen(e.w as u32, 50, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); e.draw(g, &mut f); });
+        assert_eq!(g.locale(), "fr-fr");
+    }
+
+    #[test]
+    fn ime4_the_text_being_composed_shows_at_the_caret_of_the_focused_box() {
+        let g = Gfx::new(false).unwrap();
+        let draw = |a: &App| { crate::gfx::DRAWN.with(|d| d.borrow_mut().clear()); let mut caret = None; let _ = g.render_offscreen(a.w as u32, a.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); caret = f.caret; }); (crate::gfx::DRAWN.with(|d| d.borrow().clone()), caret) };
+        // the search box: what was typed, then the preedit
+        let mut a = app_zh("zh-Hans");
+        a.search_focus = true;
+        a.query = "会议".into();
+        let (_, c0) = draw(&a);
+        let k0 = a.base_key(None);
+        a.ime.on(crate::ime::ImeEv::Start);
+        a.ime.on(crate::ime::ImeEv::Comp { result: None, comp: Some("xia'tian".into()), cursor: Some(8) });
+        let (d, c1) = draw(&a);
+        assert!(d.iter().any(|s| s == "会议xia'tian"), "{d:?}");
+        let (c0, c1) = (c0.expect("a caret"), c1.expect("a caret"));
+        assert!(c1.0 > c0.0 + 20.0 && (c1.1 - c0.1).abs() < 0.01, "the caret moves to the end of the preedit: {c0:?} -> {c1:?}");
+        assert_ne!(a.base_key(None), k0, "a new preedit redraws the chrome");
+        // an empty box shows the preedit instead of its placeholder
+        a.query.clear();
+        let (d, _) = draw(&a);
+        assert!(d.iter().any(|s| s == "xia'tian") && !d.iter().any(|s| s == a.tr.search), "{d:?}");
+        // a field of the new event form
+        let mut b = app_zh("zh-Hans");
+        b.pop = Pop::Create; b.focus = Field::Title; b.form.title = "周会".into();
+        b.ime.on(crate::ime::ImeEv::Start);
+        b.ime.on(crate::ime::ImeEv::Comp { result: None, comp: Some("shi".into()), cursor: Some(3) });
+        let (d, c) = draw(&b);
+        assert!(d.iter().any(|s| s == "周会shi") && c.is_some(), "{d:?}");
+        // which box the IME types into: a change (or none) drops the composition (main.rs)
+        assert_eq!(b.ime_target(), Some(Field::Title));
+        b.focus = Field::Location;
+        assert_eq!(b.ime_target(), Some(Field::Location));
+        b.pop = Pop::None;
+        assert_eq!(b.ime_target(), None, "no form open: no text box");
+        b.search_focus = true;
+        assert_eq!(b.ime_target(), Some(Field::None), "the search box");
+        b.capturing_hotkey = true;
+        assert_eq!(b.ime_target(), None, "the shortcut field takes keys, not text");
+    }
+
+    // ---- 2.0.12: the emoji file and helper (the 2.0.11 review's list)
+
+    pub(super) fn emoji_bmp() -> crate::gfx::EmojiBmp { crate::gfx::EmojiBmp { w: 2, h: 2, base: 1.0, adv: 1.0, px: vec![9; 16] } }
+    pub(super) fn emoji_items(keys: &[(OofPrefix, u32)]) -> crate::gfx::EmojiSet { crate::gfx::EmojiSet { scale100: 150, items: keys.iter().map(|k| (*k, emoji_bmp())).collect() } }
+    pub(super) fn all_keys() -> Vec<(OofPrefix, u32)> { crate::gfx::EMOJI_SIZES.iter().flat_map(|s| [(OofPrefix::Full, (s * 10.0).round() as u32), (OofPrefix::Palm, (s * 10.0).round() as u32)]).collect() }
+
+    #[test]
+    fn emoji1_a_file_must_hold_exactly_the_eight_bitmaps_the_flyout_draws() {
+        use crate::gfx::EmojiSet;
+        let keys = all_keys();
+        assert_eq!(keys.len(), 8);
+        assert!(EmojiSet::from_bytes(&emoji_items(&keys).to_bytes(), 150).is_some());
+        assert!(EmojiSet::from_bytes(&emoji_items(&[]).to_bytes(), 150).is_none(), "a valid header with no bitmap is refused (and made again)");
+        assert!(EmojiSet::from_bytes(&emoji_items(&keys[..7]).to_bytes(), 150).is_none(), "one missing");
+        let mut dup = keys.clone(); dup[7] = dup[0];
+        assert!(EmojiSet::from_bytes(&emoji_items(&dup).to_bytes(), 150).is_none(), "one twice, one missing");
+        let mut odd = keys.clone(); odd[3].1 = 999;
+        assert!(EmojiSet::from_bytes(&emoji_items(&odd).to_bytes(), 150).is_none(), "a size the flyout never draws");
+    }
+
+    #[test]
+    fn emoji2_a_file_larger_than_any_real_one_is_never_read_whole() {
+        let dir = std::env::temp_dir().join(format!("fcr-emoji-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("emoji-test.bin");
+        std::fs::write(&p, vec![0u8; 4097]).unwrap();
+        assert!(crate::gfx::read_capped(&p, 4096).is_none());
+        assert_eq!(crate::gfx::read_capped(&p, 4097).map(|b| b.len()), Some(4097));
+        assert!(crate::gfx::read_capped(&dir.join("missing.bin"), 4096).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        // the real cap holds the eight bitmaps of the largest scale
+        assert!(crate::gfx::EMOJI_FILE_MAX >= 8 * (18 + 512 * 512 * 4) + 12);
+    }
+
+    #[test]
+    fn emoji3_a_helper_that_failed_is_not_started_again_by_this_process() {
+        use std::cell::{Cell, RefCell};
+        let runs = Cell::new(0);
+        // scale 351: no other test uses it (the memory is per process)
+        let read = || None;
+        let mut helper = || { runs.set(runs.get() + 1); false };
+        assert!(crate::gfx::load_emoji_with(351, &read, &mut helper).is_none());
+        assert!(crate::gfx::load_emoji_with(351, &read, &mut helper).is_none());
+        assert_eq!(runs.get(), 1, "the failure is remembered for the whole process, not per graphics device");
+        // a helper that works: its file is read, and it never runs again
+        let file: RefCell<Option<Vec<u8>>> = RefCell::new(None);
+        let read = || file.borrow().clone();
+        let mut set = emoji_items(&all_keys()); set.scale100 = 352;
+        let bytes = set.to_bytes();
+        let ok = Cell::new(0);
+        let mut helper = || { ok.set(ok.get() + 1); *file.borrow_mut() = Some(bytes.clone()); true };
+        assert!(crate::gfx::load_emoji_with(352, &read, &mut helper).is_some());
+        assert!(crate::gfx::load_emoji_with(352, &read, &mut helper).is_some());
+        assert_eq!(ok.get(), 1);
+    }
+
+    #[test]
+    fn qps1_pseudo_localised_screens_show_no_string_left_in_the_code() {
+        // dev only: every string of the tables in ⟦ ⟧, 40 % longer: what is drawn without the
+        // marks was written in the code
+        let (drawn, a) = drawn_everywhere(&|| app_zh("qps"));
+        assert_eq!(a.tr.lang, "qps");
+        let outbound = a.slots().1;
+        let mut left: Vec<&String> = drawn.iter().filter(|s| !is_data_or_name(s, &a) && !s.contains('⟦') && **s != outbound && !s.starts_with("Availability (")).collect();
+        left.sort(); left.dedup();
+        assert!(left.is_empty(), "text written in the code: {left:?}");
+        let p = crate::i18n::pseudo("In {} min");
+        assert!(p.starts_with('⟦') && p.ends_with('⟧') && p.contains("{}") && p.chars().count() >= 12, "{p}");
+        assert_eq!(crate::i18n::tr("qps").x.date_input, "%d/%m/%Y", "a date format is not text");
+    }
 }
+

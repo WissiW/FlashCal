@@ -52,8 +52,9 @@ impl EmojiSet {
     pub fn from_bytes(b: &[u8], scale100: u32) -> Option<EmojiSet> {
         let u = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
         if b.get(0..4)? != EMOJI_MAGIC || u(4)? != scale100 { return None; }
+        // 2.0.12: exactly the eight bitmaps the flyout draws (each prefix at each title size)
         let n = u(8)? as usize;
-        if n > 16 { return None; }
+        if n != 2 * EMOJI_SIZES.len() { return None; }
         let (mut i, mut items) = (12usize, Vec::with_capacity(n));
         for _ in 0..n {
             let pre = match *b.get(i)? { 1 => OofPrefix::Palm, 2 => OofPrefix::Full, _ => return None };
@@ -68,6 +69,8 @@ impl EmojiSet {
             i += 18 + len;
         }
         if i != b.len() { return None; }
+        let want = |pre: OofPrefix| EMOJI_SIZES.iter().all(|s| items.iter().filter(|((p, z), _)| *p == pre && *z == (s * 10.0).round() as u32).count() == 1);
+        if !want(OofPrefix::Full) || !want(OofPrefix::Palm) { return None; }
         Some(EmojiSet { scale100, items })
     }
 }
@@ -201,6 +204,34 @@ pub fn emoji_cache_main(a: &[String]) -> i32 {
     0
 }
 
+/// 2.0.12: no emoji file is larger: the eight bitmaps at their largest (512 x 512) and headers
+pub const EMOJI_FILE_MAX: usize = 12 + 8 * (18 + 512 * 512 * 4);
+
+/// The file, unless it is missing or larger than `max` bytes (never read whole then)
+pub fn read_capped(p: &std::path::Path, max: usize) -> Option<Vec<u8>> {
+    let len = std::fs::metadata(p).ok()?.len();
+    if len > max as u64 { return None; }
+    std::fs::read(p).ok().filter(|b| b.len() <= max)
+}
+
+/// 2.0.12: display scales whose helper failed in this process: it is not started again (2.0.11
+/// retried it at each graphics device, up to 2 s each time). Held while a helper runs, so a second
+/// caller (the start-up warm-up and the first frame) waits for it instead of starting another
+static EMOJI_FAILED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// The emoji of one display scale from `read` (the data folder), else made once by `helper`
+pub fn load_emoji_with(scale100: u32, read: &dyn Fn() -> Option<Vec<u8>>, helper: &mut dyn FnMut() -> bool) -> Option<EmojiSet> {
+    let got = || read().and_then(|b| EmojiSet::from_bytes(&b, scale100));
+    if let Some(s) = got() { return Some(s); }
+    let mut failed = EMOJI_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    // made meanwhile by the caller we waited for
+    if let Some(s) = got() { return Some(s); }
+    if failed.contains(&scale100) { return None; }
+    let s = if helper() { got() } else { None };
+    if s.is_none() { failed.push(scale100); }
+    s
+}
+
 /// The emoji of one display scale: from the data folder, else made once by the helper (the
 /// unit tests make them in their own process and keep nothing). None: the titles stay alone
 fn load_emoji_set(scale100: u32) -> Option<EmojiSet> {
@@ -208,26 +239,44 @@ fn load_emoji_set(scale100: u32) -> Option<EmojiSet> {
     #[cfg(not(test))]
     {
         let p = emoji_file(scale100);
-        if let Some(s) = std::fs::read(&p).ok().and_then(|b| EmojiSet::from_bytes(&b, scale100)) { return Some(s); }
-        let exe = std::env::current_exe().ok()?;
-        use std::os::windows::process::CommandExt;
-        let mut child = std::process::Command::new(exe).args(["--emoji-cache", &scale100.to_string()]).creation_flags(0x08000000)
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().ok()?;
-        // about 0.1 s, once per display scale; a helper that hangs is stopped after 2 s
-        let t0 = std::time::Instant::now();
-        let ok = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st.success(),
-                Ok(None) if t0.elapsed() < std::time::Duration::from_secs(2) => std::thread::sleep(std::time::Duration::from_millis(5)),
-                _ => { let _ = child.kill(); let _ = child.wait(); break false; }
-            }
-        };
-        crate::model::log(&format!("[ui] emoji for {scale100} %: {} in {} ms", if ok { "made" } else { "not available" }, t0.elapsed().as_millis()));
-        if !ok { return None; }
-        std::fs::read(&p).ok().and_then(|b| EmojiSet::from_bytes(&b, scale100))
+        load_emoji_with(scale100, &|| read_capped(&p, EMOJI_FILE_MAX), &mut || {
+            let Some(exe) = std::env::current_exe().ok() else { return false };
+            use std::os::windows::process::CommandExt;
+            let Ok(mut child) = std::process::Command::new(exe).args(["--emoji-cache", &scale100.to_string()]).creation_flags(0x08000000)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else { return false };
+            // about 0.1 s, once per display scale; a helper that hangs is stopped after 2 s
+            let t0 = std::time::Instant::now();
+            let ok = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st.success(),
+                    Ok(None) if t0.elapsed() < std::time::Duration::from_secs(2) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    _ => { let _ = child.kill(); let _ = child.wait(); break false; }
+                }
+            };
+            crate::model::log(&format!("[ui] emoji for {scale100} %: {} in {} ms", if ok { "made" } else { "not available" }, t0.elapsed().as_millis()));
+            ok
+        })
     }
 }
 
+/// 2.0.12: makes the emoji of this display scale in the background a few seconds after start
+/// (a first open with an out-of-office block no longer waits for the helper on the UI thread);
+/// nothing when the file is there
+#[cfg(test)]
+pub fn emoji_warm_up(_scale100: u32) {}
+#[cfg(not(test))]
+pub fn emoji_warm_up(scale100: u32) {
+    let _ = std::thread::Builder::new().name("emoji-warm".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let _ = load_emoji_set(scale100);
+    });
+}
+
+// 2.0.12: every string drawn on this thread (tests: no English left on a Chinese screen)
+#[cfg(test)]
+thread_local! { pub static DRAWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
+#[cfg(test)]
+fn rec(s: &str) { DRAWN.with(|d| d.borrow_mut().push(s.to_string())); }
 #[cfg(test)]
 thread_local! { pub static COLOR_GLYPH_DRAWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
@@ -275,6 +324,9 @@ pub struct Gfx {
     /// the emoji per display scale (None: not available) and their bitmaps on this device
     emoji_sets: RefCell<HashMap<u32, Option<std::rc::Rc<EmojiSet>>>>,
     emoji_bmps: RefCell<HashMap<(u8, u32, u32), ID2D1Bitmap1>>,
+    /// 2.0.12: the locale of the text formats: "zh-CN" for a Simplified Chinese UI (Han
+    /// characters get Microsoft YaHei UI, never a Japanese face), "fr-fr" as before otherwise
+    locale: std::cell::Cell<&'static str>,
 }
 
 pub struct WinTarget {
@@ -375,7 +427,7 @@ impl Gfx {
             typo.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
             let mut g = Gfx {
                 factory, dwrite, d3d, dxgi_device, dc, brush: brush.cast()?, round: round.cast()?, dash: dash.cast()?,
-                formats: RefCell::new(HashMap::new()), layouts: RefCell::new(HashMap::new()), d2d_device, bound: std::cell::Cell::new(false), backdrop: RefCell::new(None), typo, icons: HashMap::new(), warp, emoji: std::cell::Cell::new(None), emoji_sets: RefCell::new(HashMap::new()), emoji_bmps: RefCell::new(HashMap::new()),
+                formats: RefCell::new(HashMap::new()), layouts: RefCell::new(HashMap::new()), d2d_device, bound: std::cell::Cell::new(false), backdrop: RefCell::new(None), typo, icons: HashMap::new(), warp, emoji: std::cell::Cell::new(None), emoji_sets: RefCell::new(HashMap::new()), emoji_bmps: RefCell::new(HashMap::new()), locale: std::cell::Cell::new("fr-fr"),
             };
             g.load_icons()?;
             Ok(g)
@@ -854,12 +906,25 @@ impl Gfx {
         }
     }
 
+    #[cfg(test)]
+    pub fn locale(&self) -> &'static str { self.locale.get() }
+    /// The UI language's text locale (i18n lang code); a change drops the formats and layouts
+    pub fn set_locale(&self, lang: &str) {
+        let l = if lang == crate::i18n::ZH { "zh-CN" } else { "fr-fr" };
+        if self.locale.get() == l { return; }
+        self.locale.set(l);
+        self.formats.borrow_mut().clear();
+        self.layouts.borrow_mut().clear();
+    }
+
     fn format(&self, size: f32, weight: u32) -> IDWriteTextFormat {
         let key = ((size * 10.0) as u32, weight);
         if let Some(f) = self.formats.borrow().get(&key) { return f.clone(); }
+        let loc = wz(self.locale.get());
+        let loc = PCWSTR(loc.as_ptr());
         let f = unsafe {
-            self.dwrite.CreateTextFormat(w!("Segoe UI Variable Text"), None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("fr-fr"))
-                .or_else(|_| self.dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("fr-fr")))
+            self.dwrite.CreateTextFormat(w!("Segoe UI Variable Text"), None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, loc)
+                .or_else(|_| self.dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, loc))
                 .unwrap()
         };
         self.formats.borrow_mut().insert(key, f.clone());
@@ -895,6 +960,7 @@ impl Gfx {
     /// Single line, vertically centred in (y, h), ellipsis when too long. Returns drawn width.
     pub fn text(&self, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, h: f32, c: Color, align: Align) -> f32 {
         if s.is_empty() { return 0.0; }
+        #[cfg(test)] rec(s);
         if dbg("notext") { return 0.0; }
         let l = self.layout(s, size, weight, w, h, false, align);
         unsafe {
@@ -905,6 +971,7 @@ impl Gfx {
         }
     }
     pub fn text_strike(&self, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, h: f32, c: Color) {
+        #[cfg(test)] rec(s);
         if dbg("notext") { return; }
         let l = self.make_layout(s, size, weight, w, h, false, Align::Left);
         unsafe {
@@ -927,6 +994,7 @@ impl Gfx {
     }
     /// Wrapped text clamped to max_h; returns used height.
     pub fn text_wrap(&self, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, max_h: f32, c: Color, line_h: Option<f32>) -> f32 {
+        #[cfg(test)] rec(s);
         if dbg("notext") { return 0.0; }
         let l = self.wrap_layout(s, size, weight, w, max_h, line_h);
         unsafe {
@@ -939,6 +1007,7 @@ impl Gfx {
     /// Wrapped lines, each centred, the block centred in (y, h): a toast too long for one line
     /// (2.0.10)
     pub fn text_center_wrap(&self, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, h: f32, c: Color) {
+        #[cfg(test)] rec(s);
         if s.is_empty() || dbg("notext") { return; }
         let key = (s.to_string(), (size * 10.0) as u32 | (weight << 16), (w * 4.0) as u32, (h * 4.0) as u32, 0, 7);
         let cached = self.layouts.borrow().get(&key).cloned();
@@ -1061,6 +1130,7 @@ impl Gfx {
     pub fn text_p(&self, pre: OofPrefix, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, h: f32, c: Color, align: Align) -> f32 {
         if dbg("notext") { return 0.0; }
         let Some((l, _)) = self.oof_layout(pre, s, size, weight, w, h, false, None) else { return self.text(s, size, weight, x, y, w, h, c, align) };
+        #[cfg(test)] rec(s);
         unsafe {
             self.dc.DrawTextLayout(Vector2 { x, y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             self.draw_emoji(pre, size, x, y + Self::first_baseline(&l));
@@ -1073,6 +1143,7 @@ impl Gfx {
     pub fn text_strike_p(&self, pre: OofPrefix, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, h: f32, c: Color) {
         if dbg("notext") { return; }
         let Some((l, _)) = self.oof_layout(pre, s, size, weight, w, h, false, None) else { return self.text_strike(s, size, weight, x, y, w, h, c) };
+        #[cfg(test)] rec(s);
         // the cached layout gets the line for this draw only
         unsafe {
             let _ = l.SetStrikethrough(true, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX });
@@ -1086,6 +1157,7 @@ impl Gfx {
     pub fn text_wrap_p(&self, pre: OofPrefix, s: &str, size: f32, weight: u32, x: f32, y: f32, w: f32, max_h: f32, c: Color, line_h: Option<f32>) -> f32 {
         if dbg("notext") { return 0.0; }
         let Some((l, _)) = self.oof_layout(pre, s, size, weight, w, max_h, true, line_h) else { return self.text_wrap(s, size, weight, x, y, w, max_h, c, line_h) };
+        #[cfg(test)] rec(s);
         unsafe {
             self.dc.DrawTextLayout(Vector2 { x, y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             self.draw_emoji(pre, size, x, y + Self::first_baseline(&l));

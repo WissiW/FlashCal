@@ -75,7 +75,7 @@ impl Event {
         if self.is_all_day {
             let key = |raw: &str, ts: i64| -> Option<NaiveDate> {
                 if raw.ends_with("T00:00:00Z") || raw.contains("T00:00:00+00:00") {
-                    NaiveDate::parse_from_str(&raw[..10], "%Y-%m-%d").ok()
+                    NaiveDate::parse_from_str(raw.get(..10)?, "%Y-%m-%d").ok()
                 } else {
                     Local.timestamp_opt(ts, 0).single().map(|d| d.date_naive())
                 }
@@ -241,7 +241,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: "system".into(),
-            language: "en".into(),
+            // English as before, Simplified Chinese on a Windows displayed in it (2.0.12)
+            language: crate::i18n::default_language(),
             enabled_calendar_ids: vec![],
             show_declined: true,
             sync_interval_minutes: 3,
@@ -1027,4 +1028,14 @@ mod tests {
         assert_eq!(c.events[0].calendar_id.as_deref(), Some(""));
         assert_eq!(c.calendars[0].id, "");
     }
+
+    #[test]
+    fn zh15_an_all_day_date_with_non_ascii_never_panics() {
+        for raw in ["ab€€€T00:00:00Z", "年年年T00:00:00Z", "2026-12-1€T00:00:00Z"] {
+            let mut e = Event { id: "x".into(), start_utc: raw.into(), end_utc: raw.into(), is_all_day: true, ..Default::default() };
+            e.finalize();
+        }
+        assert_eq!(scrub_urls("会议 https://例子.example/秘密?a=1 结束"), "会议 https://例子.example/<redacted> 结束");
+    }
 }
+
