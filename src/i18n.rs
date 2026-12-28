@@ -50,7 +50,7 @@ pub struct Tr {
 
 /// The UI languages, in the order of the Settings list (ui::LANG_NAMES)
 pub const LANGS: [&str; 6] = ["fr", "en", "es", "nl", "pt", ZH];
-/// Simplified Chinese (2.0.12, beta: AI-drafted, native review in progress, issue #2)
+/// Simplified Chinese (2.0.12, beta: native review in progress, issue #2)
 pub const ZH: &str = "zh-Hans";
 /// A language not yet reviewed by a native speaker: shown as Beta, and never used for text sent
 /// to other people (copied free slots)

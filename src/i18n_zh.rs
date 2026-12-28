@@ -1,5 +1,4 @@
-//! Simplified Chinese (zh-Hans), a beta: AI-drafted by four models and a reviewer, native review
-//! in progress (issue #2). Every string keeps the FNV-1a hash of the English it was translated
+//! Simplified Chinese (zh-Hans), a beta: native review in progress (issue #2). Every string keeps the FNV-1a hash of the English it was translated
 //! from: when that English changes, the string shows in English until someone re-checks the
 //! Chinese and sets the new hash (the test `zh4_no_chinese_string_is_stale` prints it).
 //! Struct literals: a string missing here does not build.
