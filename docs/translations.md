@@ -11,7 +11,7 @@ FlashCal's text lives in `src/i18n_gen.rs` (the five languages of FlashCal 1.3),
 | Español | `es` | Reviewed |
 | Nederlands | `nl` | Reviewed |
 | Português | `pt` | Reviewed |
-| 简体中文 (Beta) | `zh-Hans` | AI-drafted, native review in progress ([issue #2](https://github.com/WissiW/FlashCal/issues/2)); the default of a new install on a Windows displayed in Simplified Chinese |
+| 简体中文 (Beta) | `zh-Hans` | Beta, native review in progress ([issue #2](https://github.com/WissiW/FlashCal/issues/2)); the default of a new install on a Windows displayed in Simplified Chinese |
 
 Pick the language in Settings > Language. An upgrade keeps the language already chosen.
 
@@ -54,7 +54,7 @@ Style: short; 你 or no pronoun (never 您); full-width ，、。；：！？ in
 
 ## Review status of Simplified Chinese
 
-- 164 strings, drafted by four AI models (GPT, Claude, Gemini, Grok), merged by a reviewer with a back-translation per string. No native speaker has checked them yet.
+- 164 strings. No native speaker has checked them yet.
 - 18 strings carry a question for a native speaker: they are listed in [issue #2](https://github.com/WissiW/FlashCal/issues/2) with the screen where each appears.
 - The "Beta" mark goes away once a native speaker has reviewed the strings and the copied free slots.
 

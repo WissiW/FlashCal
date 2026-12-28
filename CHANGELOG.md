@@ -16,7 +16,7 @@ All notable changes to FlashCal are documented in this file.
 - Emoji typed in a title (a Christmas tree in "Annual Leave") are still drawn in one colour; only the out-of-office emoji are in colour.
 - The "Live now" banner shows an out-of-office block without the palm tree, sea and sun.
 - The out-of-office emoji are kept after a Windows update that redraws the emoji font; deleting `emoji-*.bin` in the data folder makes them again.
-- Simplified Chinese is AI-drafted: 18 strings wait for a native speaker's answer (issue #2), and copied free slots stay in English until then.
+- Simplified Chinese is a beta: 18 strings wait for a native speaker's answer (issue #2), and copied free slots stay in English until then.
 - Traditional Chinese (zh-TW, zh-HK, zh-MO) is not offered; those Windows languages keep English.
 - Typing with Microsoft Pinyin was tested with its message sequence, not with the IME on a real keyboard on the release PC (the Chinese language features need an administrator).
 - Search does not fold full-width and half-width letters (ＡＢＣ and ABC are different).
@@ -32,7 +32,7 @@ All notable changes to FlashCal are documented in this file.
 Simplified Chinese, as a beta. Requested in issue #2 by @gensm.
 
 ### Added
-- Simplified Chinese (简体中文, beta): every screen, the tray tooltip, reminders and messages. Settings lists it as "简体中文 (Beta)", and a Windows displayed in Simplified Chinese (zh-CN, zh-SG, zh-Hans) picks it on a new install. Traditional Chinese Windows (zh-TW, zh-HK, zh-MO) keeps English. The strings were drafted by four AI models and merged by a reviewer; a native speaker's review is in progress in issue #2. Dates follow Chinese usage (12月23日 星期三, 24-hour times, 14:15–15:03).
+- Simplified Chinese (简体中文, beta): every screen, the tray tooltip, reminders and messages. Settings lists it as "简体中文 (Beta)", and a Windows displayed in Simplified Chinese (zh-CN, zh-SG, zh-Hans) picks it on a new install. Traditional Chinese Windows (zh-TW, zh-HK, zh-MO) keeps English. A native speaker's review is in progress in issue #2. Dates follow Chinese usage (12月23日 星期三, 24-hour times, 14:15–15:03).
 - Chinese text is drawn with Microsoft YaHei UI (the zh-CN locale, never a Japanese face), with nothing bundled.
 - Typing with an input method (Microsoft Pinyin and others) in the search box, the new event fields and the ICS fields: the text being composed shows underlined in the box, the candidate list opens at the caret, Enter and Escape choose or cancel the candidate instead of creating the event or closing the flyout, and the chosen text is inserted once.
 - Emoji typed from the Windows emoji panel (Win + .) reach the text boxes.
