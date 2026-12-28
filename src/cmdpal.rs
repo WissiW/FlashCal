@@ -199,7 +199,7 @@ pub fn status_at(cache: &Cache, st: &crate::model::Settings, now: chrono::DateTi
         // no free slot is "" (frozen contract): the flyout's "No free slots" sentence would
         // read as free time to the extension
         let text = if status.allows_free_slots() {
-            let (n, t) = layout::free_slots(&cache.events, &s2, today, false, now, &crate::i18n::tr_outbound(&st.language));
+            let (n, t) = layout::free_slots(&cache.events, &s2, today, false, now, &crate::i18n::tr_extension(&st.language));
             if n == 0 { String::new() } else { t }
         } else { String::new() };
         // the PR's guard stays the last word: a sync that is not ok never yields free time
@@ -479,7 +479,7 @@ mod tests {
         let mut e = tev("a", "main", at("2026-12-16 11:00"), 30); e.title = "周会".into();
         let c = day(now, 1, true, vec![e]);
         let (vz, ve) = (status_at(&c, &zh, now), status_at(&c, &en(), now));
-        assert_eq!(vz["freeSlotsText"], ve["freeSlotsText"], "outbound text: English until the native review");
+        assert_eq!(vz["freeSlotsText"], ve["freeSlotsText"], "the extension's free slots stay English for a Chinese UI");
         assert!(vz["freeSlotsText"].as_str().unwrap().starts_with("Availability ("), "{vz}");
         assert_eq!(vz["nextMeeting"]["title"], "周会", "the calendar's own title");
         assert_eq!(vz, ve, "nothing else in the JSON depends on the UI language");

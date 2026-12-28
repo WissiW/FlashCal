@@ -79,7 +79,9 @@ enum Ev { ShowReq(Option<(i32, i32)>, bool), Move(f32, f32), Leave, Down(f32, f3
 
 thread_local! {
     static QUEUE: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
-    static HAND: Cell<bool> = const { Cell::new(false) };
+    /// 2.0.13: how many times place() sized the window (a DPI change of an older batch is stale)
+    static PLACES: Cell<u32> = const { Cell::new(0) };
+    static HAND: Cell<Cur> = const { Cell::new(Cur::Arrow) };
     /// the shortcut field is listening: Alt combinations arrive as WM_SYSKEYDOWN
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
     /// 2.0.12: the focused text box's caret in client pixels (x, y, height), for the IME's
@@ -211,7 +213,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_SETTINGCHANGE => { push(Ev::Theme); DefWindowProcW(hwnd, msg, wp, lp) }
             m if m == taskbar_created_msg() && m != 0 => { push(Ev::TaskbarCreated); LRESULT(0) }
             WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
-                let c = if HAND.with(|h| h.get()) { IDC_HAND } else { IDC_ARROW };
+                let c = match HAND.with(|h| h.get()) { Cur::Hand => IDC_HAND, Cur::Move => IDC_SIZEALL, Cur::Arrow => IDC_ARROW };
                 SetCursor(LoadCursorW(None, c).ok());
                 LRESULT(1)
             }
@@ -325,6 +327,10 @@ fn apply_overrides(app: &mut App, o: &Opts) {
         app.reduce_motion = std::env::var("FCR_SNAP_REDUCED").is_ok();
         // 2.0.12: a settings dropdown open (1 language, 2 reminders) for the review pictures
         if let Ok(m) = std::env::var("FCR_SNAP_MENU") { app.menu = m.parse().unwrap_or(0); }
+        // 2.0.13: the header tooltip (drag, pin, refresh, settings, calendars, slots) and a
+        // shortcut taken by another app, for the review pictures
+        if let Ok(t) = std::env::var("FCR_SNAP_TIP") { app.tip = match t.as_str() { "pin" => Some(Act::Pin), "refresh" => Some(Act::Refresh), "settings" => Some(Act::Settings), "calendars" => Some(Act::Calendars), "slots" => Some(Act::FreeSlots), _ => Some(Act::BeginDrag) }; }
+        if std::env::var("FCR_SNAP_NOKEY").is_ok() { app.hotkey_ok = false; }
     }
     match o.pop.as_deref() {
         Some("calendars") => app.pop = ui::Pop::Calendars,
@@ -410,6 +416,10 @@ fn open_url(u: &str) -> bool {
 struct Gpu { g: Gfx, t: WinTarget }
 
 struct Win {
+    /// 2.0.13: how the flyout was last hidden (the first click-away hide explains the way back)
+    hid_by: HideBy,
+    /// 2.0.13: the header element under the pointer, its tooltip shown after a rest (timer 8)
+    tip_at: Option<Act>,
     /// click point for the next show (tray or pinned-icon launch); None = shortcut corner
     anchor: Option<(i32, i32)>,
     hwnd: HWND,
@@ -455,7 +465,7 @@ struct Win {
 
 impl Win {
     fn new(hwnd: HWND, dpi: u32, want_gpu: bool) -> Win {
-        Win { hwnd, dpi, gpu: None, want_gpu, anchor: None, layered: std::env::var("FCR_IMMEDIATE").is_err(), visible: false, hidden_at: Instant::now(), deact_hide: None, layout_sig: 0, fails: 0, hidden_wall: None, last_frame: Instant::now(),
+        Win { hid_by: HideBy::Toggle, tip_at: None, hwnd, dpi, gpu: None, want_gpu, anchor: None, layered: std::env::var("FCR_IMMEDIATE").is_err(), visible: false, hidden_at: Instant::now(), deact_hide: None, layout_sig: 0, fails: 0, hidden_wall: None, last_frame: Instant::now(),
             mouse: (-1.0, -1.0), hits: vec![], base_hits: vec![], content_hits: vec![], base_key: 0, content_key: 0, s0: 0.0, win_h: 0.0, top: 0.0, content_h: 0.0, view_h: 0.0,
             dirty: true, animating: false, immediate_last: false, resize_pending: None, layered_hits: None, ring: None, ring_inline: false, ring_phase: 0 }
     }
@@ -530,6 +540,12 @@ fn place(hwnd: HWND, app: &mut App, offscreen: bool, anchor: Option<(i32, i32)>)
         app.w = if w2 == w { want.0 } else { w2 as f32 / k };
         app.h = if h2 == h { want.1 } else { h2 as f32 / k };
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w2, h2, SWP_NOACTIVATE);
+        // 2.0.13 hand check: moved from a monitor of another scale, the window got WM_DPICHANGED
+        // inside SetWindowPos with a rect scaled once more (a gigantic first reopen when
+        // replayed); the size above is already the target monitor's, so no queued DPI change
+        // is kept, and one still in the current batch is older than this place (dpi_stale)
+        QUEUE.with(|q| take_queued_dpi(&mut q.borrow_mut()));
+        PLACES.with(|p| p.set(p.get().wrapping_add(1)));
         dx
     }
 }
@@ -579,6 +595,19 @@ fn flyout_pos(anchor: Option<(i32, i32)>, (wl, wt, wr, wb): (i32, i32, i32, i32)
 /// v1.3 PositionWindow for a detached window: Math.Clamp(saved, work.Left, max(work.Left, work.Right - width))
 fn clamp_to_work((x, y): (i32, i32), (w, h): (i32, i32), (l, t, r, b): (i32, i32, i32, i32)) -> (i32, i32) {
     (x.clamp(l, l.max(r - w)), y.clamp(t, t.max(b - h)))
+}
+
+/// After a scale or size change: the layout follows the client area the window really got, the
+/// swap chain is resized at the next frame and the cached layers are drawn again
+fn follow_client(hwnd: HWND, win: &mut Win, app: &mut App) {
+    let k = win.dpi as f32 / 96.0;
+    let mut cr = RECT::default();
+    let (pw, ph) = if unsafe { GetClientRect(hwnd, &mut cr) }.is_ok() && cr.right > 0 && cr.bottom > 0 {
+        app.w = layout_len(cr.right, k, app.w); app.h = layout_len(cr.bottom, k, app.h);
+        (cr.right as u32, cr.bottom as u32)
+    } else { ((app.w * k).round() as u32, (app.h * k).round() as u32) };
+    if let Some(gp) = win.gpu.as_mut() { gp.g.unbind(); win.resize_pending = Some((pw, ph)); }
+    win.base_key = 0; win.content_key = 0;
 }
 
 fn window_pos(hwnd: HWND) -> Option<(i32, i32)> {
@@ -705,8 +734,8 @@ fn render(w: &mut Win, app: &mut App) -> f64 {
     w.layout_sig = sig;
     if app.scroll_target > (w.content_h - w.view_h).max(0.0) + 0.5 && w.content_h > 0.0 { w.dirty = true; }
     settle_frame(w, drawn_ok);
-    let hand = w.hits.iter().rev().find(|(r, _)| r.has(w.mouse.0, w.mouse.1)).map(|(_, a)| !matches!(a, Act::CloseOverlay | Act::Swallow)).unwrap_or(false);
-    HAND.with(|h| h.set(hand));
+    let cur = cursor_for(w.hits.iter().rev().find(|(r, _)| r.has(w.mouse.0, w.mouse.1)).map(|(_, a)| a));
+    HAND.with(|h| h.set(cur));
     cpu
 }
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
@@ -822,6 +851,8 @@ fn hide_and_trim(w: &mut Win) {
     w.base_key = 0; w.content_key = 0;
 }
 const RELEASE_AFTER_S: u64 = 60;
+/// rest of the pointer before a header tooltip shows (Windows' own tooltips wait about 500 ms)
+const TIP_DELAY_MS: u32 = 600;
 
 /// window class other processes look for (second launch, quit); sandboxed runs get their own
 fn tray_class() -> String { match notify::sandbox() { Some(n) => format!("FlashCalRsSandbox_{n}"), None => "FlashCalRsFlyout".into() } }
@@ -1003,7 +1034,22 @@ fn main() {
         if !o.background { show(&mut win, &mut app, !offscreen, offscreen); }
         // started: a later launch toggles the flyout (one before this only opens it)
         if _instance.is_some() { let _ = SetPropW(hwnd, READY_PROP, Some(HANDLE(1 as *mut _))); }
+        app.hotkey_ok = hk_ok;
         if !hk_ok { let m = app.tr.s.shortcut_conflict; app.toast(m); }
+        // 2.0.13 (issue #2): the in-flyout message is lost when the flyout starts hidden (start
+        // with Windows): a shortcut taken by another app is said once in a notification too
+        if !offscreen {
+            let before = app.st.hotkey_warned.clone();
+            let chord = app.st.rust_hotkey.clone();
+            let due = hotkey_warning_due(&mut app.st, &chord, hk_ok);
+            if app.st.hotkey_warned != before { settings_changed(&mut app, &worker); }
+            if due {
+                let (title, body) = hotkey_taken_text(&app.tr, &chord);
+                let r = notify::hint_toast(&title, &body, None);
+                if r.is_err() && tray_ok { tray_balloon(&mut nid, &title, &body); }
+                model::log(&format!("[ui] shortcut taken: {}", if r.is_ok() { "said in a notification" } else { "notification not shown" }));
+            }
+        }
         model::log(&format!("[ui] first frame {:.0}ms after process start (data {:.0}ms, gfx {:.0}ms)", since_process_start_ms(), t_data, t_gfx));
         let mut down: Option<Option<Act>> = None;
         // 2.0.7: the last loop's visibility (warm-up on show) and the ring timer's state
@@ -1039,7 +1085,12 @@ fn main() {
                 DispatchMessageW(&msg);
             }
             if app.quit { break 'outer; }
-            let evs: Vec<Ev> = QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+            // at most the last DPI change of a batch is applied (2.0.13 review)
+            let evs: Vec<Ev> = last_dpi_only(QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut())));
+            // a DPI change left in this batch after a drop is older than the drop, and one left
+            // after a show is older than the size place() gave (2.0.13 hand check)
+            let mut dropped = false;
+            let places0 = place_gen();
             for ev in evs {
                 // the ring timer redraws the frame only when it must (ring_tick)
                 if !matches!(ev, Ev::Timer(7)) { win.dirty = true; }
@@ -1047,17 +1098,45 @@ fn main() {
                     Ev::Move(x, y) => {
                         if win.mouse.0 < 0.0 { let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 }; let _ = TrackMouseEvent(&mut tme); }
                         let k = win.dpi as f32 / 96.0; win.mouse = (x / k, y / k);
+                        // 2.0.13: a tooltip once the pointer rests on the handle or a header button
+                        let under = if win.visible { header_tip_act(&win.hits, win.mouse) } else { None };
+                        if under != win.tip_at {
+                            win.tip_at = under;
+                            app.tip = None;
+                            if win.tip_at.is_some() && !offscreen { SetTimer(Some(hwnd), 8, TIP_DELAY_MS, None); }
+                        }
                     }
-                    Ev::Leave => win.mouse = (-1.0, -1.0),
+                    Ev::Leave => { win.mouse = (-1.0, -1.0); win.tip_at = None; app.tip = None; }
                     Ev::Down(x, y) => {
+                        app.tip = None;
                         let k = win.dpi as f32 / 96.0;
                         let p = (x / k, y / k);
-                        let drag = app.pinned && !offscreen && matches!(win.hits.iter().rev().find(|(r, _)| r.has(p.0, p.1)).map(|(_, a)| a), Some(Act::BeginDrag));
-                        if drag {
+                        if starts_drag(offscreen, win.hits.iter().rev().find(|(r, _)| r.has(p.0, p.1)).map(|(_, a)| a), GetKeyState(VK_LBUTTON.0 as i32) < 0) {
                             // the modal move loop runs inside SendMessage and returns when the drag ends
+                            let before = window_pos(hwnd);
                             let _ = ReleaseCapture();
                             let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
-                            if let Some((l, t)) = window_pos(hwnd) { app.st.detached_left = Some(l); app.st.detached_top = Some(t); settings_changed(&mut app, &worker); }
+                            // 2.0.13 review: the DPI changes queued at each monitor crossing carry
+                            // crossing places; they are dropped and the window settles once, at the
+                            // place it was dropped, with the scale it really has now
+                            let crossed = QUEUE.with(|q| take_queued_dpi(&mut q.borrow_mut()));
+                            let now_dpi = match GetDpiForWindow(hwnd) { 0 => win.dpi, d => d };
+                            dropped = true;
+                            let mut wr = RECT::default();
+                            if (crossed > 0 || now_dpi != win.dpi) && GetWindowRect(hwnd, &mut wr).is_ok() {
+                                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                                let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
+                                let wk = mi.rcWork;
+                                let want = (app.st.window_width.unwrap_or(460) as f32, app.st.window_height.unwrap_or(760) as f32);
+                                if let Some(((x, y, w, h), (lw, lh))) = drop_settle(win.dpi, now_dpi, (wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top), want, (wk.left, wk.top, wk.right, wk.bottom)) {
+                                    settle_rect(hwnd, (x, y, w, h));
+                                    win.dpi = now_dpi;
+                                    app.w = lw; app.h = lh;
+                                    follow_client(hwnd, &mut win, &mut app);
+                                }
+                                model::log(&format!("[ui] dropped across monitors: {crossed} scale change(s) skipped, scale {now_dpi}"));
+                            }
+                            if let (Some(b), Some(a)) = (before, window_pos(hwnd)) { if after_drag(&mut app, b, a) { settings_changed(&mut app, &worker); } }
                         } else { down = Some(win_hit(&win, p)); }
                     }
                     Ev::Up(x, y) => {
@@ -1091,6 +1170,8 @@ fn main() {
                             if let Some(combo) = capture_chord(vk, mods) {
                                 match rebind_hotkey(hwnd, &mut owned, &combo) {
                                     true => {
+                                        app.hotkey_ok = true;
+                                        app.st.hotkey_warned.clear();
                                         app.st.rust_hotkey = combo.clone();
                                         if let Err(e) = model::save_settings(&app.st) { model::log(&format!("[ui] shortcut not saved: {:?}", e.kind())); }
                                         app.toast(&i18n::Tr::fill(app.tr.s.shortcut_saved, &combo));
@@ -1132,7 +1213,7 @@ fn main() {
                                 else if app.detail.is_some() { app.detail = None; }
                                 else if app.slots_open { app.slots_open = false; }
                                 else if !app.query.is_empty() { app.query.clear(); app.initial_scroll(); }
-                                else if !app.pinned { hide_and_trim(&mut win); }
+                                else if !app.pinned { hide_and_trim(&mut win); win.hid_by = HideBy::Escape; }
                             }
                             VK_BACK if app.search_focus => { app.query.pop(); if app.query.is_empty() { app.initial_scroll(); } }
                             VK_LEFT if !app.search_focus => { let d = app.sel - chrono::Duration::days(1); app.select(d); }
@@ -1144,12 +1225,12 @@ fn main() {
                             _ => {}
                         }
                     }
-                    Ev::Deactivate => { down = None; if !offscreen && !app.pinned && win.visible && app.pop != ui::Pop::Create && app.pop != ui::Pop::Ics { app.detail = None; app.slots_open = false; app.pop = ui::Pop::None; app.menu = 0; app.search_focus = false; app.capturing_hotkey = false; hide_and_trim(&mut win); win.deact_hide = Some(Instant::now()); } }
+                    Ev::Deactivate => { down = None; if !offscreen && !app.pinned && win.visible && app.pop != ui::Pop::Create && app.pop != ui::Pop::Ics { app.detail = None; app.slots_open = false; app.pop = ui::Pop::None; app.menu = 0; app.search_focus = false; app.capturing_hotkey = false; hide_and_trim(&mut win); win.hid_by = HideBy::ClickAway; win.deact_hide = Some(Instant::now()); } }
                     Ev::Tray(m) => {
                         if m == WM_LBUTTONUP {
                             // the bounce guard of a click-away hide only, as for a pinned launch: a
                             // first click right after start or a shortcut hide is not ignored
-                            if win.visible { hide_and_trim(&mut win); } else if !show_is_bounce(&win, true) {
+                            if win.visible { hide_and_trim(&mut win); win.hid_by = HideBy::Toggle; } else if !show_is_bounce(&win, true) {
                                 let mut pt = POINT::default(); let _ = GetCursorPos(&mut pt);
                                 win.anchor = Some((pt.x, pt.y));
                                 remember_anchor(&mut app, (pt.x, pt.y));
@@ -1172,7 +1253,7 @@ fn main() {
                         // taskbar first deactivates (and hides) the flyout, then the new launch
                         // arrives: ignore it when it lands right after that hide (no bounce).
                         match show_req_action(win.visible, app.pinned, toggle, show_is_bounce(&win, at.is_some())) {
-                            ReqDo::Hide => hide_and_trim(&mut win),
+                            ReqDo::Hide => { hide_and_trim(&mut win); win.hid_by = HideBy::Toggle; }
                             ReqDo::Nothing => {}
                             ReqDo::Show => {
                                 if let Some(a) = at { remember_anchor(&mut app, a); }
@@ -1186,7 +1267,7 @@ fn main() {
                     // taskbar), else where an icon last opened it, else in the corner
                     Ev::Hotkey(id) if !hotkey_is_ours(owned.as_ref(), id) => {}
                     Ev::Hotkey(_) => {
-                        if win.visible { hide_and_trim(&mut win); }
+                        if win.visible { hide_and_trim(&mut win); win.hid_by = HideBy::Toggle; }
                         else {
                             win.anchor = taskbar::cached().or(app.st.last_anchor);
                             show(&mut win, &mut app, true, false);
@@ -1207,6 +1288,7 @@ fn main() {
                         if id == 1 { set_tip(&mut nid, &app, &mut tip_now, !offscreen); }
                         if id == 6 { check_reminders(&app, &mut notified, hwnd, &mut nid); }
                         if id == 3 { if !app.search_focus { let _ = KillTimer(Some(hwnd), 3); } }
+                        if id == 8 { let _ = KillTimer(Some(hwnd), 8); if win.visible && win.tip_at.is_some() { app.tip = win.tip_at.clone(); } }
                         if id == 7 && win.visible {
                             match ring_tick(app.ring_phase(Instant::now()), win.ring_phase, win.ring.is_some(), win.ring_inline) {
                                 Tick::Full => win.dirty = true,
@@ -1269,9 +1351,9 @@ fn main() {
                         }
                         if any { set_tip(&mut nid, &app, &mut tip_now, !offscreen); }
                     }
+                    Ev::Dpi(_, _) if dpi_stale(dropped, places0) => {}
                     Ev::Dpi(d, rect) => {
                         win.dpi = d;
-                        let k = d as f32 / 96.0;
                         // Windows' suggestion, cut to the work area of the monitor it lands on; the
                         // layout and the swap chain follow the size actually given
                         if let Some(r) = rect {
@@ -1285,14 +1367,7 @@ fn main() {
                             app.w = lw; app.h = lh;
                             if app.pinned { app.st.detached_left = Some(x); app.st.detached_top = Some(y); settings_changed(&mut app, &worker); }
                         }
-                        let mut cr = RECT::default();
-                        let (pw, ph) = if GetClientRect(hwnd, &mut cr).is_ok() && cr.right > 0 && cr.bottom > 0 {
-                            // the layout follows the client area the window really got
-                            app.w = layout_len(cr.right, k, app.w); app.h = layout_len(cr.bottom, k, app.h);
-                            (cr.right as u32, cr.bottom as u32)
-                        } else { ((app.w * k).round() as u32, (app.h * k).round() as u32) };
-                        if let Some(gp) = win.gpu.as_mut() { gp.g.unbind(); win.resize_pending = Some((pw, ph)); }
-                        win.base_key = 0; win.content_key = 0;
+                        follow_client(hwnd, &mut win, &mut app);
                     }
                     Ev::Theme => { if follows_system(&app.st.theme) { let d = system_dark(); if d != app.dark { app.dark = d; apply_backdrop(hwnd, d, app.mica); } } }
                     Ev::Close => break 'outer,
@@ -1317,6 +1392,16 @@ fn main() {
             // the flyout just opened: Work IQ starts now, so an answer clicked a moment later
             // does not wait for it (it still closes once hidden, mcp::keep_child)
             if warm_on_show(was_visible, win.visible, offscreen, app.has_workiq) { let _ = worker.send(mcp::Cmd::Warm); }
+            // 2.0.13 (issue #2): the first hide by a click outside or Escape says how to come back
+            if was_visible && !win.visible && reopen_hint_due(&mut app.st, win.hid_by, offscreen) {
+                settings_changed(&mut app, &worker);
+                let key = owned.as_ref().map(|_| app.st.rust_hotkey.clone());
+                let (title, body) = reopen_hint_text(&app.tr, key.as_deref());
+                let r = notify::hint_toast(&title, &body, Some((app.tr.x.taskbar_settings, "ms-settings:taskbar")));
+                if r.is_err() && tray_ok { tray_balloon(&mut nid, &title, &body); }
+                model::log(&format!("[ui] first hide by a {}: how to reopen {}", if win.hid_by == HideBy::Escape { "key" } else { "click outside" }, if r.is_ok() { "said in a notification" } else { "not shown (notifications off)" }));
+            }
+            if !win.visible && win.tip_at.is_some() { win.tip_at = None; app.tip = None; }
             was_visible = win.visible;
             // the answer ring turns only while it can be seen (timer 7); it starts again when the
             // sheet of a meeting whose answer still waits opens again
@@ -1389,6 +1474,90 @@ fn show_req_action(visible: bool, pinned: bool, toggle: bool, bounce: bool) -> R
 
 /// The action under a point of the window: a layered frame maps the point into its content
 /// like the hover does; an immediate frame tests its hits
+/// A press that starts the window move loop: on the header, pinned or not (2.0.13)
+/// The left button must still be down: a quick click handled after it went up would start a
+/// move loop that follows the cursor with no button held
+fn starts_drag(offscreen: bool, act: Option<&Act>, button_down: bool) -> bool { !offscreen && button_down && matches!(act, Some(Act::BeginDrag)) }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cur { Arrow, Hand, Move }
+/// The cursor over an action: the four arrows on the drag handle, the hand on a button
+fn cursor_for(act: Option<&Act>) -> Cur { match act { Some(Act::BeginDrag) => Cur::Move, Some(Act::CloseOverlay | Act::Swallow) | None => Cur::Arrow, Some(_) => Cur::Hand } }
+/// After the move loop: a flyout that moved stays where it was put (pinned, as v1.3's detached
+/// window), its place saved. A press with no move leaves an unpinned flyout as it was. True
+/// when the settings changed
+fn after_drag(app: &mut App, before: (i32, i32), after: (i32, i32)) -> bool {
+    if !app.pinned && before == after { return false; }
+    if !app.pinned { app.pinned = true; app.st.is_pinned = true; model::log("[ui] moved by its header: pinned"); }
+    app.st.detached_left = Some(after.0);
+    app.st.detached_top = Some(after.1);
+    true
+}
+/// One batch of events applies at most its last DPI change: an earlier one carries a rect
+/// suggested for a place the window has already left, and replaying two of them (out to a
+/// monitor of another scale and back) made each move re-trigger the other (2.0.13 review)
+fn last_dpi_only(evs: Vec<Ev>) -> Vec<Ev> {
+    let Some(last) = evs.iter().rposition(|e| matches!(e, Ev::Dpi(..))) else { return evs };
+    evs.into_iter().enumerate().filter(|(i, e)| *i == last || !matches!(e, Ev::Dpi(..))).map(|(_, e)| e).collect()
+}
+/// After the move loop: the DPI changes queued while it ran are dropped (their suggested rects
+/// are the crossing places, not the drop place); returns how many
+fn take_queued_dpi(q: &mut Vec<Ev>) -> usize {
+    let n = q.len();
+    q.retain(|e| !matches!(e, Ev::Dpi(..)));
+    n - q.len()
+}
+/// The drop's one resize: its size is already the scale the window has, so a DPI change it
+/// causes is not replayed (2.0.13 hand check, as in place())
+fn settle_rect(hwnd: HWND, (x, y, w, h): (i32, i32, i32, i32)) {
+    unsafe { let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE); }
+    QUEUE.with(|q| take_queued_dpi(&mut q.borrow_mut()));
+}
+fn place_gen() -> u32 { PLACES.with(|p| p.get()) }
+/// Is a DPI change of the current batch older than the window's size? Yes after a drop (the
+/// window settled at the drop) or after a place() run since the batch began (a show)
+fn dpi_stale(dropped: bool, gen0: u32) -> bool { dropped || place_gen() != gen0 }
+/// The window after a drop that crossed monitor scales: the size of the scale it now has (cut
+/// to the work area of the monitor it was dropped on), at the dropped place kept inside that
+/// work area. None when the scale and the size are already right (out and back, or no crossing)
+fn drop_settle(old_dpi: u32, now_dpi: u32, (x, y, w, h): (i32, i32, i32, i32), want: (f32, f32), work: (i32, i32, i32, i32)) -> Option<((i32, i32, i32, i32), (f32, f32))> {
+    let k = now_dpi.max(1) as f32 / 96.0;
+    let (tw, th) = fit_size(((want.0 * k).round() as i32, (want.1 * k).round() as i32), work, 0);
+    if old_dpi == now_dpi && (w, h) == (tw, th) { return None; }
+    let (px, py) = clamp_to_work((x, y), (tw, th), work);
+    Some(((px, py, tw, th), (layout_len(tw, k, want.0), layout_len(th, k, want.1))))
+}
+/// How the flyout was hidden (2.0.13: the first hide the user did not ask for explains the way back)
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum HideBy { ClickAway, Escape, Action, Toggle }
+/// Is this the first hide by a click outside or Escape (not by the icon, the shortcut or a Join
+/// that opened a meeting)? Then one notification says how to open FlashCal again (once per
+/// install, saved; never offscreen)
+fn reopen_hint_due(st: &mut model::Settings, how: HideBy, offscreen: bool) -> bool {
+    if offscreen || matches!(how, HideBy::Toggle | HideBy::Action) || st.reopen_hint_shown { return false; }
+    st.reopen_hint_shown = true;
+    true
+}
+/// One space between sentences, none in Chinese
+fn join_sentences(t: &i18n::Tr, a: &str, b: &str) -> String { if t.lang == i18n::ZH { format!("{a}{b}") } else { format!("{a} {b}") } }
+/// (title, body) of that notification; the shortcut is named only when it is registered
+fn reopen_hint_text(t: &i18n::Tr, key: Option<&str>) -> (String, String) {
+    let how = match key { Some(k) => i18n::Tr::fill(t.x.reopen_how, k), None => t.x.reopen_how_no_key.to_string() };
+    (t.x.reopen_title.to_string(), join_sentences(t, &how, t.x.tray_tip))
+}
+/// A shortcut that could not be registered is said in a notification once per shortcut (not at
+/// every start); a shortcut registered again clears it, so a later conflict is said again
+fn hotkey_warning_due(st: &mut model::Settings, chord: &str, ok: bool) -> bool {
+    if ok { st.hotkey_warned.clear(); return false; }
+    if st.hotkey_warned == chord { return false; }
+    st.hotkey_warned = chord.to_string();
+    true
+}
+fn hotkey_taken_text(t: &i18n::Tr, chord: &str) -> (String, String) { (i18n::Tr::fill(t.x.hotkey_taken_title, chord), t.x.hotkey_taken_body.to_string()) }
+/// The header element under the pointer that has a tooltip (the handle and the buttons)
+fn header_tip_act(hits: &[(ui::R, Act)], p: (f32, f32)) -> Option<Act> {
+    if p.1 >= 40.0 { return None; }
+    hit_at(hits, p).filter(|a| matches!(a, Act::BeginDrag | Act::Pin | Act::Refresh | Act::Settings | Act::Calendars | Act::FreeSlots))
+}
 fn win_hit(w: &Win, p: (f32, f32)) -> Option<Act> { match &w.layered_hits { Some(l) => layered_hit(l, p), None => hit_at(&w.hits, p) } }
 
 /// The action under a point (the topmost hit)
@@ -1565,7 +1734,7 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
             let Some(i) = app.find_exact(&k) else { return };
             let ok = links::join_target(&app.cache.events[i]).map(|u| open_url(&u)).unwrap_or(false);
             if !ok { let m = app.tr.x.open_failed; app.toast(m); }
-            else if !app.pinned { app.detail = None; hide(win); }
+            else if !app.pinned { app.detail = None; hide(win); win.hid_by = HideBy::Action; }
         }
         Act::CloseOverlay => {
             if app.menu != 0 { app.menu = 0; }
@@ -1576,7 +1745,7 @@ fn handle(a: Act, app: &mut App, win: &mut Win, worker: &std::sync::mpsc::Sender
             let Some(i) = app.find_exact(&k) else { return };
             let ok = app.cache.events[i].join_url.as_deref().and_then(ics::teams_chat_link).map(|u| open_url(&u)).unwrap_or(false);
             if !ok { let m = app.tr.x.open_failed; app.toast(m); }
-            else if !app.pinned { app.detail = None; hide(win); }
+            else if !app.pinned { app.detail = None; hide(win); win.hid_by = HideBy::Action; }
         }
         Act::CopyLink(k) => {
             let Some(i) = app.find(&k) else { return };
@@ -1924,6 +2093,16 @@ fn check_reminders(app: &App, notified: &mut std::collections::HashSet<String>, 
         }
     }
     if notified.len() > 400 { notified.clear(); }
+}
+
+/// The tray balloon, when Windows notifications are off for FlashCal (as for reminders)
+fn tray_balloon(nid: &mut NOTIFYICONDATAW, title: &str, body: &str) {
+    nid.uFlags = NIF_INFO;
+    let t = wide_clamp(title, 63); let b = wide_clamp(body, 255);
+    nid.szInfoTitle = [0; 64]; nid.szInfo = [0; 256];
+    nid.szInfoTitle[..t.len()].copy_from_slice(&t);
+    nid.szInfo[..b.len()].copy_from_slice(&b);
+    unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, nid); }
 }
 
 /// characters a field takes (typing and pasting alike)
@@ -3894,5 +4073,304 @@ mod ime_212 {
         handle(Act::Create, &mut app, &mut win, &tx);
         let sent: Vec<String> = rx.try_iter().filter_map(|c| if let mcp::Cmd::Create(_, body, _, _) = c { body["subject"].as_str().map(String::from) } else { None }).collect();
         assert_eq!(sent, vec!["周会yiba".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod gensm_tests {
+    //! 2.0.13: the two bugs reported with the Chinese review (issue #2, Windows 11 26H2)
+    use super::*;
+    use super::fixes_205::{app205, hits_of};
+
+    /// bug A: "the window cannot be moved". Only the brand of a pinned flyout was a drag handle
+    #[test]
+    fn g13_the_header_is_a_drag_handle_pinned_or_not() {
+        for pinned in [false, true] {
+            let mut a = app205(&[]);
+            a.pinned = pinned;
+            let hits = hits_of(&a);
+            let drag: Vec<&ui::R> = hits.iter().filter(|(_, x)| *x == Act::BeginDrag).map(|(r, _)| r).collect();
+            assert_eq!(drag.len(), 1, "one drag handle, pinned {pinned}");
+            let r = drag[0];
+            let first_btn = hits.iter().filter(|(r, x)| *x == Act::FreeSlots && r.y < 40.0).map(|(r, _)| r.x).next().expect("header button");
+            assert!(r.x <= 6.0 && r.y <= 2.0 && r.h >= 36.0, "{r:?}");
+            assert!(r.x + r.w >= first_btn - 8.0 && r.x + r.w <= first_btn, "up to the first header button: {r:?} / {first_btn}");
+        }
+    }
+
+    #[test]
+    fn g13_a_press_on_the_handle_starts_a_move_pinned_or_not() {
+        assert!(starts_drag(false, Some(&Act::BeginDrag), true));
+        assert!(!starts_drag(true, Some(&Act::BeginDrag), true), "never in an offscreen run");
+        assert!(!starts_drag(false, Some(&Act::Pin), true));
+        assert!(!starts_drag(false, None, true));
+    }
+
+    /// review of 2.0.13: a quick click handled after the button went up must not start a move
+    /// loop that follows the cursor with no button held
+    #[test]
+    fn g13_no_move_loop_once_the_button_is_up() {
+        assert!(!starts_drag(false, Some(&Act::BeginDrag), false));
+    }
+
+    fn dpi_ev(d: u32, l: i32) -> Ev { Ev::Dpi(d, Some(RECT { left: l, top: 0, right: l + 460, bottom: 760 })) }
+    fn dpis(evs: &[Ev]) -> Vec<u32> { evs.iter().filter_map(|e| if let Ev::Dpi(d, _) = e { Some(*d) } else { None }).collect() }
+
+    /// review of 2.0.13 (a): two DPI changes in one batch (out and back across monitors) were
+    /// both replayed, each move re-triggering the other: only the last one is applied
+    #[test]
+    fn g13_a_batch_applies_only_its_last_dpi_change() {
+        let out = last_dpi_only(vec![dpi_ev(96, 1930), Ev::Leave, dpi_ev(144, 1900), Ev::Sync]);
+        assert_eq!(dpis(&out), vec![144], "only the last DPI event");
+        assert_eq!(out.len(), 3, "other events kept");
+        assert!(matches!(out[0], Ev::Leave) && matches!(out[2], Ev::Sync), "in their order");
+        assert_eq!(dpis(&last_dpi_only(vec![Ev::Leave])), Vec::<u32>::new());
+    }
+
+    /// review of 2.0.13 (b): one crossing from a 150 % to a 100 % monitor during a drag. The
+    /// queued crossing-time rect is dropped; one resize at the dropped place, kept inside the
+    /// work area of the monitor it was dropped on
+    #[test]
+    fn g13_a_drop_across_scales_keeps_the_dropped_place() {
+        let mut q = vec![dpi_ev(96, 1925)];
+        assert_eq!(take_queued_dpi(&mut q), 1);
+        assert!(q.is_empty(), "the crossing-time suggestion is never replayed");
+        let work_b = (1920, 0, 3840, 1040);
+        let got = drop_settle(144, 96, (2400, 100, 690, 1140), (460.0, 760.0), work_b);
+        assert_eq!(got, Some(((2400, 100, 460, 760), (460.0, 760.0))), "dropped place, size of the new scale");
+        // dropped near the far edge: pulled inside that monitor's work area
+        let got = drop_settle(144, 96, (3600, 500, 690, 1140), (460.0, 760.0), work_b);
+        assert_eq!(got, Some(((3380, 280, 460, 760), (460.0, 760.0))));
+        let mut a = app205(&[]);
+        let (x, y, _, _) = got.unwrap().0;
+        assert!(after_drag(&mut a, (100, 100), (x, y)));
+        assert_eq!((a.st.detached_left, a.st.detached_top), (Some(3380), Some(280)), "the saved place is the dropped one");
+    }
+
+    /// review of 2.0.13 (c): out to a 100 % monitor and back to the 150 % one in one drag. Both
+    /// queued events are dropped, nothing is resized, the dropped place and size are kept
+    #[test]
+    fn g13_out_and_back_in_one_drag_changes_nothing_but_the_place() {
+        let mut q = vec![dpi_ev(96, 1925), Ev::Leave, dpi_ev(144, 1890)];
+        assert_eq!(take_queued_dpi(&mut q), 2);
+        assert_eq!(dpis(&q), Vec::<u32>::new(), "no DPI event left to replay");
+        assert_eq!(q.len(), 1, "other events kept");
+        let work_a = (0, 0, 1920, 1200);
+        assert_eq!(drop_settle(144, 144, (500, 40, 690, 1140), (460.0, 760.0), work_a), None, "same scale, same size: no resize");
+        let mut a = app205(&[]);
+        assert!(after_drag(&mut a, (1200, 40), (500, 40)));
+        assert_eq!((a.st.detached_left, a.st.detached_top), (Some(500), Some(40)));
+    }
+
+    /// hand check of 2.0.13: hidden on a 100 % monitor, reopened on a 150 % one, the first reopen
+    /// was gigantic. place() sizes the window for the target scale, then the WM_DPICHANGED that
+    /// Windows sends inside its SetWindowPos (a rect scaled 1.5x again) was replayed by the loop.
+    /// No DPI change queued before place() returns is kept.
+    #[test]
+    fn g13_place_drops_the_scale_change_its_own_move_caused() {
+        QUEUE.with(|q| { let mut q = q.borrow_mut(); q.clear(); q.push(dpi_ev(144, 0)); q.push(Ev::Leave); });
+        let mut a = app205(&[]);
+        let _ = place(HWND::default(), &mut a, false, Some((10, 10)));
+        let (left, n) = QUEUE.with(|q| { let q = q.borrow(); (dpis(&q), q.len()) });
+        QUEUE.with(|q| q.borrow_mut().clear());
+        assert_eq!(left, Vec::<u32>::new(), "the scale change of place()'s own move is never replayed");
+        assert_eq!(n, 1, "other events kept");
+    }
+
+    /// the drop's own resize (drop_settle's size is already the scale it has) leaves no DPI
+    /// change queued for the next batch either
+    #[test]
+    fn g13_the_drop_settle_resize_leaves_no_scale_change_to_replay() {
+        QUEUE.with(|q| { let mut q = q.borrow_mut(); q.clear(); q.push(dpi_ev(96, 2400)); q.push(Ev::Sync); });
+        settle_rect(HWND::default(), (2400, 100, 460, 760));
+        let (left, n) = QUEUE.with(|q| { let q = q.borrow(); (dpis(&q), q.len()) });
+        QUEUE.with(|q| q.borrow_mut().clear());
+        assert_eq!(left, Vec::<u32>::new());
+        assert_eq!(n, 1, "other events kept");
+    }
+
+    /// a DPI change already taken into the batch is older than a place done later in that batch
+    /// (a show): it is never replayed over the size place() gave
+    #[test]
+    fn g13_a_dpi_change_after_a_show_in_the_same_batch_is_stale() {
+        let g0 = place_gen();
+        assert!(!dpi_stale(false, g0), "no show, no drop: applied");
+        assert!(dpi_stale(true, g0), "after a drop");
+        let mut a = app205(&[]);
+        let _ = place(HWND::default(), &mut a, false, Some((10, 10)));
+        QUEUE.with(|q| q.borrow_mut().clear());
+        assert!(dpi_stale(false, g0), "after a show in the same batch");
+    }
+
+    /// The same on this PC's screens when two have different scales: a window that is never shown,
+    /// hidden on one monitor and placed by place() on the other (both ways), keeps the size of
+    /// the target scale and leaves no scale change to replay. Skipped (printed) with one scale.
+    #[test]
+    fn g13_place_across_real_monitors_of_two_scales_keeps_the_target_size() {
+        unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> windows::core::BOOL {
+            let v = &mut *(lp.0 as *mut Vec<(RECT, u32)>);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let (mut dx, mut dy) = (96u32, 96u32);
+            if GetMonitorInfoW(m, &mut mi).as_bool() && GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() { v.push((mi.rcWork, dx)); }
+            windows::core::BOOL(1)
+        }
+        unsafe {
+            let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut mons: Vec<(RECT, u32)> = Vec::new();
+            let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut mons as *mut _ as isize));
+            let lo = mons.iter().min_by_key(|m| m.1).copied();
+            let hi = mons.iter().max_by_key(|m| m.1).copied();
+            let (Some(lo), Some(hi)) = (lo, hi) else { eprintln!("g13 real monitors: no monitor, skipped"); return; };
+            if lo.1 == hi.1 { eprintln!("g13 real monitors: one scale only ({}), skipped", lo.1); let _ = SetThreadDpiAwarenessContext(old); return; }
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let cls = w!("FlashCalRsDpiTest");
+            let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: cls, ..Default::default() };
+            RegisterClassExW(&wc);
+            let mut seen = Vec::new();
+            for (from, to) in [(lo, hi), (hi, lo)] {
+                // created hidden on the first monitor (WS_VISIBLE never set, ShowWindow never called)
+                let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, cls, w!("t"), WS_POPUP, from.0.left + 10, from.0.top + 10, 460, 760, None, None, Some(hinst), None).unwrap();
+                QUEUE.with(|q| q.borrow_mut().clear());
+                let mut a = app205(&[]);
+                let anchor = ((to.0.left + to.0.right) / 2, (to.0.top + to.0.bottom) / 2);
+                let dpi = place(hwnd, &mut a, false, Some(anchor));
+                let left = QUEUE.with(|q| { let v = dpis(&q.borrow()); q.borrow_mut().clear(); v });
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let visible = IsWindowVisible(hwnd).as_bool();
+                let _ = DestroyWindow(hwnd);
+                let k = to.1 as f32 / 96.0;
+                let want = fit_size(((460.0 * k).round() as i32, (760.0 * k).round() as i32), (to.0.left, to.0.top, to.0.right, to.0.bottom), (10.0 * k).round() as i32);
+                seen.push((from.1, to.1, wr.right - wr.left, wr.bottom - wr.top, left.clone()));
+                assert!(!visible, "never shown");
+                assert_eq!(dpi, to.1, "the target monitor's scale");
+                assert_eq!((wr.right - wr.left, wr.bottom - wr.top), want, "{} -> {} DPI: the size of the target scale", from.1, to.1);
+                assert_eq!(left, Vec::<u32>::new(), "{} -> {} DPI: no scale change left to replay over place()'s size", from.1, to.1);
+            }
+            let _ = SetThreadDpiAwarenessContext(old);
+            eprintln!("g13 real monitors: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn g13_the_drag_handle_shows_the_move_cursor() {
+        assert_eq!(cursor_for(Some(&Act::BeginDrag)), Cur::Move);
+        assert_eq!(cursor_for(Some(&Act::Pin)), Cur::Hand);
+        assert_eq!(cursor_for(Some(&Act::Swallow)), Cur::Arrow);
+        assert_eq!(cursor_for(Some(&Act::CloseOverlay)), Cur::Arrow);
+        assert_eq!(cursor_for(None), Cur::Arrow);
+    }
+
+    #[test]
+    fn g13_moving_an_unpinned_flyout_pins_it_where_it_was_dropped() {
+        let mut a = app205(&[]);
+        assert!(!a.pinned);
+        assert!(after_drag(&mut a, (10, 10), (300, 200)), "settings to save");
+        assert!(a.pinned && a.st.is_pinned, "moved: it stays where it was put");
+        assert_eq!((a.st.detached_left, a.st.detached_top), (Some(300), Some(200)));
+        // a pinned flyout moved again: the new place is kept
+        assert!(after_drag(&mut a, (300, 200), (40, 50)));
+        assert_eq!((a.st.detached_left, a.st.detached_top), (Some(40), Some(50)));
+        // a press on the header with no move: an unpinned flyout stays as it was
+        let mut b = app205(&[]);
+        assert!(!after_drag(&mut b, (10, 10), (10, 10)));
+        assert!(!b.pinned && !b.st.is_pinned && b.st.detached_left.is_none());
+    }
+
+    fn drawn_of(a: &App) -> Vec<String> {
+        let g = Gfx::new(false).expect("gfx");
+        crate::gfx::DRAWN.with(|d| d.borrow_mut().clear());
+        let _ = g.render_offscreen(a.w as u32, a.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); });
+        crate::gfx::DRAWN.with(|d| d.borrow().clone())
+    }
+
+    /// bug B: hidden by a click outside, "no apparent way to bring it back"
+    #[test]
+    fn g13_the_first_hide_by_a_click_away_explains_how_to_reopen_once() {
+        let mut st = model::Settings::default();
+        assert!(!st.reopen_hint_shown);
+        assert!(!reopen_hint_due(&mut st, HideBy::Toggle, false), "hidden by the icon or the shortcut: the user knows the way back");
+        assert!(!reopen_hint_due(&mut st, HideBy::ClickAway, true), "never in an offscreen run");
+        assert!(reopen_hint_due(&mut st, HideBy::ClickAway, false));
+        assert!(st.reopen_hint_shown, "saved: once per install");
+        assert!(!reopen_hint_due(&mut st, HideBy::Escape, false), "once");
+        let mut st2 = model::Settings::default();
+        assert!(reopen_hint_due(&mut st2, HideBy::Escape, false));
+        let mut st3 = model::Settings::default();
+        assert!(!reopen_hint_due(&mut st3, HideBy::Action, false), "hidden by a Join or a Chat that opened: the user is in a meeting, no notification on top");
+        assert!(!st3.reopen_hint_shown, "kept for the next click away");
+        // an upgrade from 2.0.12 (no such field in settings.json) sees it once too
+        let old: model::Settings = serde_json::from_str(r#"{"language":"zh-Hans","isPinned":false}"#).unwrap();
+        assert!(!old.reopen_hint_shown && old.hotkey_warned.is_empty());
+    }
+
+    #[test]
+    fn g13_the_reopen_hint_names_the_shortcut_only_when_it_works_in_every_language() {
+        for l in i18n::LANGS {
+            let t = i18n::tr(l);
+            let (title, body) = reopen_hint_text(&t, Some("Ctrl+Alt+C"));
+            assert!(!title.is_empty() && body.contains("Ctrl+Alt+C") && body.contains('^') && !body.contains("{}"), "{l}: {body}");
+            let (_, b2) = reopen_hint_text(&t, None);
+            assert!(!b2.contains("Ctrl+Alt+C") && !b2.contains("{}") && b2.contains('^'), "{l}: {b2}");
+            assert!(!t.x.taskbar_settings.is_empty(), "{l}");
+        }
+        let t = i18n::tr("zh-Hans");
+        assert_eq!(reopen_hint_text(&t, Some("Ctrl+Alt+C")).0, "FlashCal 仍在运行");
+        assert_eq!(reopen_hint_text(&i18n::tr("en"), Some("Ctrl+Alt+C")).0, "FlashCal is still running");
+    }
+
+    #[test]
+    fn g13_a_shortcut_taken_by_another_app_is_said_once_per_shortcut() {
+        let mut st = model::Settings::default();
+        assert!(hotkey_warning_due(&mut st, "Ctrl+Alt+C", false));
+        assert!(!hotkey_warning_due(&mut st, "Ctrl+Alt+C", false), "not at every start");
+        assert!(hotkey_warning_due(&mut st, "Ctrl+Alt+K", false), "another shortcut taken: said again");
+        assert!(!hotkey_warning_due(&mut st, "Ctrl+Alt+K", true));
+        assert!(st.hotkey_warned.is_empty(), "registered: a later conflict is said again");
+        assert!(hotkey_warning_due(&mut st, "Ctrl+Alt+K", false));
+    }
+
+    #[test]
+    fn g13_the_shortcut_toast_names_the_shortcut_in_every_language() {
+        for l in i18n::LANGS {
+            let (title, body) = hotkey_taken_text(&i18n::tr(l), "Ctrl+Alt+C");
+            assert!(title.contains("Ctrl+Alt+C") && !body.is_empty() && !body.contains("{}") && !title.contains("{}"), "{l}: {title} / {body}");
+        }
+    }
+
+    #[test]
+    fn g13_settings_say_when_the_shortcut_is_not_registered() {
+        let mut a = app205(&[]);
+        a.pop = ui::Pop::Settings;
+        a.hotkey_ok = false;
+        let d = drawn_of(&a);
+        assert!(d.iter().any(|s| s == a.tr.s.shortcut_conflict), "{d:?}");
+        a.hotkey_ok = true;
+        assert!(!drawn_of(&a).iter().any(|s| s == a.tr.s.shortcut_conflict));
+    }
+
+    #[test]
+    fn g13_the_handle_and_the_header_buttons_have_a_tooltip() {
+        let a = app205(&[]);
+        for act in [Act::BeginDrag, Act::Pin, Act::Refresh, Act::Settings, Act::Calendars, Act::FreeSlots] { assert!(a.tip_text(&act).map(|s| !s.is_empty()).unwrap_or(false), "{act:?}"); }
+        assert_eq!(a.tip_text(&Act::Pin), Some(a.tr.s.pin_title));
+        assert_eq!(a.tip_text(&Act::BeginDrag), Some(a.tr.x.move_hint));
+        assert!(a.tip_text(&Act::Today).is_none());
+        // drawn once the pointer has rested on it, and part of the chrome's cache key
+        let mut b = app205(&[]);
+        b.tip = Some(Act::BeginDrag);
+        assert!(drawn_of(&b).iter().any(|s| s == b.tr.x.move_hint));
+        assert!(!drawn_of(&a).iter().any(|s| s == b.tr.x.move_hint));
+        assert_ne!(a.base_key(None), b.base_key(None));
+    }
+
+    #[test]
+    fn g13_a_tooltip_follows_the_header_only() {
+        let a = app205(&[]);
+        let hits = hits_of(&a);
+        assert_eq!(header_tip_act(&hits, (60.0, 20.0)), Some(Act::BeginDrag));
+        let pin = hits.iter().find(|(_, x)| *x == Act::Pin).unwrap().0;
+        assert_eq!(header_tip_act(&hits, (pin.x + 5.0, pin.y + 5.0)), Some(Act::Pin));
+        assert_eq!(header_tip_act(&hits, (60.0, 300.0)), None, "nothing in the body");
     }
 }

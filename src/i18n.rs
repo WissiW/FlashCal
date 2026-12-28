@@ -52,8 +52,9 @@ pub struct Tr {
 pub const LANGS: [&str; 6] = ["fr", "en", "es", "nl", "pt", ZH];
 /// Simplified Chinese (2.0.12, beta: native review in progress, issue #2)
 pub const ZH: &str = "zh-Hans";
-/// A language not yet reviewed by a native speaker: shown as Beta, and never used for text sent
-/// to other people (copied free slots)
+/// A language only partly reviewed by a native speaker: shown as Beta (Simplified Chinese: 18 of
+/// 164 strings reviewed in 2.0.13)
+#[cfg(test)]
 pub fn is_beta(lang: &str) -> bool { lang == ZH }
 
 /// Simplified Chinese locale names (zh-CN, zh-SG, zh-Hans, zh-Hans-*, bare zh) -> Some(ZH).
@@ -107,9 +108,15 @@ fn sys_ui_lang() -> String {
     String::from_utf16_lossy(&buf[..(n - 1) as usize]).to_ascii_lowercase()
 }
 
-/// The language of text sent to other people (copied free slots, the Command Palette's free
-/// slots): a beta language falls back to English until its native review
-pub fn tr_outbound(lang: &str) -> Tr { let l = norm(lang); tr(if is_beta(l) { "en" } else { l }) }
+/// The languages whose text sent to other people (copied free slots) a native speaker approved:
+/// all six since 2.0.13 (Simplified Chinese rows 14 to 16 of issue #2). A future beta language
+/// stays out of this list until its own review, and its copy falls back to English
+pub const OUTBOUND: [&str; 6] = ["fr", "en", "es", "nl", "pt", ZH];
+/// The language of text sent to other people (copied free slots)
+pub fn tr_outbound(lang: &str) -> Tr { let l = norm(lang); tr(if OUTBOUND.contains(&l) { l } else { "en" }) }
+/// The free-slot text given to the Command Palette extension: the five languages of before, else
+/// English (its contract, unchanged by the Chinese review)
+pub fn tr_extension(lang: &str) -> Tr { let l = norm(lang); tr(if l == ZH { "en" } else { l }) }
 
 /// 2.0.12 pseudo-localisation, dev builds only (`--lang qps`): every string between ⟦ ⟧, about
 /// 40 % longer, accented, with CJK filler, to find text left in the code and labels that clip
@@ -254,10 +261,18 @@ impl Tr {
     pub fn list_sep(&self) -> &'static str { if self.lang == ZH { "，" } else { ", " } }
     /// after a label ("Feed: message")
     pub fn colon(&self) -> &'static str { if self.lang == ZH { "：" } else { ": " } }
+    /// the note under free slots: "Data from 14:15" and why it is doubtful
+    pub fn data_note_text(&self, from: &str, failed: bool, partial: bool) -> String {
+        let mut t = Self::fill(self.x.data_from, from);
+        // Chinese puts the failure first (issue #2, row 16): 上次同步失败，数据截至 14:15
+        if failed && self.lang == ZH { t = format!("{}{}{t}", self.x.sync_failed, self.list_sep()); }
+        else if failed { t = format!("{t}{}{}", self.list_sep(), self.x.sync_failed); } else if partial { t = format!("{t}{}{}", self.list_sep(), self.x.incomplete); }
+        t
+    }
     pub fn availability_head(&self, tz: &str) -> String {
         match self.lang {
-            // not sent yet: copied text stays English until the native review (tr_outbound)
-            ZH => format!("空闲时段 ({tz})："),
+            // issue #2, row 14
+            ZH => format!("有空 ({tz})："),
             "fr" => format!("Disponibilités ({tz}) :"),
             "es" => format!("Disponibilidad ({tz}):"),
             "nl" => format!("Beschikbaarheid ({tz}):"),
@@ -332,26 +347,38 @@ pub struct X {
     pub tip_live: &'static str,
     pub tip_clear: &'static str,
     pub tip_next: &'static str,
+    /// 2.0.13 (issue #2): the tooltip of the header, which moves the flyout
+    pub move_hint: &'static str,
+    /// the notification of the first hide: title, the ways back ("{}" = shortcut), the same
+    /// without a working shortcut, the hidden-icon tip and its button
+    pub reopen_title: &'static str,
+    pub reopen_how: &'static str,
+    pub reopen_how_no_key: &'static str,
+    pub tray_tip: &'static str,
+    pub taskbar_settings: &'static str,
+    /// the shortcut taken by another app: title ("{}" = shortcut) and what to do
+    pub hotkey_taken_title: &'static str,
+    pub hotkey_taken_body: &'static str,
 }
 
 pub static EN_X: X = X { data_from: "Data from {}", incomplete: "incomplete", sync_failed: "last sync failed", quit_tray: "Quit FlashCal",
             ics_bad_url: "Invalid link: public https:// or webcal:// only", ics_duplicate: "This ICS calendar is already added", ics_not_calendar: "This link does not return an .ics calendar",
-            ics_too_big: "Calendar too large (10 MB max)", ics_too_complex: "Calendar too complex: part of it was not read", reminder_off: "Off", sync_incomplete: "Sync incomplete", ics_unreachable: "Cannot reach {}", ics_http: "HTTP error {}", finding_link: "Looking for the link…", workiq_failed: "Microsoft 365 sync failed", workiq_partial: "Microsoft 365: some weeks could not be read", not_synced: "Not synced yet for {}: refresh", copy_failed: "Could not copy", open_failed: "Could not open the link", save_failed: "Settings could not be saved", rsvp_cancelled: "Answer not sent: the meeting was cancelled", rsvp_moved: "Answer not sent: the meeting time has changed", rsvp_still_waiting: "No reply from Outlook yet, still waiting", rsvp_gone: "Answer not sent: the meeting may have moved or been removed", rsvp_unchecked: "Answer not sent: calendar could not be checked, refresh and try again", rsvp_expired: "Answer not sent in time, try again", rsvp_no_start: "Answer not sent: Microsoft 365 could not be reached, try again", rsvp_unconfirmed: "Answer not confirmed: check the meeting in Outlook", rsvp_sent: "Answer sent", chat: "Chat", minutes: "{} min", dur_30: "30 min", dur_60: "1 h", date_input: "%d/%m/%Y", tip_live: "FlashCal · Live: ", tip_clear: "FlashCal · Clear for today", tip_next: "({}m)" };
+            ics_too_big: "Calendar too large (10 MB max)", ics_too_complex: "Calendar too complex: part of it was not read", reminder_off: "Off", sync_incomplete: "Sync incomplete", ics_unreachable: "Cannot reach {}", ics_http: "HTTP error {}", finding_link: "Looking for the link…", workiq_failed: "Microsoft 365 sync failed", workiq_partial: "Microsoft 365: some weeks could not be read", not_synced: "Not synced yet for {}: refresh", copy_failed: "Could not copy", open_failed: "Could not open the link", save_failed: "Settings could not be saved", rsvp_cancelled: "Answer not sent: the meeting was cancelled", rsvp_moved: "Answer not sent: the meeting time has changed", rsvp_still_waiting: "No reply from Outlook yet, still waiting", rsvp_gone: "Answer not sent: the meeting may have moved or been removed", rsvp_unchecked: "Answer not sent: calendar could not be checked, refresh and try again", rsvp_expired: "Answer not sent in time, try again", rsvp_no_start: "Answer not sent: Microsoft 365 could not be reached, try again", rsvp_unconfirmed: "Answer not confirmed: check the meeting in Outlook", rsvp_sent: "Answer sent", chat: "Chat", minutes: "{} min", dur_30: "30 min", dur_60: "1 h", date_input: "%d/%m/%Y", tip_live: "FlashCal · Live: ", tip_clear: "FlashCal · Clear for today", tip_next: "({}m)", move_hint: "Drag to move and keep it open", reopen_title: "FlashCal is still running", reopen_how: "Open it again from its icon near the clock, with {} or by starting FlashCal again.", reopen_how_no_key: "Open it again from its icon near the clock or by starting FlashCal again.", tray_tip: "Icon hidden under ^? Show it in the taskbar settings.", taskbar_settings: "Taskbar settings", hotkey_taken_title: "{} is used by another app", hotkey_taken_body: "Open FlashCal from its icon near the clock, or pick another shortcut in its settings." };
 
 pub fn extra(lang: &str) -> &'static X {
     match lang {
         "fr" => &X { data_from: "Données du {}", incomplete: "incomplètes", sync_failed: "dernière synchro en échec", quit_tray: "Quitter FlashCal",
             ics_bad_url: "Lien invalide : https:// ou webcal:// public uniquement", ics_duplicate: "Ce flux ICS est déjà ajouté", ics_not_calendar: "Ce lien ne renvoie pas de calendrier .ics",
-            ics_too_big: "Flux trop volumineux (10 Mo max)", ics_too_complex: "Flux trop complexe : une partie n'a pas été lue", reminder_off: "Désactivé", sync_incomplete: "Synchronisation incomplète", ics_unreachable: "Impossible de joindre {}", ics_http: "Erreur HTTP {}", finding_link: "Recherche du lien…", workiq_failed: "Synchro Microsoft 365 en échec", workiq_partial: "Microsoft 365 : certaines semaines n'ont pas pu être lues", not_synced: "Pas encore synchronisé pour le {} : actualisez", copy_failed: "Copie impossible", open_failed: "Impossible d'ouvrir le lien", save_failed: "Impossible d'enregistrer les réglages", rsvp_cancelled: "Réponse non envoyée : la réunion a été annulée", rsvp_moved: "Réponse non envoyée : la réunion a changé d'heure", rsvp_still_waiting: "Pas encore de réponse d'Outlook, toujours en attente", rsvp_gone: "Réponse non envoyée : la réunion a peut-être été déplacée ou supprimée", rsvp_unchecked: "Réponse non envoyée : agenda non vérifié, actualisez et réessayez", rsvp_expired: "Réponse non envoyée : attente trop longue, réessayez", rsvp_no_start: "Réponse non envoyée : Microsoft 365 injoignable, réessayez", rsvp_unconfirmed: "Réponse non confirmée : vérifiez la réunion dans Outlook", rsvp_sent: "Réponse envoyée", chat: "Chat", minutes: "{} min", dur_30: "30 min", dur_60: "1 h", date_input: "%d/%m/%Y", tip_live: "FlashCal · En cours: ", tip_clear: "FlashCal · Aucun autre RDV", tip_next: "({}m)" },
+            ics_too_big: "Flux trop volumineux (10 Mo max)", ics_too_complex: "Flux trop complexe : une partie n'a pas été lue", reminder_off: "Désactivé", sync_incomplete: "Synchronisation incomplète", ics_unreachable: "Impossible de joindre {}", ics_http: "Erreur HTTP {}", finding_link: "Recherche du lien…", workiq_failed: "Synchro Microsoft 365 en échec", workiq_partial: "Microsoft 365 : certaines semaines n'ont pas pu être lues", not_synced: "Pas encore synchronisé pour le {} : actualisez", copy_failed: "Copie impossible", open_failed: "Impossible d'ouvrir le lien", save_failed: "Impossible d'enregistrer les réglages", rsvp_cancelled: "Réponse non envoyée : la réunion a été annulée", rsvp_moved: "Réponse non envoyée : la réunion a changé d'heure", rsvp_still_waiting: "Pas encore de réponse d'Outlook, toujours en attente", rsvp_gone: "Réponse non envoyée : la réunion a peut-être été déplacée ou supprimée", rsvp_unchecked: "Réponse non envoyée : agenda non vérifié, actualisez et réessayez", rsvp_expired: "Réponse non envoyée : attente trop longue, réessayez", rsvp_no_start: "Réponse non envoyée : Microsoft 365 injoignable, réessayez", rsvp_unconfirmed: "Réponse non confirmée : vérifiez la réunion dans Outlook", rsvp_sent: "Réponse envoyée", chat: "Chat", minutes: "{} min", dur_30: "30 min", dur_60: "1 h", date_input: "%d/%m/%Y", tip_live: "FlashCal · En cours: ", tip_clear: "FlashCal · Aucun autre RDV", tip_next: "({}m)", move_hint: "Glisser pour déplacer et garder ouvert", reopen_title: "FlashCal est toujours lancé", reopen_how: "Rouvrez-le depuis son icône près de l'horloge, avec {} ou en relançant FlashCal.", reopen_how_no_key: "Rouvrez-le depuis son icône près de l'horloge ou en relançant FlashCal.", tray_tip: "Icône cachée sous ^ ? Affichez-la dans les paramètres de la barre des tâches.", taskbar_settings: "Paramètres de la barre des tâches", hotkey_taken_title: "{} est déjà utilisé par une autre application", hotkey_taken_body: "Ouvrez FlashCal depuis son icône près de l'horloge, ou choisissez un autre raccourci dans ses réglages." },
         "es" => &X { data_from: "Datos de las {}", incomplete: "incompletos", sync_failed: "falló la última sincronización", quit_tray: "Salir de FlashCal",
             ics_bad_url: "Enlace no válido: solo https:// o webcal:// públicos", ics_duplicate: "Este calendario ICS ya está añadido", ics_not_calendar: "Este enlace no devuelve un calendario .ics",
-            ics_too_big: "Calendario demasiado grande (máx. 10 MB)", ics_too_complex: "Calendario demasiado complejo: una parte no se leyó", reminder_off: "Desactivado", sync_incomplete: "Sincronización incompleta", ics_unreachable: "No se puede conectar con {}", ics_http: "Error HTTP {}", finding_link: "Buscando el enlace…", workiq_failed: "Falló la sincronización de Microsoft 365", workiq_partial: "Microsoft 365: no se pudieron leer algunas semanas", not_synced: "Aún sin sincronizar para el {}: actualiza", copy_failed: "No se pudo copiar", open_failed: "No se pudo abrir el enlace", save_failed: "No se pudo guardar la configuración", rsvp_cancelled: "Respuesta no enviada: la reunión se canceló", rsvp_moved: "Respuesta no enviada: la reunión cambió de hora", rsvp_still_waiting: "Outlook aún no ha respondido, seguimos esperando", rsvp_gone: "Respuesta no enviada: quizá la reunión se movió o se eliminó", rsvp_unchecked: "Respuesta no enviada: no se pudo comprobar el calendario, actualiza y reintenta", rsvp_expired: "Respuesta no enviada: esperó demasiado, reintenta", rsvp_no_start: "Respuesta no enviada: sin conexión con Microsoft 365, reintenta", rsvp_unconfirmed: "Respuesta sin confirmar: revisa la reunión en Outlook", rsvp_sent: "Respuesta enviada", chat: "Chat", minutes: "{} min", dur_30: "30 min", dur_60: "1 h", date_input: "%d/%m/%Y", tip_live: "FlashCal · En curso: ", tip_clear: "FlashCal · Sin más reuniones", tip_next: "({}m)" },
+            ics_too_big: "Calendario demasiado grande (máx. 10 MB)", ics_too_complex: "Calendario demasiado complejo: una parte no se leyó", reminder_off: "Desactivado", sync_incomplete: "Sincronización incompleta", ics_unreachable: "No se puede conectar con {}", ics_http: "Error HTTP {}", finding_link: "Buscando el enlace…", workiq_failed: "Falló la sincronización de Microsoft 365", workiq_partial: "Microsoft 365: no se pudieron leer algunas semanas", not_synced: "Aún sin sincronizar para el {}: actualiza", copy_failed: "No se pudo copiar", open_failed: "No se pudo abrir el enlace", save_failed: "No se pudo guardar la configuración", rsvp_cancelled: "Respuesta no enviada: la reunión se canceló", rsvp_moved: "Respuesta no enviada: la reunión cambió de hora", rsvp_still_waiting: "Outlook aún no ha respondido, seguimos esperando", rsvp_gone: "Respuesta no enviada: quizá la reunión se movió o se eliminó", rsvp_unchecked: "Respuesta no enviada: no se pudo comprobar el calendario, actualiza y reintenta", rsvp_expired: "Respuesta no enviada: esperó demasiado, reintenta", rsvp_no_start: "Respuesta no enviada: sin conexión con Microsoft 365, reintenta", rsvp_unconfirmed: "Respuesta sin confirmar: revisa la reunión en Outlook", rsvp_sent: "Respuesta enviada", chat: "Chat", minutes: "{} min", dur_30: "30 min", dur_60: "1 h", date_input: "%d/%m/%Y", tip_live: "FlashCal · En curso: ", tip_clear: "FlashCal · Sin más reuniones", tip_next: "({}m)", move_hint: "Arrastra para mover y mantener abierto", reopen_title: "FlashCal sigue abierto", reopen_how: "Vuelve a abrirlo desde su icono junto al reloj, con {} o iniciando FlashCal de nuevo.", reopen_how_no_key: "Vuelve a abrirlo desde su icono junto al reloj o iniciando FlashCal de nuevo.", tray_tip: "¿Icono oculto bajo ^? Muéstralo en la configuración de la barra de tareas.", taskbar_settings: "Configuración de la barra de tareas", hotkey_taken_title: "Otra aplicación ya usa {}", hotkey_taken_body: "Abre FlashCal desde su icono junto al reloj o elige otro atajo en su configuración." },
         "nl" => &X { data_from: "Gegevens van {}", incomplete: "onvolledig", sync_failed: "laatste synchronisatie mislukt", quit_tray: "FlashCal afsluiten",
             ics_bad_url: "Ongeldige link: alleen openbare https:// of webcal://", ics_duplicate: "Deze ICS-agenda is al toegevoegd", ics_not_calendar: "Deze link geeft geen .ics-agenda terug",
-            ics_too_big: "Agenda te groot (max. 10 MB)", ics_too_complex: "Agenda te complex: een deel is niet gelezen", reminder_off: "Uit", sync_incomplete: "Synchronisatie onvolledig", ics_unreachable: "Kan {} niet bereiken", ics_http: "HTTP-fout {}", finding_link: "Link zoeken…", workiq_failed: "Synchronisatie met Microsoft 365 mislukt", workiq_partial: "Microsoft 365: sommige weken konden niet worden gelezen", not_synced: "Nog niet gesynchroniseerd voor {}: vernieuw", copy_failed: "Kopiëren mislukt", open_failed: "Kan de link niet openen", save_failed: "Instellingen konden niet worden opgeslagen", rsvp_cancelled: "Antwoord niet verzonden: de vergadering is geannuleerd", rsvp_moved: "Antwoord niet verzonden: het tijdstip van de vergadering is gewijzigd", rsvp_still_waiting: "Nog geen antwoord van Outlook, we wachten nog", rsvp_gone: "Antwoord niet verzonden: vergadering mogelijk verplaatst of verwijderd", rsvp_unchecked: "Antwoord niet verzonden: agenda niet gecontroleerd, vernieuw en probeer opnieuw", rsvp_expired: "Antwoord niet verzonden: te lang gewacht, probeer het opnieuw", rsvp_no_start: "Antwoord niet verzonden: Microsoft 365 niet bereikbaar, probeer opnieuw", rsvp_unconfirmed: "Antwoord niet bevestigd: controleer de vergadering in Outlook", rsvp_sent: "Antwoord verzonden", chat: "Chat", minutes: "{} min", dur_30: "30 min", dur_60: "1 h", date_input: "%d/%m/%Y", tip_live: "FlashCal · Bezig: ", tip_clear: "FlashCal · Geen afspraken meer", tip_next: "({}m)" },
+            ics_too_big: "Agenda te groot (max. 10 MB)", ics_too_complex: "Agenda te complex: een deel is niet gelezen", reminder_off: "Uit", sync_incomplete: "Synchronisatie onvolledig", ics_unreachable: "Kan {} niet bereiken", ics_http: "HTTP-fout {}", finding_link: "Link zoeken…", workiq_failed: "Synchronisatie met Microsoft 365 mislukt", workiq_partial: "Microsoft 365: sommige weken konden niet worden gelezen", not_synced: "Nog niet gesynchroniseerd voor {}: vernieuw", copy_failed: "Kopiëren mislukt", open_failed: "Kan de link niet openen", save_failed: "Instellingen konden niet worden opgeslagen", rsvp_cancelled: "Antwoord niet verzonden: de vergadering is geannuleerd", rsvp_moved: "Antwoord niet verzonden: het tijdstip van de vergadering is gewijzigd", rsvp_still_waiting: "Nog geen antwoord van Outlook, we wachten nog", rsvp_gone: "Antwoord niet verzonden: vergadering mogelijk verplaatst of verwijderd", rsvp_unchecked: "Antwoord niet verzonden: agenda niet gecontroleerd, vernieuw en probeer opnieuw", rsvp_expired: "Antwoord niet verzonden: te lang gewacht, probeer het opnieuw", rsvp_no_start: "Antwoord niet verzonden: Microsoft 365 niet bereikbaar, probeer opnieuw", rsvp_unconfirmed: "Antwoord niet bevestigd: controleer de vergadering in Outlook", rsvp_sent: "Antwoord verzonden", chat: "Chat", minutes: "{} min", dur_30: "30 min", dur_60: "1 h", date_input: "%d/%m/%Y", tip_live: "FlashCal · Bezig: ", tip_clear: "FlashCal · Geen afspraken meer", tip_next: "({}m)", move_hint: "Sleep om te verplaatsen en open te houden", reopen_title: "FlashCal draait nog", reopen_how: "Open het opnieuw via het pictogram bij de klok, met {} of door FlashCal opnieuw te starten.", reopen_how_no_key: "Open het opnieuw via het pictogram bij de klok of door FlashCal opnieuw te starten.", tray_tip: "Pictogram verborgen onder ^? Toon het via de taakbalkinstellingen.", taskbar_settings: "Taakbalkinstellingen", hotkey_taken_title: "{} wordt al door een andere app gebruikt", hotkey_taken_body: "Open FlashCal via het pictogram bij de klok of kies een andere sneltoets in de instellingen." },
         "pt" => &X { data_from: "Dados das {}", incomplete: "incompletos", sync_failed: "a última sincronização falhou", quit_tray: "Sair do FlashCal",
             ics_bad_url: "Link inválido: apenas https:// ou webcal:// públicos", ics_duplicate: "Este calendário ICS já foi adicionado", ics_not_calendar: "Este link não devolve um calendário .ics",
-            ics_too_big: "Calendário demasiado grande (máx. 10 MB)", ics_too_complex: "Calendário demasiado complexo: uma parte não foi lida", reminder_off: "Desativado", sync_incomplete: "Sincronização incompleta", ics_unreachable: "Não foi possível contactar {}", ics_http: "Erro HTTP {}", finding_link: "A procurar o link…", workiq_failed: "A sincronização do Microsoft 365 falhou", workiq_partial: "Microsoft 365: não foi possível ler algumas semanas", not_synced: "Ainda não sincronizado para {}: atualize", copy_failed: "Não foi possível copiar", open_failed: "Não foi possível abrir o link", save_failed: "Não foi possível guardar as definições", rsvp_cancelled: "Resposta não enviada: a reunião foi cancelada", rsvp_moved: "Resposta não enviada: a reunião mudou de hora", rsvp_still_waiting: "O Outlook ainda não respondeu, ainda à espera", rsvp_gone: "Resposta não enviada: a reunião pode ter mudado de data ou sido removida", rsvp_unchecked: "Resposta não enviada: calendário não verificado, atualize e tente de novo", rsvp_expired: "Resposta não enviada: esperou demasiado, tente de novo", rsvp_no_start: "Resposta não enviada: sem ligação ao Microsoft 365, tente de novo", rsvp_unconfirmed: "Resposta não confirmada: verifique a reunião no Outlook", rsvp_sent: "Resposta enviada", chat: "Chat", minutes: "{} min", dur_30: "30 min", dur_60: "1 h", date_input: "%d/%m/%Y", tip_live: "FlashCal · Em curso: ", tip_clear: "FlashCal · Sem mais reuniões", tip_next: "({}m)" },
+            ics_too_big: "Calendário demasiado grande (máx. 10 MB)", ics_too_complex: "Calendário demasiado complexo: uma parte não foi lida", reminder_off: "Desativado", sync_incomplete: "Sincronização incompleta", ics_unreachable: "Não foi possível contactar {}", ics_http: "Erro HTTP {}", finding_link: "A procurar o link…", workiq_failed: "A sincronização do Microsoft 365 falhou", workiq_partial: "Microsoft 365: não foi possível ler algumas semanas", not_synced: "Ainda não sincronizado para {}: atualize", copy_failed: "Não foi possível copiar", open_failed: "Não foi possível abrir o link", save_failed: "Não foi possível guardar as definições", rsvp_cancelled: "Resposta não enviada: a reunião foi cancelada", rsvp_moved: "Resposta não enviada: a reunião mudou de hora", rsvp_still_waiting: "O Outlook ainda não respondeu, ainda à espera", rsvp_gone: "Resposta não enviada: a reunião pode ter mudado de data ou sido removida", rsvp_unchecked: "Resposta não enviada: calendário não verificado, atualize e tente de novo", rsvp_expired: "Resposta não enviada: esperou demasiado, tente de novo", rsvp_no_start: "Resposta não enviada: sem ligação ao Microsoft 365, tente de novo", rsvp_unconfirmed: "Resposta não confirmada: verifique a reunião no Outlook", rsvp_sent: "Resposta enviada", chat: "Chat", minutes: "{} min", dur_30: "30 min", dur_60: "1 h", date_input: "%d/%m/%Y", tip_live: "FlashCal · Em curso: ", tip_clear: "FlashCal · Sem mais reuniões", tip_next: "({}m)", move_hint: "Arraste para mover e manter aberto", reopen_title: "O FlashCal continua aberto", reopen_how: "Volte a abri-lo pelo ícone junto ao relógio, com {} ou iniciando o FlashCal de novo.", reopen_how_no_key: "Volte a abri-lo pelo ícone junto ao relógio ou iniciando o FlashCal de novo.", tray_tip: "Ícone escondido em ^? Mostre-o nas definições da barra de tarefas.", taskbar_settings: "Definições da barra de tarefas", hotkey_taken_title: "{} já é usado por outra aplicação", hotkey_taken_body: "Abra o FlashCal pelo ícone junto ao relógio ou escolha outro atalho nas definições." },
         ZH => &crate::i18n_zh::ZH_X,
         _ => &EN_X,
     }
@@ -450,13 +477,55 @@ mod tests {
     }
 
     #[test]
-    fn zh6_text_sent_to_other_people_stays_in_the_five_reviewed_languages() {
-        assert_eq!(tr_outbound("zh-Hans").lang, "en");
-        assert_eq!(tr_outbound("zh-CN").lang, "en");
+    fn zh6_copied_free_slots_are_offered_in_chinese_after_the_native_review() {
+        // 2.0.13: rows 14, 15 and 16 of the native check approved (issue #2): the copy follows
+        // the UI in all six languages
+        assert_eq!(tr_outbound("zh-Hans").lang, "zh-Hans");
+        assert_eq!(tr_outbound("zh-CN").lang, "zh-Hans");
         for l in ["fr", "en", "es", "nl", "pt"] { assert_eq!(tr_outbound(l).lang, l); }
-        // the Chinese wording waits for its native review (issue #2)
         let t = tr("zh-Hans");
-        assert_eq!(t.availability_head("GMT"), "空闲时段 (GMT)：");
+        assert_eq!(t.availability_head("GMT"), "有空 (GMT)：");
         assert_eq!(t.availability_line("12月23日 周三", "09:00–10:00、14:15–15:03"), "- 12月23日 周三：09:00–10:00、14:15–15:03");
+        // the other languages, byte for byte as before
+        assert_eq!([tr("fr"), tr("en"), tr("es"), tr("nl"), tr("pt")].map(|t| t.availability_head("GMT")), ["Disponibilités (GMT) :", "Availability (GMT):", "Disponibilidad (GMT):", "Beschikbaarheid (GMT):", "Disponibilidade (GMT):"]);
+        assert_eq!(tr("fr").availability_line("Mer 23 déc", "09:00 - 10:00"), "- Mer 23 déc : 09:00 - 10:00");
+        assert_eq!(tr("en").availability_line("Wed 23 Dec", "09:00 - 10:00"), "- Wed 23 Dec: 09:00 - 10:00");
+    }
+
+    #[test]
+    fn zh6_the_command_palette_free_slots_stay_english_for_chinese() {
+        // the extension's contract: its free-slot text stays English for a Chinese UI
+        assert_eq!(tr_extension("zh-Hans").lang, "en");
+        assert_eq!(tr_extension("zh-CN").lang, "en");
+        for l in ["fr", "en", "es", "nl", "pt"] { assert_eq!(tr_extension(l).lang, l); }
+    }
+
+    #[test]
+    fn zh8_native_review_of_issue_2_is_applied() {
+        let t = tr("zh-Hans");
+        let s = t.s;
+        // 1: 日程 for events (the Agenda view is 日程 too, as asked)
+        assert_eq!((s.add_event, s.create_heading, s.title_placeholder), ("新建日程", "新建日程", "日程标题"));
+        assert_eq!((s.no_events_day, s.no_events_agenda, s.no_search_results), ("当天没有日程", "没有即将开始的日程", "没有匹配的日程"));
+        assert_eq!((s.search_placeholder, s.show_declined, s.created_ok), ("按日程、组织者或参与者搜索", "显示已拒绝的日程", "已在 Outlook 中创建日程"));
+        assert_eq!(s.ics_added, "已添加 ICS 订阅 ({} 个日程)");
+        assert!(crate::i18n_zh::pairs().iter().all(|(_, _, zh)| !zh.contains("事件")), "no 事件 left");
+        // 2, 4, 7, 10, 12, 13
+        assert_eq!((t.day, t.agenda), ("日期", "日程"));
+        assert_eq!(t.recurring, "重复");
+        assert_eq!(s.default_cal, "默认");
+        assert_eq!(s.color_names.iter().find(|(k, _)| *k == "preset9").map(|(_, v)| *v), Some("深红色"));
+        assert_eq!(t.show_as("workingElsewhere"), Some("外出工作"));
+        assert_eq!(t.resp_label("notResponded"), "未回复");
+        // 16: the failed sync first
+        assert_eq!(t.data_note_text("14:15", true, false), "上次同步失败，数据截至 14:15");
+        // kept as they were: 3, 5, 8, 9, 11, 17
+        assert_eq!((t.tentative, t.synced_at("14:15").as_str(), s.ics_feeds, t.x.reminder_off), ("暂定", "上次同步：14:15", "ICS 订阅", "关闭"));
+        assert_eq!(s.color_names.iter().find(|(k, _)| *k == "preset5").map(|(_, v)| *v), Some("青色"));
+        // the other languages keep their order
+        assert_eq!(tr("en").data_note_text("14:15", true, false), "Data from 14:15, last sync failed");
+        assert_eq!(tr("en").data_note_text("14:15", false, true), "Data from 14:15, incomplete");
+        assert_eq!(tr("fr").data_note_text("14:15", false, false), "Données du 14:15");
+        assert_eq!(t.data_note_text("14:15", false, true), "数据截至 14:15，不完整");
     }
 }

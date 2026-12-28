@@ -16,16 +16,32 @@ All notable changes to FlashCal are documented in this file.
 - Emoji typed in a title (a Christmas tree in "Annual Leave") are still drawn in one colour; only the out-of-office emoji are in colour.
 - The "Live now" banner shows an out-of-office block without the palm tree, sea and sun.
 - The out-of-office emoji are kept after a Windows update that redraws the emoji font; deleting `emoji-*.bin` in the data folder makes them again.
-- Simplified Chinese is a beta: 18 strings wait for a native speaker's answer (issue #2), and copied free slots stay in English until then.
+- Simplified Chinese stays a beta: a native speaker reviewed the 18 strings asked in issue #2; the other strings are not reviewed yet.
+- The notification that explains how to reopen the flyout cannot tell whether the tray icon is really hidden under ^: it is shown once in any case.
 - Traditional Chinese (zh-TW, zh-HK, zh-MO) is not offered; those Windows languages keep English.
 - Typing with Microsoft Pinyin was tested with its message sequence, not with the IME on a real keyboard on the release PC (the Chinese language features need an administrator).
 - Search does not fold full-width and half-width letters (ＡＢＣ and ABC are different).
 - Free slots skip weekends as before: China's public holidays and make-up workdays (调休) are not known.
-- Not tested: physical move between two monitors with different scales.
+- At startup, the notification that says the shortcut is taken is sent before FlashCal registers its notification name, so on a first run Windows may drop it.
+- The one-time notifications (how to reopen the flyout, shortcut taken) are marked as shown before Windows delivers them, and when only the tray balloon could be used the log still says "not shown".
+- A header button's tooltip can still appear behind a menu opened by a click less than 600 ms after the pointer came to rest on it.
 - Attendees separated with ､ (half-width), | or 。 are read as one address.
 - An attendee typed as a name and an address together (张三<a@x.com>) is sent as typed, not as the address alone.
 - An attendee address typed with a full-width ＠ is dropped without a message.
 - The old Windows language name zh-CHS keeps English instead of Simplified Chinese.
+
+## [v2.0.13] - 2026-12-28
+
+Simplified Chinese reviewed by @gensm, and two fixes he reported.
+
+### Changed
+- Simplified Chinese reviewed by [@gensm](https://github.com/gensm) (issue #2): 日程 for events (新建日程, 日程标题, 当天没有日程), 日期 on the Day view button, 重复 for a recurring meeting (as on iOS), 默认 for the main calendar, 深红色, 外出工作, 未回复 for an invitation not answered yet, and 上次同步失败，数据截至 14:15 when the last sync failed. Settings still says Beta: the other strings are not reviewed yet.
+- Copied free slots now follow a Chinese UI too: 有空 (GMT)： then one line per day. The Command Palette's free slots stay in English for a Chinese UI, as before.
+- The flyout's header has tooltips (move, free slots, calendars, refresh, pin, settings) when the pointer rests on it.
+
+### Fixed
+- The flyout could not be moved: only the "FlashCal" name of a pinned flyout was a handle, under a hand cursor. The whole header, from the name to the first button, now moves it, pinned or not, with the move cursor. A flyout moved while not pinned stays open where it is dropped (pinned), and its place is kept. Dropped on a monitor with another display scale, it takes that scale's size at the place it was dropped. Reported by [@gensm](https://github.com/gensm).
+- After a click outside, a hidden flyout had no visible way back when the tray icon sits under the hidden icons (^) or the shortcut is taken by another app. The first time it hides that way, a notification says how to open it again (its icon near the clock, the shortcut when it works, or starting FlashCal again) with a button to the taskbar settings. A shortcut taken by another app is now said once in a notification (it was only shown inside the flyout, which is hidden when FlashCal starts with Windows) and in red in Settings. Reported by [@gensm](https://github.com/gensm).
 
 ## [v2.0.12] - 2026-12-28
 
@@ -286,7 +302,8 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
-[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.12...HEAD
+[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.13...HEAD
+[v2.0.13]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.13
 [v2.0.12]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.12
 [v2.0.11]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.11
 [v2.0.10]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.10

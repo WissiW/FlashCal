@@ -1,4 +1,4 @@
-//! Simplified Chinese (zh-Hans), a beta: native review in progress (issue #2). Every string keeps the FNV-1a hash of the English it was translated
+//! Simplified Chinese (zh-Hans), a beta: the 18 strings of the native check reviewed in 2.0.13 (issue #2). Every string keeps the FNV-1a hash of the English it was translated
 //! from: when that English changes, the string shows in English until someone re-checks the
 //! Chinese and sets the new hash (the test `zh4_no_chinese_string_is_stale` prints it).
 //! Struct literals: a string missing here does not build.
@@ -30,19 +30,19 @@ macro_rules! table {
 }
 
 /// rows of the English tables: (key, index in the English table, hash of its English, Chinese)
-static ZC: [(&str, usize, u64, &str); 7] = [("preset4", 0, 0xcf00d78fd5953f1c, "绿色"), ("preset8", 1, 0x05f6e2fd9831623f, "紫色"), ("preset1", 2, 0x8f450dd0b7bdb8cb, "橙色"), ("preset5", 3, 0x24b1dbfb1b2038bf, "青色"), ("preset9", 4, 0x270c16cfb7f12ef1, "蔓越莓色"), ("preset3", 5, 0x6baf78886c99db89, "黄色"), ("preset7", 6, 0xecf3d3a7c1693e2d, "蓝色")];
-static ZS: [(&str, usize, u64, &str); 5] = [("busy", 0, 0x2a02d2a7e41d6700, "忙碌"), ("tentative", 1, 0x31b8bd34d2575849, "暂定"), ("free", 2, 0xa6895584d61478fb, "空闲"), ("oof", 3, 0x4eb806628439c1e0, "外出"), ("workingElsewhere", 4, 0x1bca92ca0e8ee45c, "在其他地方工作")];
-static ZR: [(&str, usize, u64, &str); 6] = [("organizer", 0, 0x163eda8ddbb113ba, "组织者"), ("accepted", 1, 0xe0d1d6bd81fc1980, "已接受"), ("tentativelyAccepted", 2, 0x31b8bd34d2575849, "暂定"), ("declined", 3, 0x9b6901ac422f46a7, "已拒绝"), ("notResponded", 4, 0x78636b92c1a3909c, "待回复"), ("none", 5, 0xcbf29ce484222325, "")];
+static ZC: [(&str, usize, u64, &str); 7] = [("preset4", 0, 0xcf00d78fd5953f1c, "绿色"), ("preset8", 1, 0x05f6e2fd9831623f, "紫色"), ("preset1", 2, 0x8f450dd0b7bdb8cb, "橙色"), ("preset5", 3, 0x24b1dbfb1b2038bf, "青色"), ("preset9", 4, 0x270c16cfb7f12ef1, "深红色"), ("preset3", 5, 0x6baf78886c99db89, "黄色"), ("preset7", 6, 0xecf3d3a7c1693e2d, "蓝色")];
+static ZS: [(&str, usize, u64, &str); 5] = [("busy", 0, 0x2a02d2a7e41d6700, "忙碌"), ("tentative", 1, 0x31b8bd34d2575849, "暂定"), ("free", 2, 0xa6895584d61478fb, "空闲"), ("oof", 3, 0x4eb806628439c1e0, "外出"), ("workingElsewhere", 4, 0x1bca92ca0e8ee45c, "外出工作")];
+static ZR: [(&str, usize, u64, &str); 6] = [("organizer", 0, 0x163eda8ddbb113ba, "组织者"), ("accepted", 1, 0xe0d1d6bd81fc1980, "已接受"), ("tentativelyAccepted", 2, 0x31b8bd34d2575849, "暂定"), ("declined", 3, 0x9b6901ac422f46a7, "已拒绝"), ("notResponded", 4, 0x78636b92c1a3909c, "未回复"), ("none", 5, 0xcbf29ce484222325, "")];
 static ZW: [(u64, &str); 7] = [(0xaf64004c860229b8, "一"), (0xaf64094c86023903, "二"), (0xaf640a4c86023ab6, "三"), (0xaf64094c86023903, "四"), (0xaf63fb4c86022139, "五"), (0xaf640e4c86024182, "六"), (0xaf640e4c86024182, "日")];
 
 const fn zt(en: &'static [(&'static str, &'static str)], r: (&'static str, usize, u64, &'static str)) -> (&'static str, &'static str) { (r.0, z(en[r.1].1, r.2, r.3)) }
 
 table! { S ZH from EN, stale_s, pairs_s, qps_s; {
-    search_placeholder: 0x73ffd6fe83c32690 => "按事件、组织者或参与者搜索",
+    search_placeholder: 0x73ffd6fe83c32690 => "按日程、组织者或参与者搜索",
     today: 0x63d040e37887f17e => "今天",
-    day: 0xe0955919920ee87d => "日",
+    day: 0xe0955919920ee87d => "日期",
     agenda: 0xeffef28d71e60115 => "日程",
-    add_event: 0xf521a48823934511 => "新建事件",
+    add_event: 0xf521a48823934511 => "新建日程",
     calendars: 0x41727c629c41cc84 => "日历",
     free_slots: 0x58ea60502a3e74c2 => "空闲时段",
     free_slots_title: 0x6a255f7ffcbacb3e => "复制空闲时段",
@@ -52,7 +52,7 @@ table! { S ZH from EN, stale_s, pairs_s, qps_s; {
     copy_slots: 0x1d0b96d1392e3343 => "复制空闲时段",
     slots_copied: 0x2353ea4b5530340a => "已复制空闲时段",
     no_free_slots: 0xa7dd76d770f48e91 => "此期间没有空闲时段。",
-    show_declined: 0x876252a1d47e7d37 => "显示已拒绝的事件",
+    show_declined: 0x876252a1d47e7d37 => "显示已拒绝的日程",
     settings: 0x9d8b8aa2b404c2c8 => "设置",
     theme: 0xaab875d8cfcfe712 => "主题",
     auto: 0xdb73788b3c975f16 => "自动",
@@ -95,19 +95,19 @@ table! { S ZH from EN, stale_s, pairs_s, qps_s; {
     status: 0xad3e3c8146fc920f => "状态",
     attendees: 0x895319d35efd9b40 => "参与者",
     all_day: 0x42a2739aa4e71a46 => "全天",
-    recurring: 0x059b148484791788 => "定期",
+    recurring: 0x059b148484791788 => "重复",
     live_now: 0x6fc848db534ec1df => "正在进行",
     in_minutes: 0xe724cccc230dcf0a => "{} 分钟后",
-    no_events_day: 0x59c05f7802dd35ba => "当天没有事件",
-    no_events_agenda: 0x840e712c8a9ce8f9 => "没有即将开始的事件",
-    no_search_results: 0x6cbe6d0236614666 => "没有匹配的事件",
+    no_events_day: 0x59c05f7802dd35ba => "当天没有日程",
+    no_events_agenda: 0x840e712c8a9ce8f9 => "没有即将开始的日程",
+    no_search_results: 0x6cbe6d0236614666 => "没有匹配的日程",
     synced_at: 0x716b0137bd2a7310 => "上次同步：{}",
     syncing: 0xeb4634a675ab28c4 => "正在同步…",
     sync_done: 0xa4d09ebc718f61ad => "日历已刷新",
     sync_already_running: 0xf9dc9bc6e80a06e2 => "同步已在进行中…",
     offline_cache: 0xe5cb7f10182fff32 => "本地缓存",
-    create_heading: 0xf521a48823934511 => "新建事件",
-    title_placeholder: 0x188534942d7a0b81 => "事件标题",
+    create_heading: 0xf521a48823934511 => "新建日程",
+    title_placeholder: 0x188534942d7a0b81 => "日程标题",
     attendees_placeholder: 0xc762c24c41aede39 => "参与者 (可选，邮箱用英文逗号分隔)",
     location_placeholder: 0x9768e3d07dbbaee5 => "地点 (可选)",
     teams_meeting: 0x7a6e97af17be4ccd => "Teams",
@@ -115,10 +115,10 @@ table! { S ZH from EN, stale_s, pairs_s, qps_s; {
     cancel: 0x2ceb11be2290bb1b => "取消",
     create: 0x382a2aa3984474dd => "创建",
     creating: 0x99775221d3003db4 => "正在创建…",
-    created_ok: 0xe62d3e5d391ea461 => "已在 Outlook 中创建事件",
+    created_ok: 0xe62d3e5d391ea461 => "已在 Outlook 中创建日程",
     rsvp_updated: 0xd5ac239dad5d4fd9 => "回复已保存",
     invalid_range: 0x3f1fb27a6c227680 => "结束时间必须晚于开始时间",
-    default_cal: 0xe14ede3bc78d9599 => "主日历",
+    default_cal: 0xe14ede3bc78d9599 => "默认",
     read_only: 0xc70cb5a0fb8377ea => "只读",
     ics_feeds: 0xbb7ab466ac4ef457 => "ICS 订阅",
     add_ics_link: 0xce9bc191d1f40e7b => "添加 ICS 订阅",
@@ -132,7 +132,7 @@ table! { S ZH from EN, stale_s, pairs_s, qps_s; {
     ics_privacy_tip: 0xdafa4e5d639d0ecb => "受 Windows DPAPI 保护 (仅限当前用户)",
     ics_add: 0xf9aee319a006c9b4 => "添加",
     ics_validating: 0x24d102fa83338c62 => "正在验证…",
-    ics_added: 0x8ed9dd7dbc507544 => "已添加 ICS 订阅 ({} 个事件)",
+    ics_added: 0x8ed9dd7dbc507544 => "已添加 ICS 订阅 ({} 个日程)",
     ics_added_zero: 0x75ae78e01eb5a278 => "已添加 ICS 订阅",
     ics_removed: 0x5bf1a94fcbb3b46e => "已移除 ICS 订阅",
     ics_change_color: 0xbca820dcc7f49c76 => "更改颜色",
@@ -185,6 +185,14 @@ table! { X ZH_X from EN_X, stale_x, pairs_x, qps_x; {
     tip_live: 0xdb1e377b4a387f6e => "FlashCal · 正在进行：",
     tip_clear: 0x493efd3a98aa20b1 => "FlashCal · 今天没有其他会议",
     tip_next: 0xc93cc4a4449ff591 => "({} 分钟后)",
+    move_hint: 0x1040ddbe0c43aaba => "拖动以移动并保持打开",
+    reopen_title: 0xde33389a4e77da6c => "FlashCal 仍在运行",
+    reopen_how: 0x9969be0cc5eda8ee => "可通过时钟旁的 FlashCal 图标、{} 或再次启动 FlashCal 重新打开。",
+    reopen_how_no_key: 0xdb1e0f27ce069e86 => "可通过时钟旁的 FlashCal 图标或再次启动 FlashCal 重新打开。",
+    tray_tip: 0x4f6950794d34555a => "图标隐藏在 ^ 下？可在任务栏设置中显示。",
+    taskbar_settings: 0xb5c6eb6e39c97d66 => "任务栏设置",
+    hotkey_taken_title: 0xb6f446fce6acdeb5 => "{} 已被其他应用占用",
+    hotkey_taken_body: 0xa3100816be030768 => "可通过时钟旁的 FlashCal 图标打开，或在 FlashCal 设置中更换快捷键。",
 } }
 
 /// CLDR zh: 12月23日 星期三 (header, agenda), 12月23日 周三 (search, sheet, free slots), 2026年12月

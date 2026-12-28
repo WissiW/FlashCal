@@ -80,7 +80,7 @@ pub struct CreateForm {
     pub session: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct R { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 impl R {
     pub fn has(&self, px: f32, py: f32) -> bool { px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h }
@@ -195,6 +195,10 @@ pub struct App {
     pub form: CreateForm,
     pub focus: Field,
     pub capturing_hotkey: bool,
+    /// 2.0.13: the global shortcut is registered (Settings says so when it is not)
+    pub hotkey_ok: bool,
+    /// 2.0.13: the header element whose tooltip shows (the pointer rested on it)
+    pub tip: Option<Act>,
     pub version: &'static str,
     pub quit: bool,
     /// last sync attempt failed (cache kept, data may be stale)
@@ -241,7 +245,7 @@ impl App {
             no_anim: false, ring_split: false, data_ver: 0, empty_day: std::cell::Cell::new(None),
             pop: Pop::None, pop_t0: Instant::now(), menu: 0, month_view: Local::now().date_naive(), month_for_create: false,
             form: CreateForm { title: String::new(), date: Local::now().date_naive(), start: "09:00".into(), end: "09:30".into(), all_day: false, teams: true, attendees: String::new(), location: String::new(), error: None, busy: false, session: 0 }, form_seq: 0,
-            focus: Field::None, capturing_hotkey: false, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, busy_t: [None; 4], has_workiq: true, link_pending: None,
+            focus: Field::None, capturing_hotkey: false, hotkey_ok: true, tip: None, version: env!("CARGO_PKG_VERSION"), quit: false, sync_failed: false, want_sync: None, ics: IcsForm::default(), update: None, update_busy: false, busy_t: [None; 4], has_workiq: true, link_pending: None,
             rsvp_pending: vec![], rsvp_seq: 0, reduce_motion: false, ime: crate::ime::Ime::default(),
         };
         // a failure the worker saved in cache.json (2.0.10) is still the state at the next start
@@ -326,15 +330,12 @@ impl App {
         let partial = self.cache.last_error.as_deref().map(|e| !e.is_empty()).unwrap_or(false);
         if let Some(d) = self.uncovered_slot_date() { return Some(Tr::fill(tr.x.not_synced, tr.date_short(d))); }
         if !self.data_doubtful() { return None; }
-        let x = tr.x;
         let when = match synced {
             Some(s) if s.date_naive() == now.date_naive() => layout::hm(s),
             Some(s) => format!("{} {}", tr.date_short(s.date_naive()), layout::hm(s)),
             None => "-".into(),
         };
-        let mut t = Tr::fill(x.data_from, when);
-        if self.sync_failed { t = format!("{t}{}{}", tr.list_sep(), x.sync_failed); } else if partial { t = format!("{t}{}{}", tr.list_sep(), x.incomplete); }
-        Some(t)
+        Some(tr.data_note_text(&when, self.sync_failed, partial))
     }
 
     /// The warning bar under the week strip: Work IQ codes and ICS feed codes as sentences in
@@ -464,7 +465,7 @@ impl App {
 
     /// Free slots over the calendars the day view shows (an empty choice = the default
     /// calendar only, like the flyout); nothing when the dates were never synced
-    /// Text sent to other people (2.0.12): a beta UI language copies English (i18n::tr_outbound)
+    /// Text sent to other people: in the UI language once a native speaker approved it (i18n::OUTBOUND)
     fn tr_out(&self) -> Tr { crate::i18n::tr_outbound(self.tr.lang) }
     /// The panel shows the text as it will be copied
     pub fn slots(&self) -> (usize, String) {
@@ -552,6 +553,7 @@ impl App {
             y += 28.0;
         }
         if let Body::Day(all_day, _) = body { if !all_day.is_empty() { y = self.all_day(g, f, t, w, y, all_day); } }
+        self.header_tip(g, f, t);
         y
     }
 
@@ -644,10 +646,41 @@ impl App {
         };
         if empty { (self.scroll * 4.0) as i64 } else { -1 }
     }
+    /// The tooltip of a header element
+    pub fn tip_text(&self, a: &Act) -> Option<&'static str> {
+        let s = self.tr.s;
+        Some(match a {
+            Act::BeginDrag => self.tr.x.move_hint,
+            Act::Pin => s.pin_title,
+            Act::Refresh => s.refresh_title,
+            Act::Settings => s.settings,
+            Act::Calendars => s.calendars,
+            Act::FreeSlots => s.free_slots_title,
+            _ => return None,
+        })
+    }
+
+    /// 2.0.13: the tooltip of the header element the pointer rests on, under it, kept inside the
+    /// window (drawn last in the chrome, over the search box)
+    fn header_tip(&self, g: &Gfx, f: &Frame, t: &Theme) {
+        let Some(a) = &self.tip else { return };
+        let Some(msg) = self.tip_text(a) else { return };
+        let Some((r, _)) = f.hits.iter().rev().find(|(r, x)| x == a && r.y < 40.0) else { return };
+        let tw = g.measure(msg, 12.0, 400).min(self.w - 24.0) + 16.0;
+        // under the brand for the handle, centred under a button; inside the search box's edges
+        let x = if *a == Act::BeginDrag { 16.0f32.min((self.w - 12.0 - tw).max(12.0)) } else { (r.x + r.w / 2.0 - tw / 2.0).clamp(12.0, (self.w - 12.0 - tw).max(12.0)) };
+        let y = 37.0;
+        g.shadow(x, y, tw, 26.0, 6.0, t.shadow, 8.0, 4.0);
+        // lighter than the search box on the dark theme, so the two never merge
+        g.fill_rr(x, y, tw, 26.0, 6.0, if self.dark { Color::hex(0x38383E) } else { t.popover });
+        g.stroke_rr(x, y, tw, 26.0, 6.0, t.border_strong, 1.0);
+        g.text(msg, 12.0, 400, x + 8.0, y, tw - 16.0, 26.0, t.ink, Align::Left);
+    }
+
     pub fn base_key(&self, hover: Option<usize>) -> u64 {
         let caret = self.search_focus && (self.started.elapsed().as_millis() / 530) % 2 == 0;
         let spin = if self.syncing { self.started.elapsed().as_millis() / 8 } else { 0 };
-        self.key(("base", hover, self.search_focus, caret, spin, self.syncing, self.pinned, self.cache.last_error.is_some(), self.slots_open, (&self.ime.preedit, self.ime.cursor)))
+        self.key(("base", hover, self.tip.as_ref().and_then(|a| self.tip_text(a)), self.hotkey_ok, self.search_focus, caret, spin, self.syncing, self.pinned, self.cache.last_error.is_some(), self.slots_open, (&self.ime.preedit, self.ime.cursor)))
     }
 
     fn overlays(&self, g: &Gfx, f: &mut Frame, t: &Theme) {
@@ -706,8 +739,10 @@ impl App {
         g.icon("brand", 12.0, 11.0, 18.0, t.ink, 1.6);
         g.icon("bolt", 12.0, 11.0, 18.0, t.accent, 0.0);
         let nw = g.text("FlashCal", 14.0, 600, 38.0, 0.0, 120.0, 40.0, t.ink, Align::Left);
-        // v1.3 drag handle: the brand moves the pinned (detached) window
-        if self.pinned { f.hit(6.0, 2.0, 32.0 + nw + 20.0, 36.0, Act::BeginDrag); }
+        // drag handle: the header from the brand to the first button moves the window, pinned
+        // or not (2.0.13, issue #2: only the brand of a pinned window did, with a hand cursor)
+        let first_btn = w - 12.0 - 28.0 - 4.0 * 32.0;
+        f.hit(6.0, 2.0, (first_btn - 4.0 - 6.0).max(0.0), 36.0, Act::BeginDrag);
         let dot = if self.syncing { t.accent } else if self.cache.last_error.is_some() { t.danger } else { t.ok };
         g.circle(38.0 + nw + 8.0 + 3.5, 20.0, 3.5, dot.with_alpha(0.9));
         let mut x = w - 12.0 - 28.0;
@@ -1509,7 +1544,8 @@ impl App {
     fn settings_popover(&self, g: &Gfx, f: &mut Frame, t: &Theme, w: f32) {
         let pw = 276.0;
         let (px, py) = (w - 12.0 - pw, 42.0);
-        let ph = 12.0 + 17.5 + 10.0 + (30.0 + 10.0) + 4.0 * (26.0 + 10.0) + 27.5 + 21.0 + 17.0 + 8.0 + 17.0 + 21.0 + 12.5 * 1.35 + 12.0 + 12.0;
+        // 2.0.13: one more line under the shortcut when it is not registered
+        let ph = 12.0 + 17.5 + 10.0 + (30.0 + 10.0) + 4.0 * (26.0 + 10.0) + 27.5 + 21.0 + 17.0 + 8.0 + 17.0 + 21.0 + 12.5 * 1.35 + 12.0 + 12.0 + if self.hotkey_ok { 0.0 } else { 18.0 };
         self.pop_frame(g, f, t, px, py, pw, ph, true);
         let s = self.tr.s;
         let (ix, iw) = (px + 12.0, pw - 24.0);
@@ -1570,10 +1606,16 @@ impl App {
         let hv = f.hov(kx, y, kw, 26.0);
         let cap = self.capturing_hotkey;
         g.fill_rr(kx, y, kw, 26.0, 6.0, if cap { t.accent_soft } else if hv { t.surface_hover } else { t.surface });
-        g.stroke_rr(kx, y, kw, 26.0, 6.0, if cap { t.accent } else { t.border_strong }, 1.0);
-        g.text(&key, 11.5, 500, kx, y, kw, 26.0, if cap { t.accent } else { t.ink }, Align::Center);
+        let taken = !self.hotkey_ok && !cap;
+        g.stroke_rr(kx, y, kw, 26.0, 6.0, if cap { t.accent } else if taken { t.danger } else { t.border_strong }, 1.0);
+        g.text(&key, 11.5, 500, kx, y, kw, 26.0, if cap { t.accent } else if taken { t.danger } else { t.ink }, Align::Center);
         f.hit(kx, y, kw, 26.0, Act::CaptureHotkey);
         y += 26.0 + 10.0;
+        // 2.0.13: the shortcut is taken by another app (it does nothing until changed)
+        if !self.hotkey_ok {
+            g.text(s.shortcut_conflict, 11.5, 500, ix, y - 6.0, iw, 16.0, t.danger, Align::Right);
+            y += 18.0;
+        }
         // start with Windows
         y += self.toggle_row(g, f, t, ix, y, iw, self.st.auto_start, s.auto_start, Act::ToggleAutostart);
         y += self.divider(g, t, ix, y, iw);
@@ -2541,6 +2583,9 @@ mod reopen_tests {
         }
         let mut a = mk(); a.pop = Pop::Settings; a.capturing_hotkey = true; a.update = Some(Err("x".into())); shot(&a);
         let mut a = mk(); a.pop = Pop::Settings; a.update_busy = true; shot(&a);
+        // 2.0.13: a shortcut taken by another app, and the header tooltips
+        let mut a = mk(); a.pop = Pop::Settings; a.hotkey_ok = false; shot(&a);
+        for act in [Act::BeginDrag, Act::Pin, Act::Refresh, Act::Settings, Act::Calendars, Act::FreeSlots] { let mut a = mk(); a.tip = Some(act); shot(&a); }
         let mut a = mk(); a.pop = Pop::Create; a.form.error = Some(a.tr.s.invalid_range.into()); a.form.busy = true; shot(&a);
         let mut a = mk(); a.pop = Pop::Ics; a.st.ics_feeds.clear(); a.ics.error = Some(a.ics_error_text("too-big")); shot(&a);
         let mut a = mk(); a.pop = Pop::Ics; a.ics.busy = true; a.cache.feed_errors.insert("ics:demo01".into(), "http:503".into()); shot(&a);
@@ -2572,20 +2617,21 @@ mod reopen_tests {
     }
 
     #[test]
-    fn zh6_copied_free_slots_stay_english_in_the_chinese_ui() {
+    fn zh6_copied_free_slots_are_chinese_in_the_chinese_ui() {
+        // 2.0.13: approved by the native review (issue #2, rows 14 to 16)
         let zh = app_zh("zh-Hans");
-        let en = app_zh("en");
         let t = zh.slots_copy_text();
-        assert!(!has_cjk(&t), "{t}");
-        assert_eq!(t, en.slots_copy_text());
-        assert!(t.starts_with("Availability ("), "{t}");
-        // the panel's own labels are Chinese
+        assert!(t.starts_with("有空 ("), "{t}");
+        assert!(!t.contains("Availability"), "{t}");
+        // the panel's own labels are unchanged
         assert_eq!(zh.tr.free_slots, "空闲时段");
-        // a doubtful sync: the note in the copied text is English too, the one on screen Chinese
+        // a doubtful sync: the note is Chinese on screen and in the copied text, failure first
         let mut z = app_zh("zh-Hans"); z.sync_failed = true;
-        assert!(!has_cjk(&z.slots_copy_text()), "{}", z.slots_copy_text());
-        assert!(z.data_note().map(|n| has_cjk(&n)).unwrap_or(false));
-        assert!(z.data_note().unwrap().contains("，"), "Chinese joins its clauses with a full-width comma");
+        let note = z.data_note().unwrap();
+        assert!(note.starts_with("上次同步失败，数据截至 "), "{note}");
+        assert!(z.slots_copy_text().contains(&note), "{}", z.slots_copy_text());
+        // English copy unchanged
+        assert!(app_zh("en").slots_copy_text().starts_with("Availability ("));
     }
 
     #[test]

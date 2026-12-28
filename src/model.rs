@@ -232,6 +232,10 @@ pub struct Settings {
     pub ics_feeds: Vec<IcsFeed>,
     /// atmospheric background image (%LocalAppData%\FlashCal-Rust\backdrop.png), toggled by the tiny cross
     pub backdrop: bool,
+    /// 2.0.13: the "still running, open it again from..." notification was shown (once)
+    pub reopen_hint_shown: bool,
+    /// 2.0.13: the shortcut whose conflict was last said in a notification ("" = none)
+    pub hotkey_warned: String,
     /// feed ids repaired at this load (old, new), for the cache (startup_cache); never saved
     #[serde(skip)]
     pub renamed: Vec<(String, String)>,
@@ -264,6 +268,8 @@ impl Default for Settings {
             auto_start: true,
             backdrop: false,
             ics_feeds: vec![],
+            reopen_hint_shown: false,
+            hotkey_warned: String::new(),
             renamed: vec![],
         }
     }

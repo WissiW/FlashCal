@@ -101,6 +101,17 @@ pub fn toast(title: &str, sub: &str, action: Option<(&str, &str)>) -> windows::c
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&t)
 }
 
+/// 2.0.13: a plain notification (not a reminder: it goes to the notification centre after a few
+/// seconds), with an optional button that opens a protocol link (Windows Settings)
+pub fn hint_toast(title: &str, body: &str, action: Option<(&str, &str)>) -> windows::core::Result<()> {
+    let actions = action.map(|(l, u)| format!(r#"<actions><action content="{}" activationType="protocol" arguments="{}" /></actions>"#, esc(l), esc(u))).unwrap_or_default();
+    let xml = format!(r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual>{}</toast>"#, esc(title), esc(body), actions);
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(xml))?;
+    let t = ToastNotification::CreateToastNotification(&doc)?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&t)
+}
+
 /// Builds the notifier and a reminder toast without showing it (self-test). Registers nothing:
 /// the self-test must not write the shared FlashCal.App key.
 #[cfg(feature = "proof")]
