@@ -836,6 +836,16 @@ fn warm_on_show(was_visible: bool, visible: bool, offscreen: bool, has_workiq: b
 /// A launch that lands right after a click-away hide is the same click (no bounce)
 fn show_is_bounce(w: &Win, from_click: bool) -> bool { !w.visible && from_click && w.deact_hide.map(|t| t.elapsed().as_millis() < 600).unwrap_or(false) }
 
+/// The global shortcut: hides a visible flyout, else opens it above the pinned taskbar icon
+fn on_hotkey(win: &mut Win, app: &mut App) {
+    if win.visible { hide_and_trim(win); win.hid_by = HideBy::Toggle; }
+    else {
+        win.anchor = taskbar::cached().or(app.st.last_anchor);
+        show(win, app, true, false);
+        taskbar::refresh_async();
+    }
+}
+
 fn hide(w: &mut Win) {
     unsafe { let _ = ShowWindow(w.hwnd, SW_HIDE); }
     w.visible = false;
@@ -1267,14 +1277,7 @@ fn main() {
                     // the shortcut opens above the pinned icon (read from the
                     // taskbar), else where an icon last opened it, else in the corner
                     Ev::Hotkey(id) if !hotkey_is_ours(owned.as_ref(), id) => {}
-                    Ev::Hotkey(_) => {
-                        if win.visible { hide_and_trim(&mut win); win.hid_by = HideBy::Toggle; }
-                        else {
-                            win.anchor = taskbar::cached().or(app.st.last_anchor);
-                            show(&mut win, &mut app, true, false);
-                            taskbar::refresh_async();
-                        }
-                    }
+                    Ev::Hotkey(_) => on_hotkey(&mut win, &mut app),
                     Ev::Timer(id) => {
                         if id == 4 && quit_at.map(|q| Instant::now() > q).unwrap_or(false) { break 'outer; }
                         // a lost wake: the answers waiting in the inbox are read anyway
@@ -4498,5 +4501,91 @@ mod gensm_tests {
         assert_eq!(Said::Toast.log(), "said in a notification");
         assert_eq!(Said::Balloon.log(), "said in a tray balloon");
         assert!(Said::Nowhere.log().starts_with("not shown"));
+    }
+}
+#[cfg(test)]
+mod ics_only_2015 {
+    //! 2.0.15: FlashCal with ICS feeds only (no Work IQ, so no Microsoft 365 account) shows no
+    //! Outlook link it cannot serve; with Work IQ the links stay, a failed sync included
+    use super::*;
+    use super::fixes_205::{app205, hits_of};
+
+    fn feed(id: &str) -> model::IcsFeed { model::IcsFeed { id: id.into(), name: id.into(), color_preset: "preset4".into(), enabled: true, protected_url: Some("opaque".into()), ..Default::default() } }
+    fn drawn(a: &App) -> Vec<String> {
+        let g = Gfx::new(false).expect("gfx");
+        crate::gfx::DRAWN.with(|d| d.borrow_mut().clear());
+        let _ = g.render_offscreen(a.w as u32, a.h as u32, 96.0, &mut |g| { let mut f = Frame::new((-1.0, -1.0)); a.draw(g, &mut f); });
+        crate::gfx::DRAWN.with(|d| d.borrow().clone())
+    }
+    fn app(has_workiq: bool, ics: bool, failed: bool) -> App {
+        let mut a = app205(&[]);
+        a.st.language = "en".into();
+        a.tr = crate::i18n::tr("en");
+        if ics { a.st.ics_feeds = vec![feed("f1")]; }
+        a.has_workiq = has_workiq;
+        if failed { a.sync_failed = true; a.cache.sync_failed = true; a.cache.last_error = Some("workiq:exited".into()); }
+        a
+    }
+    /// (an Open Outlook hit, the Open Outlook text drawn)
+    fn open_outlook(a: &App) -> (bool, bool) {
+        (hits_of(a).iter().any(|(_, x)| *x == Act::OpenOutlook), drawn(a).iter().any(|s| s == a.tr.open_outlook))
+    }
+
+    #[test]
+    fn f15_ics_only_footer_has_no_open_outlook() {
+        assert_eq!(open_outlook(&app(false, true, false)), (false, false), "no Microsoft 365: no Outlook link to open");
+    }
+
+    #[test]
+    fn f15_m365_only_footer_keeps_open_outlook() {
+        assert_eq!(open_outlook(&app(true, false, false)), (true, true));
+    }
+
+    #[test]
+    fn f15_m365_and_ics_footer_keeps_open_outlook() {
+        assert_eq!(open_outlook(&app(true, true, false)), (true, true));
+    }
+
+    #[test]
+    fn f15_a_failed_sync_never_hides_open_outlook() {
+        assert_eq!(open_outlook(&app(true, false, true)), (true, true), "an expired session or a failed sync is not ICS-only");
+    }
+
+    /// the new event sheet is reachable with ICS feeds only (+ is not gated): its Outlook link goes too
+    #[test]
+    fn f15_ics_only_new_event_sheet_has_no_more_in_outlook() {
+        for (wiq, want) in [(false, (false, false)), (true, (true, true))] {
+            let mut a = app(wiq, true, false);
+            open_create(&mut a);
+            assert_eq!(a.pop, ui::Pop::Create);
+            let got = (hits_of(&a).iter().any(|(_, x)| *x == Act::MoreInOutlook), drawn(&a).iter().any(|s| s == a.tr.s.more_in_outlook));
+            assert_eq!(got, want, "Work IQ {wiq}");
+        }
+    }
+
+    /// the footer sits in the cached chrome layer: its key follows what it draws from
+    #[test]
+    fn f15_the_chrome_redraws_when_work_iq_changes() {
+        let mut b = app(true, true, false);
+        let k = b.base_key(None);
+        b.has_workiq = false;
+        assert_ne!(b.base_key(None), k);
+    }
+
+    /// guard: the shortcut hides a pinned flyout; it stays pinned at its saved place for the reopen
+    #[test]
+    fn f15_shortcut_hide_keeps_a_pinned_flyout_pinned_where_it_was() {
+        let mut a = app(false, true, false);
+        a.pinned = true; a.st.is_pinned = true;
+        a.st.detached_left = Some(1200); a.st.detached_top = Some(80);
+        let mut win = Win::new(HWND::default(), 96, false);
+        win.visible = true;
+        on_hotkey(&mut win, &mut a);
+        assert!(!win.visible, "hidden by the shortcut");
+        assert!(a.pinned && a.st.is_pinned);
+        assert_eq!((a.st.detached_left, a.st.detached_top), (Some(1200), Some(80)));
+        a.reopen_fresh();
+        assert!(a.pinned && a.st.is_pinned, "a fresh reopen keeps the pin");
+        assert_eq!((a.st.detached_left, a.st.detached_top), (Some(1200), Some(80)), "and the place");
     }
 }

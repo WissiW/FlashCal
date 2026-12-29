@@ -691,7 +691,7 @@ impl App {
     pub fn base_key(&self, hover: Option<usize>) -> u64 {
         let caret = self.search_focus && (self.started.elapsed().as_millis() / 530) % 2 == 0;
         let spin = if self.syncing { self.started.elapsed().as_millis() / 8 } else { 0 };
-        self.key(("base", hover, self.tip.as_ref().and_then(|a| self.tip_text(a)), self.hotkey_ok, self.search_focus, caret, spin, self.syncing, self.pinned, self.cache.last_error.is_some(), self.slots_open, (&self.ime.preedit, self.ime.cursor)))
+        self.key(("base", hover, self.tip.as_ref().and_then(|a| self.tip_text(a)), self.hotkey_ok, self.search_focus, caret, spin, self.syncing, self.pinned, self.cache.last_error.is_some(), (self.slots_open, self.has_workiq), (&self.ime.preedit, self.ime.cursor)))
     }
 
     fn overlays(&self, g: &Gfx, f: &mut Frame, t: &Theme) {
@@ -1183,6 +1183,9 @@ impl App {
         g.fill_rect(mx - 0.5, my - 5.0, 1.0, 10.0, c);
         g.fill_rect(mx - 2.75, my - 2.5, 5.5, 1.0, c);
         f.hit(cx - 2.0, y + 8.0, cw + 4.0, 16.0, Act::ToggleBackdrop);
+        // ICS feeds only (no Work IQ, so no Microsoft 365 account): no Outlook to open. A failed
+        // sync or an expired session keeps the link
+        if !self.has_workiq { return; }
         let lw = g.measure(self.tr.open_outlook, 11.5, 500) + 8.0;
         let lx = cx - 4.0 - lw;
         let hov = f.hov(lx, y + 6.0, lw, 20.0);
@@ -1823,12 +1826,14 @@ impl App {
             y += 17.0;
         }
         y += 10.0 + 6.0;
-        // footer: Outlook link left, Cancel + Create right
-        let lw = g.measure(s.more_in_outlook, 11.5, 500) + 8.0;
-        let hv = f.hov(ix, y + 6.0, lw, 20.0);
-        g.text(s.more_in_outlook, 11.5, 500, ix + 4.0, y, lw, 32.0, t.accent, Align::Left);
-        if hv { g.fill_rect(ix + 4.0, y + 23.0, lw - 8.0, 1.0, t.accent); }
-        f.hit(ix, y + 6.0, lw, 20.0, Act::MoreInOutlook);
+        // footer: Outlook link left (only with Microsoft 365, like the flyout's), Cancel + Create right
+        if self.has_workiq {
+            let lw = g.measure(s.more_in_outlook, 11.5, 500) + 8.0;
+            let hv = f.hov(ix, y + 6.0, lw, 20.0);
+            g.text(s.more_in_outlook, 11.5, 500, ix + 4.0, y, lw, 32.0, t.accent, Align::Left);
+            if hv { g.fill_rect(ix + 4.0, y + 23.0, lw - 8.0, 1.0, t.accent); }
+            f.hit(ix, y + 6.0, lw, 20.0, Act::MoreInOutlook);
+        }
         let create_lbl = if fm.busy { s.creating } else { s.create };
         let bw2 = g.measure(create_lbl, 12.5, 500) + 24.0;
         let bw1 = g.measure(s.cancel, 12.5, 500) + 24.0;

@@ -17,6 +17,13 @@ All notable changes to FlashCal are documented in this file.
 - Typing with Microsoft Pinyin was tested with its message sequence, not with the IME on a real keyboard on the release PC (the Chinese language features need an administrator).
 - Free slots skip weekends as before: China's public holidays and make-up workdays (调休) are not known.
 
+## [v2.0.15] - 2026-12-29
+
+FlashCal used with ICS feeds only no longer offers Outlook links it cannot open.
+
+### Fixed
+- With ICS feeds only (no Microsoft 365 account set up through the Work IQ CLI), the footer no longer shows "Open Outlook" and the new event form no longer shows "More options in Outlook". With Microsoft 365 both stay, also when a sync failed or the sign-in expired.
+
 ## [v2.0.14] - 2026-12-28
 
 Simplified Chinese without the Beta label, and small fixes from the 2.0.13 review.
@@ -308,7 +315,8 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
-[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.14...HEAD
+[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.15...HEAD
+[v2.0.15]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.15
 [v2.0.14]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.14
 [v2.0.13]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.13
 [v2.0.12]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.12
