@@ -99,6 +99,13 @@ pub fn to_utc(tz: Option<&str>, dt: NaiveDateTime) -> i64 {
     }
 }
 
+/// 2.0.16: wall time in a zone Exchange named -> unix seconds; None for a name ICU does not
+/// know (the caller refuses to act, never guesses local time like the ICS path above)
+pub fn zone_to_utc(z: &str, dt: NaiveDateTime) -> Option<i64> {
+    if is_utc(z) { return Some(dt.and_utc().timestamp()); }
+    icu_to_utc(&resolve(z)?, dt)
+}
+
 pub fn local_to_utc(dt: NaiveDateTime) -> i64 {
     match Local.from_local_datetime(&dt) {
         chrono::LocalResult::Single(t) => t.timestamp(),

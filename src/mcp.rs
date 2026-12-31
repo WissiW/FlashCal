@@ -86,7 +86,8 @@ impl Mcp {
         let mut m = Mcp { child, stdin, rx, next: 0, session: uuid_like(), last_use: Instant::now() };
         m.rpc("initialize", json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": client_info()}), start_timeout_s(exe))?;
         m.notify("notifications/initialized")?;
-        m.wait_tool("fetch", 20)?;
+        // 2.0.16: no tool list here (one round-trip on every start): Work IQ takes tools/call
+        // right after initialized, and call() lists the tools once if one is not there yet
         log(&format!("[mcp] workiq mcp session ready ({}ms)", t0.elapsed().as_millis()));
         Ok(m)
     }
@@ -98,11 +99,13 @@ impl Mcp {
     }
     fn notify(&mut self, method: &str) -> Result<(), String> { self.send(&json!({"jsonrpc": "2.0", "method": method})) }
 
-    fn rpc(&mut self, method: &str, params: Value, timeout_s: u64) -> Result<Value, String> {
+    fn rpc(&mut self, method: &str, params: Value, timeout_s: u64) -> Result<Value, String> { self.rpc_for(method, params, StdDuration::from_secs(timeout_s)) }
+
+    fn rpc_for(&mut self, method: &str, params: Value, timeout: StdDuration) -> Result<Value, String> {
         self.next += 1;
         let id = self.next;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        let deadline = Instant::now() + StdDuration::from_secs(timeout_s);
+        let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
@@ -118,25 +121,30 @@ impl Mcp {
         }
     }
 
-    fn wait_tool(&mut self, name: &str, secs: u64) -> Result<(), String> {
+    fn wait_tool(&mut self, name: &str, secs: u64, limit: Option<Instant>) -> Result<(), String> {
         let deadline = Instant::now() + StdDuration::from_secs(secs);
         loop {
-            let r = self.rpc("tools/list", json!({}), 30)?;
+            let r = self.rpc_for("tools/list", json!({}), cap(limit, 30)?)?;
             let ok = r.get("tools").and_then(|t| t.as_array()).map(|a| a.iter().any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name))).unwrap_or(false);
             if ok { return Ok(()); }
             if Instant::now() > deadline { return Err(format!("workiq:no-tool:{name}")); }
-            std::thread::sleep(StdDuration::from_millis(400));
+            std::thread::sleep(cap(limit, 1)?.min(StdDuration::from_millis(400)));
         }
     }
 
-    pub fn call(&mut self, tool: &str, mut args: Value) -> Result<Value, String> {
+    pub fn call(&mut self, tool: &str, args: Value) -> Result<Value, String> { self.call_until(tool, args, None) }
+
+    /// call() that ends by `limit` (2.0.16: the live check before an answer), every wait inside
+    /// it (the call, a tool list, the EULA) cut to the time left
+    fn call_until(&mut self, tool: &str, mut args: Value, limit: Option<Instant>) -> Result<Value, String> {
         let mut eula_done = false;
         let mut relisted = false;
         loop {
             args["sessionId"] = json!(self.session);
-            let r = match self.rpc("tools/call", json!({"name": tool, "arguments": args}), 60) {
+            let r = match self.rpc_for("tools/call", json!({"name": tool, "arguments": args}), cap(limit, 60)?) {
                 Ok(r) => r,
-                Err(e) if e == "workiq:unknown-tool" && !relisted => { relisted = true; self.wait_tool(tool, 20)?; continue; }
+                // a Work IQ still loading its tools: listed once, then the call again
+                Err(e) if (e == "workiq:unknown-tool" || e == "workiq:rpc:-32601") && !relisted => { relisted = true; self.wait_tool(tool, 20, limit)?; continue; }
                 Err(e) => return Err(e),
             };
             if let Some(sid) = r.pointer("/structuredContent/sessionId").and_then(|s| s.as_str()) { self.session = sid.to_string(); }
@@ -144,10 +152,15 @@ impl Mcp {
             let partial = r.pointer("/structuredContent/results").and_then(|a| a.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
             if r.get("isError").and_then(|b| b.as_bool()) == Some(true) && !partial {
                 let txt: String = r.get("content").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|c| c.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                if !relisted && txt.to_lowercase().contains("unknown tool") {
+                    relisted = true;
+                    self.wait_tool(tool, 20, limit)?;
+                    continue;
+                }
                 if !eula_done && txt.to_lowercase().contains("eula") {
                     eula_done = true;
                     log("[mcp] auto-accepting Work IQ EULA");
-                    let _ = self.rpc("tools/call", json!({"name": "accept_eula", "arguments": {"eulaUrl": EULA_URL}}), 60);
+                    let _ = self.rpc_for("tools/call", json!({"name": "accept_eula", "arguments": {"eulaUrl": EULA_URL}}), cap(limit, 60)?);
                     continue;
                 }
                 return Err(tool_error(tool, &r));
@@ -156,6 +169,14 @@ impl Mcp {
         }
     }
 
+}
+
+/// A wait of `s` seconds, cut to what is left before `limit` (none left: a timeout)
+fn cap(limit: Option<Instant>, s: u64) -> Result<StdDuration, String> {
+    let d = StdDuration::from_secs(s);
+    let Some(t) = limit else { return Ok(d) };
+    let left = t.saturating_duration_since(Instant::now());
+    if left.is_zero() { Err("workiq:timeout:deadline".into()) } else { Ok(d.min(left)) }
 }
 
 /// How long Work IQ may take to answer its first request (tests: 1 s for the silent fake)
@@ -185,15 +206,20 @@ pub struct Item { pub code: i64, pub data: Option<Value>, pub retry_after_s: Opt
 /// The transport seen by the sync logic (the real MCP child, or a scripted fake in tests)
 pub trait Fetcher {
     fn fetch_once(&mut self, urls: &[String]) -> Result<Vec<Item>, String>;
+    /// fetch_once that ends within `limit` (fakes answer at once)
+    fn fetch_within(&mut self, urls: &[String], _limit: StdDuration) -> Result<Vec<Item>, String> { self.fetch_once(urls) }
     fn sleep_ms(&mut self, ms: u64) { std::thread::sleep(StdDuration::from_millis(ms)); }
 }
 
 impl Fetcher for Mcp {
-    fn fetch_once(&mut self, urls: &[String]) -> Result<Vec<Item>, String> {
-        let r = self.call("fetch", json!({"entityUrls": urls}))?;
-        let arr = r.pointer("/structuredContent/results").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-        Ok(arr.into_iter().enumerate().map(|(i, it)| parse_item(i, &it)).collect())
+    fn fetch_once(&mut self, urls: &[String]) -> Result<Vec<Item>, String> { self.call("fetch", json!({"entityUrls": urls})).map(|r| items(&r)) }
+    fn fetch_within(&mut self, urls: &[String], limit: StdDuration) -> Result<Vec<Item>, String> {
+        self.call_until("fetch", json!({"entityUrls": urls}), Some(Instant::now() + limit)).map(|r| items(&r))
     }
+}
+
+fn items(r: &Value) -> Vec<Item> {
+    r.pointer("/structuredContent/results").and_then(|a| a.as_array()).map(|a| a.iter().enumerate().map(|(i, it)| parse_item(i, it)).collect()).unwrap_or_default()
 }
 
 /// v1.3 ExtractRetryAfterSeconds: numeric retryAfterSeconds / retryAfter / retry_after, or
@@ -222,18 +248,60 @@ fn parse_item(i: usize, it: &Value) -> Item {
     Item { code, data: it.get("data").cloned(), retry_after_s: ra }
 }
 
-/// Fetch many paths, 3 per tools/call (Exchange allows 4 concurrent requests per mailbox;
-/// v1.3 also runs 3 workers), retrying throttled (429) items up to 3 times. The wait honours
-/// Retry-After when the server gives one (v1.3 rule), otherwise 1.2 / 2.4 / 3.6 s.
-pub fn fetch_all<F: Fetcher + ?Sized>(m: &mut F, urls: &[String]) -> Result<Vec<Item>, String> {
+/// URLs per tools/call, under Graph's 20-request batch. Live A/B on the ARM64 dev PC (3 runs
+/// each, one mailbox): fast sync 2.2 s with 3 per call, 1.4 s with 16; full sync 5.5 s and
+/// 4.1 s; none of those runs was throttled. A busier mailbox can still get 429s: those items
+/// are asked again SMALL per call (fetch_all_with)
+pub const BATCH: usize = 16;
+/// A batch Work IQ refuses whole is asked again this many per call (the 2.0.15 size)
+const SMALL: usize = 3;
+
+/// A dead or silent child: asking again in pieces would only wait longer, the worker restarts it
+fn child_down(e: &str) -> bool { e == "workiq:exited" || e.starts_with("workiq:timeout") || e.starts_with("workiq:write") }
+
+/// One batch; a batch refused whole (an RPC-level error, not a dead child, a missing tool or a
+/// 429, which pieces cannot help) or answered with a different count (N9: answers are matched
+/// to URLs by position) is asked again SMALL per call, each answer padded so item k still
+/// belongs to URL k, and `interrupted` asked before each piece
+fn fetch_batch<F: Fetcher + ?Sized>(m: &mut F, batch: &[String], interrupted: &mut dyn FnMut() -> bool) -> Result<Vec<Item>, String> {
+    let why = match m.fetch_once(batch) {
+        Ok(r) if r.len() == batch.len() || batch.len() <= SMALL => return Ok(r),
+        Ok(r) => format!("{} answers", r.len()),
+        Err(e) if batch.len() > SMALL && !child_down(&e) && !e.starts_with("workiq:no-tool") && !e.contains("429") => e,
+        Err(e) => return Err(e),
+    };
+    log(&format!("[mcp] batch of {} refused ({why}), asking {SMALL} per call", batch.len()));
+    let mut v = Vec::with_capacity(batch.len());
+    for c in batch.chunks(SMALL) {
+        if interrupted() { return Err(INTERRUPTED.into()); }
+        let mut r = m.fetch_once(c)?;
+        r.resize(c.len(), Item { code: 500, ..Default::default() });
+        v.extend(r);
+    }
+    Ok(v)
+}
+
+/// sync_on_with's error when a user action stopped it: nothing failed, nothing was kept
+pub const INTERRUPTED: &str = "sync:interrupted";
+
+/// Fetch many paths, BATCH per tools/call, retrying throttled (429) items up to 3 times. The
+/// wait honours Retry-After when the server gives one (v1.3 rule), otherwise 1.2 / 2.4 / 3.6 s.
+pub fn fetch_all<F: Fetcher + ?Sized>(m: &mut F, urls: &[String]) -> Result<Vec<Item>, String> { fetch_all_with(m, urls, &mut || false) }
+
+/// fetch_all that asks `interrupted` before every call and every 429 wait, and stops there
+/// with INTERRUPTED (2.0.16: an answer or a new meeting clicked during a sync goes out after
+/// the call in flight, not after the whole sync)
+pub fn fetch_all_with<F: Fetcher + ?Sized>(m: &mut F, urls: &[String], interrupted: &mut dyn FnMut() -> bool) -> Result<Vec<Item>, String> {
     let mut out: Vec<Item> = vec![Item::default(); urls.len()];
     let mut todo: Vec<usize> = (0..urls.len()).collect();
     for attempt in 0..4 {
         let mut retry = vec![];
         let mut wait_s: Option<u64> = None;
-        for chunk in todo.chunks(3) {
+        // N3: throttled items come back gently, SMALL per call
+        for chunk in todo.chunks(if attempt == 0 { BATCH } else { SMALL }) {
+            if interrupted() { return Err(INTERRUPTED.into()); }
             let batch: Vec<String> = chunk.iter().map(|&i| urls[i].clone()).collect();
-            let res = m.fetch_once(&batch)?;
+            let res = fetch_batch(m, &batch, interrupted)?;
             for (k, &i) in chunk.iter().enumerate() {
                 let r = res.get(k).cloned().unwrap_or(Item { code: 500, ..Default::default() });
                 if r.code == 429 && attempt < 3 {
@@ -244,6 +312,7 @@ pub fn fetch_all<F: Fetcher + ?Sized>(m: &mut F, urls: &[String]) -> Result<Vec<
             }
         }
         if retry.is_empty() { break; }
+        if interrupted() { return Err(INTERRUPTED.into()); }
         let ms = wait_s.map(|s| s * 1000).unwrap_or(1200 * (attempt as u64 + 1));
         log(&format!("[mcp] {} item(s) throttled, retry {} in {} ms", retry.len(), attempt + 1, ms));
         m.sleep_ms(ms);
@@ -339,6 +408,11 @@ pub fn sync<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full: bo
 }
 
 pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full: bool, today: NaiveDate) -> Result<Cache, String> {
+    sync_on_with(m, cur, st, full, today, &mut || false)
+}
+
+/// sync_on that stops with INTERRUPTED (cache untouched) when `interrupted` says so before a call
+pub fn sync_on_with<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full: bool, today: NaiveDate, interrupted: &mut dyn FnMut() -> bool) -> Result<Cache, String> {
     let (from, days) = if full { (today - Duration::days(7), 42) } else { (today - Duration::days(1), 8) };
     let slice = 7;
     let mut urls = vec![
@@ -374,7 +448,7 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
         }
         k += slice;
     }
-    let res = fetch_all(m, &urls)?;
+    let res = fetch_all_with(m, &urls, interrupted)?;
     if res.len() < 2 { return Err("workiq:empty".into()); }
     // calendars
     let mut calendars = cur.calendars.clone();
@@ -439,7 +513,7 @@ pub fn sync_on<F: Fetcher + ?Sized>(m: &mut F, cur: &Cache, st: &Settings, full:
         rounds += 1;
         let batch: Vec<(String, usize)> = std::mem::take(&mut pending);
         let urls: Vec<String> = batch.iter().map(|b| b.0.clone()).collect();
-        let res = fetch_all(m, &urls)?;
+        let res = fetch_all_with(m, &urls, interrupted)?;
         for (Item { code, data, .. }, (_, w)) in res.iter().zip(batch.iter()) {
             let Some(values) = page_values(data).filter(|_| (200..=299).contains(code)) else { errors += 1; win_ok[*w] = false; continue; };
             for v in values {
@@ -511,10 +585,13 @@ pub fn plan(t: Trigger, s: &SyncState, now: i64) -> Option<bool> {
 /// that could meet a second click
 pub const RSVP_QUEUE_LIMIT: StdDuration = StdDuration::from_secs(3 * 60);
 /// The longest a write can take once the worker takes it: a Work IQ start (initialize 45 s,
-/// the tool list 20 s plus one 30 s request), then the call (60 s), a tool list again (50 s),
-/// the EULA (60 s) and the call again (60 s): about 6.4 minutes (checked against BUSY_LIMIT by a test)
+/// the tool list 20 s plus one 30 s request, now at the first call), 2.0.16 the live check of
+/// the meeting (LIVE_CHECK, 15 s, an answer only), then the call (60 s), a tool list again (50 s),
+/// the EULA (60 s) and the call again (60 s): about 6.7 minutes (checked against BUSY_LIMIT by a test)
 #[cfg_attr(not(test), allow(dead_code))]
-pub const WORST_WRITE: StdDuration = StdDuration::from_secs(45 + 50 + 60 + 50 + 60 + 60 + 60);
+pub const WORST_WRITE: StdDuration = StdDuration::from_secs(45 + 50 + 15 + 60 + 50 + 60 + 60 + 60);
+/// 2.0.16: the whole live check before an answer (its call, a tool list, the EULA) ends within this
+pub const LIVE_CHECK: StdDuration = StdDuration::from_secs(15);
 
 /// 2.0.8: an answer that waited in the queue (behind a sync) goes out only to the meeting the
 /// button was drawn for, as the last sync left it: still there, not cancelled, same start.
@@ -527,6 +604,36 @@ pub fn rsvp_check(cache: &Cache, id: &str, start: i64) -> Result<(), String> {
     if same().next().is_none() { return Err(if partial() { "rsvp:unchecked" } else { "rsvp:gone" }.into()); }
     if !same().any(|e| !e.is_cancelled) { return Err("rsvp:cancelled".into()); }
     if !same().any(|e| !e.is_cancelled && e.s == start) { return Err("rsvp:moved".into()); }
+    Ok(())
+}
+
+/// 2.0.16: Exchange asked about this one meeting right before an answer goes out. The cache
+/// above can be one sync old (an answer clicked mid-sync stops that sync), so a meeting moved or
+/// cancelled since then is caught here: rsvp:gone (404), rsvp:cancelled, rsvp:moved (another
+/// start), and rsvp:unchecked for any unclear or late reply (LIVE_CHECK): nothing is sent then
+pub fn rsvp_check_live<F: Fetcher + ?Sized>(m: &mut F, id: &str, start: i64) -> Result<(), String> {
+    let t0 = Instant::now();
+    let r = m.fetch_within(&[format!("/me/events/{id}?$select=start,isCancelled")], LIVE_CHECK);
+    if let Err(e) = &r { log(&format!("[mcp] live check failed: {e}")); }
+    let v = r.ok().and_then(|v| v.into_iter().next()).map_or_else(|| Err("rsvp:unchecked".to_string()), |it| live_verdict(&it, start));
+    log(&format!("[mcp] live check {}ms", t0.elapsed().as_millis()));
+    v
+}
+
+/// Exchange's answer for one meeting: 404 gone, cancelled, moved, or fine; anything unclear
+/// (another status, no start, a zone ICU does not know) is unchecked, so nothing is sent
+fn live_verdict(it: &Item, start: i64) -> Result<(), String> {
+    let unchecked = || "rsvp:unchecked".to_string();
+    if it.code == 404 { return Err("rsvp:gone".into()); }
+    if !(200..=299).contains(&it.code) { return Err(unchecked()); }
+    let d = it.data.as_ref().ok_or_else(unchecked)?;
+    if d.get("isCancelled").and_then(|b| b.as_bool()) == Some(true) { return Err("rsvp:cancelled".into()); }
+    let s = d.get("start").ok_or_else(unchecked)?;
+    let dt = s.get("dateTime").and_then(|x| x.as_str()).ok_or_else(unchecked)?;
+    let wall = chrono::NaiveDateTime::parse_from_str(dt.split('.').next().unwrap_or(dt), "%Y-%m-%dT%H:%M:%S").map_err(|_| unchecked())?;
+    // no zone: UTC, as graph_time reads every synced start
+    let at = match s.get("timeZone").and_then(|z| z.as_str()) { None => Some(wall.and_utc().timestamp()), Some(z) => crate::tz::zone_to_utc(z, wall) };
+    if at.ok_or_else(unchecked)? != start { return Err("rsvp:moved".into()); }
     Ok(())
 }
 
@@ -626,6 +733,42 @@ pub fn apply_settings(st: &mut Settings, mut s: Settings, pending: &mut Vec<Stri
     gone
 }
 
+/// 2.0.16: what the user waits on (an answer, a new meeting, a link, the flyout warm-up, a
+/// quit) goes ahead of queued syncs, never ahead of settings or feeds sent before it (a quit
+/// still follows the last settings); a sync joins a sync already waiting last (full wins)
+fn enqueue(q: &mut std::collections::VecDeque<Cmd>, c: Cmd) {
+    match c {
+        Cmd::Sync(f) => match q.back_mut() {
+            Some(Cmd::Sync(g)) => *g |= f,
+            _ => q.push_back(c),
+        },
+        Cmd::Quit(_) | Cmd::Rsvp(..) | Cmd::Create(..) | Cmd::FindLink(_) | Cmd::Warm | Cmd::Retry => {
+            let at = q.iter().rposition(|x| !matches!(x, Cmd::Sync(_))).map_or(0, |i| i + 1);
+            q.insert(at, c);
+        }
+        _ => q.push_back(c),
+    }
+}
+
+/// Moves what the channel holds into the queue; true when the user waits on something there
+/// (an answer, a new meeting, a quit, a detail sheet whose invitation must be read): a sync
+/// stops before its next call (sync_on_with) and runs again after it
+fn user_waits(rx: &Receiver<Cmd>, q: &mut std::collections::VecDeque<Cmd>, c: &Cache, links: &crate::links::LinkMap, now: i64) -> bool {
+    while let Ok(x) = rx.try_recv() { enqueue(q, x); }
+    q.iter().any(|x| match x {
+        Cmd::Quit(_) | Cmd::Rsvp(..) | Cmd::Create(..) => true,
+        Cmd::FindLink(id) => c.events.iter().any(|e| e.id == *id && crate::links::sheet_due(e, links, now)),
+        _ => false,
+    })
+}
+
+/// The invitation reads after a sync stop for anything waiting (N7: also a command already
+/// moved to the queue while the sync ran)
+fn pending(rx: &Receiver<Cmd>, q: &mut std::collections::VecDeque<Cmd>) -> bool {
+    while let Ok(c) = rx.try_recv() { enqueue(q, c); }
+    !q.is_empty()
+}
+
 /// The flyout is on screen (set by the UI thread): the Work IQ child stays warm for clicks
 pub static UI_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// After an RSVP or a new event, the child stays warm at least this long (a second click, the
@@ -672,7 +815,7 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
         let mut start_failed: Option<(Instant, String)> = None;
         let visible = || UI_VISIBLE.load(std::sync::atomic::Ordering::SeqCst);
         let mut links = crate::links::load();
-        // commands that arrived while invitations were being read: they run first
+        // queued commands (enqueue: what the user waits on goes ahead of syncs)
         let mut stash: std::collections::VecDeque<Cmd> = Default::default();
         // feeds added here that the UI has not acknowledged yet (apply_settings)
         let mut pending_adds: Vec<String> = vec![];
@@ -685,6 +828,7 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
             if n > 0 { log(&format!("[ics] {n} stored file(s) of deleted feeds removed")); }
         }
         loop {
+            while let Ok(c) = rx.try_recv() { enqueue(&mut stash, c); }
             let next = match stash.pop_front() { Some(c) => Ok(c), None => rx.recv_timeout(StdDuration::from_secs(60)) };
             let cmd = match next {
                 Ok(c) => c,
@@ -731,11 +875,21 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                     let has_wiq = client.is_some() || resolve_exe(&st).is_some();
                     let mut warn: Vec<String> = vec![];
                     let mut r: Result<Cache, String> = if has_wiq {
-                        let mut r = ensure(&mut client, &mut start_failed).and_then(|_| sync(client.as_mut().unwrap(), &cache, &st, full));
-                        if r.is_err() && client.is_some() {
+                        let now = Utc::now().timestamp();
+                        let today = Local::now().date_naive();
+                        let stopped = |r: &Result<Cache, String>| r.as_ref().err().is_some_and(|e| e == INTERRUPTED);
+                        let mut r = ensure(&mut client, &mut start_failed).and_then(|_| sync_on_with(client.as_mut().unwrap(), &cache, &st, full, today, &mut || user_waits(&rx, &mut stash, &cache, &links, now)));
+                        if r.is_err() && client.is_some() && !stopped(&r) {
                             // one transparent restart, like v1.3 transport recovery
                             client = None;
-                            r = ensure(&mut client, &mut start_failed).and_then(|_| sync(client.as_mut().unwrap(), &cache, &st, full));
+                            r = ensure(&mut client, &mut start_failed).and_then(|_| sync_on_with(client.as_mut().unwrap(), &cache, &st, full, today, &mut || user_waits(&rx, &mut stash, &cache, &links, now)));
+                        }
+                        if stopped(&r) {
+                            // 2.0.16: nothing failed and nothing is kept; the warm session serves
+                            // the user first, then this sync runs again from the start
+                            log(&format!("[sync] {} paused for a user action, queued again", if full { "full" } else { "fast" }));
+                            enqueue(&mut stash, Cmd::Sync(full));
+                            continue;
                         }
                         // the Work IQ error is in `warn`: the previous errors do not pile up
                     match r { Err(e) if feeds_on => { warn.push(e); let mut c = cache.clone(); c.last_error = None; Ok(c) } x => x }
@@ -764,8 +918,10 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                         }
                         // settings sent while this sync ran apply before its result is kept: a feed
                         // deleted meanwhile stays deleted, in the file too
+                        // (2.0.16: those that came during the sync wait in the queue already)
                         let mut gone: Vec<String> = vec![];
-                        while let Ok(x) = rx.try_recv() {
+                        while let Ok(x) = rx.try_recv() { enqueue(&mut stash, x); }
+                        for x in std::mem::take(&mut stash) {
                             match x {
                                 Cmd::Settings(s) => {
                                     let path0 = st.work_iq_path.clone();
@@ -797,8 +953,7 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                             let now = Utc::now().timestamp();
                             let ids = crate::links::due(&cache, &links, now);
                             if let (false, Some(m)) = (ids.is_empty(), client.as_mut()) {
-                                let mut pending = || match rx.try_recv() { Ok(c) => { stash.push_back(c); true } Err(_) => false };
-                                let res = crate::links::lookup(m, &ids, &cache, &mut links, now, &mut pending);
+                                let res = crate::links::lookup(m, &ids, &cache, &mut links, now, &mut || pending(&rx, &mut stash));
                                 links_done(&mut cache, &mut links, res, None, now, &out);
                             }
                         }
@@ -882,7 +1037,7 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                 }
                 Cmd::Warm => {
                     // 2.0.8: one warm-up stands for all those queued behind it (each opening asks)
-                    while let Ok(c) = rx.try_recv() { if !matches!(c, Cmd::Warm) { stash.push_back(c); } }
+                    while let Ok(c) = rx.try_recv() { if !matches!(c, Cmd::Warm) { enqueue(&mut stash, c); } }
                     stash.retain(|c| !matches!(c, Cmd::Warm));
                     if warm_wanted(client.is_some(), visible()) && start_failed.as_ref().map(|(t, _)| t.elapsed() >= START_BACKOFF).unwrap_or(true) {
                         match ensure(&mut client, &mut start_failed) { Ok(()) => log("[mcp] workiq started for the open flyout"), Err(e) => log(&format!("[mcp] warm-up: {e}")) }
@@ -891,9 +1046,12 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                 // 2.0.9: a refresh by hand tries Work IQ again at once
                 Cmd::Retry => { start_failed = None; }
                 Cmd::Rsvp(id, verb, start, clicked, seq) => {
-                    // checked against the last sync right before sending (it may have run while
-                    // this answer waited behind it): nothing goes to a cancelled or moved meeting,
-                    // and nothing that waited so long the flyout may free its buttons first
+                    // checked twice right before sending: against the last sync (0 ms, no Work IQ
+                    // start for a meeting already known cancelled, moved or gone), then 2.0.16 live
+                    // with Exchange (rsvp_check_live, at most LIVE_CHECK), since an answer clicked
+                    // mid-sync stops the sync that would have shown a change. Nothing goes to a
+                    // cancelled or moved meeting, nothing on an unclear check, and nothing that
+                    // waited so long the flyout may free its buttons first
                     let fresh = if clicked.elapsed() > RSVP_QUEUE_LIMIT { Err("rsvp:expired".to_string()) } else { Ok(()) };
                     let r = fresh.and_then(|_| rsvp_check(&cache, &id, start)).and_then(|_| {
                         warm_until = Some(Instant::now() + WARM_AFTER_WRITE);
@@ -904,6 +1062,7 @@ pub fn spawn_worker(mut st: Settings, mut cache: Cache, out: std::sync::Arc<std:
                         if start_failed.as_ref().map(|(t, _)| clicked > *t).unwrap_or(false) { start_failed = None; }
                         // 2.0.9: a Work IQ that did not start sent nothing, and the UI says so
                         ensure(&mut client, &mut start_failed).map_err(|e| { log(&format!("[mcp] workiq not started: {e}")); "rsvp:no-start".to_string() })
+                            .and_then(|_| rsvp_check_live(client.as_mut().unwrap(), &id, start))
                             .and_then(|_| rsvp(client.as_mut().unwrap(), &id, &verb))
                     });
                     if let Err(e) = &r { if e.starts_with("rsvp:") { log(&format!("[mcp] answer not sent: {e}")); } }
@@ -1595,6 +1754,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     foreach ($u in $m.params.arguments.entityUrls) {
       if ($u -like '/me/calendars?*') { $d = @{ value = @(@{ id = 'cal1'; name = 'Calendar'; isDefaultCalendar = $true }) } }
       elseif ($u -like '*calendarView*') { $d = @{ value = @((Ev 'e1' 10)) } }
+      elseif ($u -like '/me/events/e1`?*') { $d = Ev 'e1' 10; $d.isCancelled = $false }
+      elseif ($u -like '/me/events/*') { $res += @{ statusCode = 404; error = @{ code = 'ErrorItemNotFound' } }; continue }
       else { $d = @{ value = @() } }
       $res += @{ statusCode = 200; data = $d }
     }
@@ -1616,6 +1777,20 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             std::thread::sleep(StdDuration::from_millis(20));
         }
         panic!("no sync result");
+    }
+
+    #[test]
+    fn r216_the_answering_work_iq_serves_the_live_check() {
+        // 2.0.16: e1 as listed (the check passes), any other id gone
+        let dir = std::env::temp_dir().join(format!("fcr-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = Mcp::start(&answering_workiq(&dir)).expect("the fake starts");
+        // e1: today 10:00 local, as the fake lists it
+        let start = chrono::Local.from_local_datetime(&chrono::Local::now().date_naive().and_hms_opt(10, 0, 0).unwrap()).single().unwrap().timestamp();
+        assert_eq!(rsvp_check_live(&mut m, "e1", start), Ok(()));
+        assert_eq!(rsvp_check_live(&mut m, "e2", start), Err("rsvp:gone".into()));
+        drop(m);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1713,4 +1888,5 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         for r in sent { assert_eq!(answer_reply(&r), Ok(()), "{r}"); }
     }
 
+    mod perf;
 }

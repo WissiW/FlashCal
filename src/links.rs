@@ -7,7 +7,7 @@
 //! hint at an online meeting in the next 48 hours (after a sync, never during one) or when
 //! their detail sheet opens. Only the link found is kept (links.json), never the text.
 
-use crate::mcp::{Fetcher, fetch_all};
+use crate::mcp::{BATCH, Fetcher, fetch_all};
 use crate::model::{Cache, Event, log, own_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -322,14 +322,14 @@ pub fn sheet_due(e: &Event, m: &LinkMap, now: i64) -> bool {
 
 pub fn body_url(id: &str) -> String { format!("/me/events/{id}?$select=body,lastModifiedDateTime") }
 
-/// Reads the invitations of `ids` (3 per Work IQ call, 429 Retry-After honoured by fetch_all)
+/// Reads the invitations of `ids` (BATCH per Work IQ call, 429 Retry-After honoured by fetch_all)
 /// and records what each holds. `interrupted` is asked before every call: a sync waiting in
 /// the worker's queue stops the lookup there (the rest waits for the next pass). Returns
 /// (event id, link) for every invitation read.
 pub fn lookup<F: Fetcher + ?Sized>(m: &mut F, ids: &[String], c: &Cache, map: &mut LinkMap, now: i64, interrupted: &mut dyn FnMut() -> bool) -> Vec<(String, Option<String>)> {
     let mut out = vec![];
     let mut stopped = false;
-    for chunk in ids.chunks(3) {
+    for chunk in ids.chunks(BATCH) {
         if interrupted() { stopped = true; break; }
         let urls: Vec<String> = chunk.iter().map(|id| body_url(id)).collect();
         let items = match fetch_all(m, &urls) { Ok(x) => x, Err(_) => { log("[links] lookup failed (Work IQ)"); break; } };

@@ -171,7 +171,7 @@ fn found_links_survive_a_sync_that_replaces_the_event() {
 fn no_lookup_while_a_sync_waits() {
     let now = chrono::Utc::now().timestamp();
     let c = Cache::default();
-    let ids: Vec<String> = (0..9).map(|k| format!("e{k}")).collect();
+    let ids: Vec<String> = (0..20).map(|k| format!("e{k}")).collect();
     // a sync is already queued: not a single request
     let mut f = Fake::new(|_, _| body(""));
     let mut map = LinkMap::new();
@@ -181,7 +181,19 @@ fn no_lookup_while_a_sync_waits() {
     let mut asked = 0;
     let mut f = Fake::new(|_, _| body(""));
     let res = lookup(&mut f, &ids, &c, &mut map, now, &mut || { asked += 1; asked > 1 });
-    assert_eq!((f.calls, res.len()), (1, 3));
+    assert_eq!((f.calls, res.len()), (1, 16));
+}
+
+#[test]
+fn one_sync_worth_of_bodies_is_one_call() {
+    // 2.0.16: 10 invitation bodies in one call took about 0.4 s on the ARM64 dev PC, against
+    // about 1.1 s in 4 calls of 3
+    let now = chrono::Utc::now().timestamp();
+    let ids: Vec<String> = (0..MAX_PER_SYNC).map(|k| format!("e{k}")).collect();
+    let mut f = Fake::new(|_, _| body(""));
+    let mut map = LinkMap::new();
+    let res = lookup(&mut f, &ids, &Cache::default(), &mut map, now, &mut || false);
+    assert_eq!((f.calls, res.len()), (1, MAX_PER_SYNC));
 }
 
 #[test]

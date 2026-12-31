@@ -839,3 +839,229 @@ fn r212_a_huge_interval_never_crashes_and_keeps_its_first_meeting() {
         assert_eq!(evs.iter().map(|e| e.start_utc.as_str()).collect::<Vec<_>>(), vec!["2026-12-16T10:00:00Z", "2027-01-15T10:00:00Z"], "{freq} INTERVAL={iv}");
     }
 }
+
+mod alloc_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    pub struct CountingAlloc;
+
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct Stats {
+        pub active: bool,
+        pub allocs: usize,
+        pub bytes: usize,
+        pub live: isize,
+        pub peak: isize,
+    }
+
+    thread_local! {
+        static S: Cell<Stats> = const { Cell::new(Stats { active: false, allocs: 0, bytes: 0, live: 0, peak: 0 }) };
+    }
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc(layout) };
+            if !p.is_null() {
+                let _ = S.try_with(|c| {
+                    let mut s = c.get();
+                    if s.active {
+                        s.allocs += 1;
+                        s.bytes += layout.size();
+                        s.live += layout.size() as isize;
+                        if s.live > s.peak { s.peak = s.live; }
+                        c.set(s);
+                    }
+                });
+            }
+            p
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let _ = S.try_with(|c| {
+                let mut s = c.get();
+                if s.active {
+                    s.live -= layout.size() as isize;
+                    c.set(s);
+                }
+            });
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let p = unsafe { System.realloc(ptr, layout, new_size) };
+            if !p.is_null() {
+                let _ = S.try_with(|c| {
+                    let mut s = c.get();
+                    if s.active {
+                        s.allocs += 1;
+                        if new_size > layout.size() { s.bytes += new_size - layout.size(); }
+                        s.live += new_size as isize - layout.size() as isize;
+                        if s.live > s.peak { s.peak = s.live; }
+                        c.set(s);
+                    }
+                });
+            }
+            p
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+
+    pub fn measure<R>(f: impl FnOnce() -> R) -> (R, Stats) {
+        S.with(|c| c.set(Stats { active: true, allocs: 0, bytes: 0, live: 0, peak: 0 }));
+        let r = f();
+        let mut st = S.with(|c| {
+            let mut s = c.get();
+            s.active = false;
+            c.set(s);
+            s
+        });
+        if st.peak < 0 { st.peak = 0; }
+        (r, st)
+    }
+}
+
+fn build_10mb_outlook_feed() -> String {
+    let eol = "\x0d\x0a";
+    let mut out = String::with_capacity(10_200_000);
+    for l in [
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Contoso//Outlook 16.0//EN", "X-WR-CALNAME:Team Schedule",
+        "BEGIN:VTIMEZONE", "TZID:Europe/Dublin", "BEGIN:STANDARD", "DTSTART:19701025T020000",
+        "TZOFFSETFROM:+0100", "TZOFFSETTO:+0000", "TZNAME:GMT", "END:STANDARD", "END:VTIMEZONE",
+    ] {
+        out.push_str(l);
+        out.push_str(eol);
+    }
+    let mut html_fold = format!("X-ALT-DESC;FMTTYPE=text/html:<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2//EN\"><HTML><BODY>{eol}");
+    let chunk = format!(" <P>Sprint review notes, rollout checklist, customer metrics and architecture links 0123456789.</P>{eol}");
+    for _ in 0..155 { html_fold.push_str(&chunk); }
+    for k in 0..600 {
+        let day = 9 + (k % 20);
+        let hr = 8 + (k % 10);
+        for l in [
+            "BEGIN:VEVENT".to_string(),
+            format!("UID:evt-{k:04}@example.com"),
+            "DTSTAMP:20261201T080000Z".into(),
+            "CREATED:20261115T120000Z".into(),
+            "LAST-MODIFIED:20261201T080000Z".into(),
+            "SEQUENCE:2".into(),
+            "CLASS:PUBLIC".into(),
+            "PRIORITY:5".into(),
+            "X-MICROSOFT-CDO-INSTTYPE:0".into(),
+            "X-MICROSOFT-CDO-APPT-SEQUENCE:2".into(),
+            format!("DTSTART;TZID=Europe/Dublin:202612{day:02}T{hr:02}0000"),
+            format!("DTEND;TZID=Europe/Dublin:202612{day:02}T{hr:02}3000"),
+            "SUMMARY:Architecture sync".into(),
+            format!(" #{k}"),
+            format!("LOCATION:Room 4.{k}"),
+            "ORGANIZER;CN=\"Alex Rivera\":mailto:alex@example.com".into(),
+            "ATTENDEE;CN=\"Sam Chen\";PARTSTAT=ACCEPTED:mailto:sam@example.com".into(),
+            "ATTENDEE;CN=\"Pat Lee\";ROLE=OPT-PARTICIPANT;PARTSTAT=TENTATIVE:mailto:pat@example.com".into(),
+        ] {
+            out.push_str(&l);
+            out.push_str(eol);
+        }
+        out.push_str("DESCRIPTION:Join: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0");
+        out.push_str(eol);
+        out.push_str(&html_fold);
+        for l in ["BEGIN:VALARM", "TRIGGER:-PT15M", "ACTION:DISPLAY", "DESCRIPTION:Reminder", "END:VALARM", "END:VEVENT"] {
+            out.push_str(l);
+            out.push_str(eol);
+        }
+    }
+    out.push_str("END:VCALENDAR");
+    out.push_str(eol);
+    out
+}
+
+#[test]
+fn blood_zero_copy_10mb_feed_allocates_only_kept_props() {
+    let raw = build_10mb_outlook_feed();
+    assert!(raw.len() > 9_800_000 && raw.len() <= MAX_FEED_BYTES, "feed size: {}", raw.len());
+    let (res, st) = alloc_probe::measure(|| parse(&raw));
+    let f = res.unwrap();
+    assert_eq!(f.events.len(), 600);
+    assert_eq!(calendar_name(&f).as_deref(), Some("Team Schedule"));
+    assert!(st.bytes < 1_200_000, "10 MB feed allocated {} bytes (peak {} bytes, {} allocs)", st.bytes, st.peak, st.allocs);
+    assert!(st.allocs < 15_000, "10 MB feed did {} heap allocs ({} bytes)", st.allocs, st.bytes);
+}
+
+#[test]
+fn blood_zero_copy_edge_cases_and_10mb_flat_junk() {
+    for k in KEPT {
+        assert_eq!(kept_prop(k.as_bytes()), Some(k), "KEPT table mismatch for {k}");
+        assert_eq!(kept_prop(k.to_ascii_lowercase().as_bytes()), Some(k), "lowercase KEPT mismatch for {k}");
+    }
+    // SWAR alignment + 0x8A UTF-8 byte ('Ċ' = C4 8A) across every byte offset 0..=40 for both LF and CRLF.
+    for pad in 0..=40 {
+        let s_title: String = std::iter::repeat_n('Ċ', pad).collect();
+        for eol in ["\n", "\x0d\x0a"] {
+            let doc = format!(
+                "BEGIN:VCALENDAR{eol}BEGIN:VEVENT{eol}UID:swar-{pad}{eol}DTSTART:20261215T090000Z{eol}DTEND:20261215T093000Z{eol}SUMMARY:{s_title}{eol} 📅{eol}END:VEVENT{eol}END:VCALENDAR{eol}"
+            );
+            let f = parse(&doc).unwrap();
+            let evs = expand(&f, "ics:s", "preset1", ts("2026-12-01T00:00:00Z"), ts("2026-12-31T00:00:00Z"));
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].title, format!("{s_title}📅"));
+        }
+    }
+    let eol = "\x0d\x0a";
+    // Edge parity: mixed case, folded prop names, blank-then-space fold, quoted ;/:, malformed lines, custom nested component.
+    let edge = [
+        "  begin:vcalendar",
+        "version:2.0",
+        "x-wr-calname:Mixed",
+        " Case Cal",
+        "BEGIN:VEVENT",
+        "UID:edge-1",
+        "DTSTART:20261215T090000Z",
+        "DTEND:20261215T093000Z",
+        "SUM",
+        " MARY;LANGUAGE=en:Folded",
+        "\tName",
+        "",
+        " LOCATION:AfterBlankFold",
+        "ORGANIZER;CN=\"Doe; Jane: Lead\":mailto:jane@example.com",
+        "ATTENDEE;CN=\"unclosed:quote_no_close",
+        "ATTENDEE;BAD_NO_COLON",
+        "BEGIN:X-CUSTOM",
+        "SUMMARY:MustNotLeakIntoVEvent",
+        "END:X-CUSTOM",
+        "END",
+        " :VEVENT",
+        "end:vcalendar",
+    ].join(eol);
+    let fe = parse(&edge).unwrap();
+    assert_eq!(calendar_name(&fe).as_deref(), Some("MixedCase Cal"));
+    assert_eq!(fe.events.len(), 1);
+    assert_eq!(fe.events[0].extra_attendees, 0);
+    let evs = expand(&fe, "ics:e", "preset1", ts("2026-12-01T00:00:00Z"), ts("2026-12-31T00:00:00Z"));
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].title, "FoldedName");
+    assert_eq!(evs[0].location.as_deref(), Some("AfterBlankFold"));
+    assert_eq!(evs[0].organizer_name.as_deref(), Some("Doe; Jane: Lead"));
+    assert_eq!(evs[0].attendees.len(), 0);
+
+    // 10 MB flat-junk feed: ~550,000 unkept lines + 10 real events.
+    let mut junk = String::with_capacity(10_100_000);
+    junk.push_str("BEGIN:VCALENDAR\x0d\x0aVERSION:2.0\x0d\x0aNAME:Junk Stress\x0d\x0a");
+    for i in 0..550_000 {
+        use std::fmt::Write;
+        let _ = write!(junk, "X-J{i:06}:payload\x0d\x0a");
+    }
+    for k in 0..10 {
+        use std::fmt::Write;
+        let _ = write!(
+            junk,
+            "BEGIN:VEVENT\x0d\x0aUID:j-{k}\x0d\x0aDTSTART:20261215T1{k}0000Z\x0d\x0aDTEND:20261215T1{k}3000Z\x0d\x0aSUMMARY:Keep {k}\x0d\x0aEND:VEVENT\x0d\x0a"
+        );
+    }
+    junk.push_str("END:VCALENDAR\x0d\x0a");
+    assert!(junk.len() > 9_800_000 && junk.len() <= MAX_FEED_BYTES, "junk size: {}", junk.len());
+    let (rj, st) = alloc_probe::measure(|| parse(&junk));
+    let fj = rj.unwrap();
+    assert_eq!(fj.events.len(), 10);
+    assert!(!fj.truncated);
+    assert!(st.bytes < 64 * 1024, "10 MB junk feed allocated {} bytes (peak {} bytes, {} allocs)", st.bytes, st.peak, st.allocs);
+    assert!(st.allocs < 200, "10 MB junk feed did {} allocs ({} bytes)", st.allocs, st.bytes);
+}

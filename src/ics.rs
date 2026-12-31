@@ -17,7 +17,7 @@ pub const COLORS: [&str; 7] = ["preset4", "preset8", "preset1", "preset5", "pres
 // lines and properties
 
 #[derive(Clone, Debug, Default)]
-pub struct Prop { pub name: String, pub params: Vec<(String, String)>, pub value: String }
+pub struct Prop { pub name: &'static str, pub params: Vec<(std::borrow::Cow<'static, str>, String)>, pub value: String }
 impl Prop {
     pub fn param(&self, k: &str) -> Option<&str> { self.params.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str()) }
 }
@@ -39,29 +39,174 @@ impl VEvent {
 #[derive(Debug, Default)]
 pub struct Feed { pub name: Option<String>, pub events: Vec<VEvent>, /** a VEVENT had more properties than kept */ pub truncated: bool }
 
-fn unfold(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = vec![];
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if (line.starts_with(' ') || line.starts_with('\t')) && !out.is_empty() { out.last_mut().unwrap().push_str(&line[1..]); }
-        else { out.push(line.to_string()); }
+#[inline]
+fn kept_prop(n: &[u8]) -> Option<&'static str> {
+    match n.len() {
+        3 if n.eq_ignore_ascii_case(b"UID") => Some("UID"),
+        3 if n.eq_ignore_ascii_case(b"URL") => Some("URL"),
+        5 if n.eq_ignore_ascii_case(b"DTEND") => Some("DTEND"),
+        5 if n.eq_ignore_ascii_case(b"RDATE") => Some("RDATE"),
+        5 if n.eq_ignore_ascii_case(b"RRULE") => Some("RRULE"),
+        6 if n.eq_ignore_ascii_case(b"EXDATE") => Some("EXDATE"),
+        6 if n.eq_ignore_ascii_case(b"STATUS") => Some("STATUS"),
+        6 if n.eq_ignore_ascii_case(b"TRANSP") => Some("TRANSP"),
+        7 if n.eq_ignore_ascii_case(b"DTSTART") => Some("DTSTART"),
+        7 if n.eq_ignore_ascii_case(b"SUMMARY") => Some("SUMMARY"),
+        8 if n.eq_ignore_ascii_case(b"ATTENDEE") => Some("ATTENDEE"),
+        8 if n.eq_ignore_ascii_case(b"DURATION") => Some("DURATION"),
+        8 if n.eq_ignore_ascii_case(b"LOCATION") => Some("LOCATION"),
+        9 if n.eq_ignore_ascii_case(b"ORGANIZER") => Some("ORGANIZER"),
+        10 if n.eq_ignore_ascii_case(b"CATEGORIES") => Some("CATEGORIES"),
+        11 if n.eq_ignore_ascii_case(b"DESCRIPTION") => Some("DESCRIPTION"),
+        13 if n.eq_ignore_ascii_case(b"RECURRENCE-ID") => Some("RECURRENCE-ID"),
+        19 if n.eq_ignore_ascii_case(b"X-GOOGLE-CONFERENCE") => Some("X-GOOGLE-CONFERENCE"),
+        26 if n.eq_ignore_ascii_case(b"X-MICROSOFT-CDO-BUSYSTATUS") => Some("X-MICROSOFT-CDO-BUSYSTATUS"),
+        32 if n.eq_ignore_ascii_case(b"X-MICROSOFT-SKYPETEAMSMEETINGURL") => Some("X-MICROSOFT-SKYPETEAMSMEETINGURL"),
+        _ => None,
     }
-    out
 }
 
-fn parse_line(l: &str) -> Option<Prop> {
-    // name, then ;param=value (quoted values may hold ; : ,), then :value
+#[inline]
+fn param_key(raw: &str) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    let b = raw.trim().as_bytes();
+    match b.len() {
+        2 if b.eq_ignore_ascii_case(b"CN") => Cow::Borrowed("CN"),
+        4 if b.eq_ignore_ascii_case(b"TZID") => Cow::Borrowed("TZID"),
+        4 if b.eq_ignore_ascii_case(b"ROLE") => Cow::Borrowed("ROLE"),
+        4 if b.eq_ignore_ascii_case(b"RSVP") => Cow::Borrowed("RSVP"),
+        5 if b.eq_ignore_ascii_case(b"VALUE") => Cow::Borrowed("VALUE"),
+        6 if b.eq_ignore_ascii_case(b"CUTYPE") => Cow::Borrowed("CUTYPE"),
+        8 if b.eq_ignore_ascii_case(b"PARTSTAT") => Cow::Borrowed("PARTSTAT"),
+        8 if b.eq_ignore_ascii_case(b"LANGUAGE") => Cow::Borrowed("LANGUAGE"),
+        _ => Cow::Owned(raw.trim().to_ascii_uppercase()),
+    }
+}
+
+fn contains_begin_vcalendar(b: &[u8]) -> bool {
+    const PAT: &[u8; 15] = b"BEGIN:VCALENDAR";
+    if b.len() < PAT.len() { return false; }
+    let end = b.len() - PAT.len();
     let mut i = 0;
+    while i <= end {
+        if (b[i] | 32) == b'b' && b[i..i + 15].eq_ignore_ascii_case(PAT) { return true; }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn find_nl(b: &[u8]) -> Option<usize> {
+    const NL: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut i = 0;
+    while i + 16 <= b.len() {
+        let w0 = u64::from_le_bytes(b[i..i + 8].try_into().unwrap()) ^ NL;
+        let m0 = w0.wrapping_sub(LO) & !w0 & HI;
+        if m0 != 0 { return Some(i + (m0.trailing_zeros() as usize >> 3)); }
+        let w1 = u64::from_le_bytes(b[i + 8..i + 16].try_into().unwrap()) ^ NL;
+        let m1 = w1.wrapping_sub(LO) & !w1 & HI;
+        if m1 != 0 { return Some(i + 8 + (m1.trailing_zeros() as usize >> 3)); }
+        i += 16;
+    }
+    while i < b.len() {
+        if b[i] == b'\n' { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+struct RawLines<'a> {
+    text: &'a str,
+    pos: usize,
+    done: bool,
+    peek: Option<&'a str>,
+}
+impl<'a> RawLines<'a> {
+    fn new(text: &'a str) -> Self { Self { text, pos: 0, done: false, peek: None } }
+    #[inline]
+    fn pull(&mut self) -> Option<&'a str> {
+        const CR: u8 = 13;
+        if self.done { return None; }
+        let b = &self.text.as_bytes()[self.pos..];
+        match find_nl(b) {
+            Some(k) => {
+                let end = if k > 0 && b[k - 1] == CR { self.pos + k - 1 } else { self.pos + k };
+                let line = &self.text[self.pos..end];
+                self.pos += k + 1;
+                Some(line)
+            }
+            None => {
+                self.done = true;
+                let end = if !b.is_empty() && b[b.len() - 1] == CR { self.text.len() - 1 } else { self.text.len() };
+                let rem = &self.text[self.pos..end];
+                self.pos = self.text.len();
+                Some(rem)
+            }
+        }
+    }
+    #[inline]
+    fn next_raw(&mut self) -> Option<&'a str> { self.peek.take().or_else(|| self.pull()) }
+    #[inline]
+    fn skip_continuations(&mut self) {
+        while let Some(nl) = self.pull() {
+            if !matches!(nl.as_bytes().first(), Some(b' ' | b'\t')) { self.peek = Some(nl); break; }
+        }
+    }
+    #[inline]
+    fn unfold_rest<'b>(&mut self, first: &'a str, scratch: &'b mut String) -> &'b str where 'a: 'b {
+        let Some(nl) = self.pull() else { return first; };
+        if !matches!(nl.as_bytes().first(), Some(b' ' | b'\t')) {
+            self.peek = Some(nl);
+            return first;
+        }
+        scratch.clear();
+        scratch.push_str(first);
+        scratch.push_str(&nl[1..]);
+        while let Some(cont) = self.pull() {
+            if matches!(cont.as_bytes().first(), Some(b' ' | b'\t')) { scratch.push_str(&cont[1..]); }
+            else { self.peek = Some(cont); break; }
+        }
+        scratch.as_str()
+    }
+}
+
+#[inline]
+fn skip_params_to_colon(l: &str, mut i: usize) -> Option<usize> {
     let b = l.as_bytes();
-    while i < b.len() && b[i] != b';' && b[i] != b':' { i += 1; }
-    if i == 0 || i >= b.len() { return None; }
-    let name = l[..i].trim().to_ascii_uppercase();
-    let mut params = vec![];
+    while i < b.len() && b[i] == b';' {
+        i += 1;
+        while i < b.len() && b[i] != b'=' && b[i] != b';' && b[i] != b':' { i += 1; }
+        if i < b.len() && b[i] == b'=' {
+            i += 1;
+            loop {
+                if i < b.len() && b[i] == b'"' {
+                    let s = i + 1;
+                    let e = b[s..].iter().position(|&c| c == b'"').map(|k| s + k).unwrap_or(b.len());
+                    i = (e + 1).min(b.len());
+                } else {
+                    while i < b.len() && b[i] != b';' && b[i] != b':' && b[i] != b',' { i += 1; }
+                }
+                if i < b.len() && b[i] == b',' { i += 1; continue; }
+                break;
+            }
+        }
+    }
+    (i < b.len() && b[i] == b':').then_some(i)
+}
+
+fn parse_kept_prop(name: &'static str, l: &str, mut i: usize) -> Option<Prop> {
+    let b = l.as_bytes();
+    if b[i] == b':' {
+        return Some(Prop { name, params: Vec::new(), value: l[i + 1..].to_string() });
+    }
+    let mut params = Vec::with_capacity(2);
     while i < b.len() && b[i] == b';' {
         i += 1;
         let ks = i;
         while i < b.len() && b[i] != b'=' && b[i] != b';' && b[i] != b':' { i += 1; }
-        let key = l[ks..i].trim().to_ascii_uppercase();
+        let key = param_key(&l[ks..i]);
         let mut val = String::new();
         if i < b.len() && b[i] == b'=' {
             i += 1;
@@ -69,10 +214,10 @@ fn parse_line(l: &str) -> Option<Prop> {
             loop {
                 if i < b.len() && b[i] == b'"' {
                     let s = i + 1;
-                    let e = l[s..].find('"').map(|k| s + k).unwrap_or(l.len());
+                    let e = b[s..].iter().position(|&c| c == b'"').map(|k| s + k).unwrap_or(b.len());
                     if !first { val.push(','); }
                     val.push_str(&l[s..e]);
-                    i = (e + 1).min(l.len());
+                    i = (e + 1).min(b.len());
                 } else {
                     let s = i;
                     while i < b.len() && b[i] != b';' && b[i] != b':' && b[i] != b',' { i += 1; }
@@ -91,6 +236,7 @@ fn parse_line(l: &str) -> Option<Prop> {
 }
 
 pub fn unescape(s: &str) -> String {
+    if !s.as_bytes().contains(&b'\\') { return s.to_string(); }
     let mut o = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -117,49 +263,106 @@ fn split_list(s: &str) -> Vec<String> {
     out
 }
 
+#[derive(PartialEq, Eq)]
+enum Comp { VCalendar, VEvent, VAlarm, VTimezone, Standard, Daylight, Other(String) }
+impl Comp {
+    #[inline]
+    fn parse(raw: &str) -> Self {
+        let b = raw.trim().as_bytes();
+        match b.len() {
+            6 if b.eq_ignore_ascii_case(b"VEVENT") => Self::VEvent,
+            6 if b.eq_ignore_ascii_case(b"VALARM") => Self::VAlarm,
+            8 if b.eq_ignore_ascii_case(b"STANDARD") => Self::Standard,
+            8 if b.eq_ignore_ascii_case(b"DAYLIGHT") => Self::Daylight,
+            9 if b.eq_ignore_ascii_case(b"VCALENDAR") => Self::VCalendar,
+            9 if b.eq_ignore_ascii_case(b"VTIMEZONE") => Self::VTimezone,
+            _ => Self::Other(raw.trim().to_ascii_uppercase()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LineKind { Skip, Begin, End, CalName(bool), Kept(&'static str) }
+
+#[inline]
+fn classify_name(raw_name: &str, stack: &[Comp], has_cal_name: bool) -> LineKind {
+    let n = raw_name.trim().as_bytes();
+    if n.len() == 5 && n.eq_ignore_ascii_case(b"BEGIN") { return LineKind::Begin; }
+    if n.len() == 3 && n.eq_ignore_ascii_case(b"END") { return LineKind::End; }
+    match stack.last() {
+        Some(Comp::VEvent) => kept_prop(n).map_or(LineKind::Skip, LineKind::Kept),
+        Some(Comp::VCalendar) if stack.len() == 1 => {
+            if n.len() == 12 && n.eq_ignore_ascii_case(b"X-WR-CALNAME") { LineKind::CalName(true) }
+            else if !has_cal_name && n.len() == 4 && n.eq_ignore_ascii_case(b"NAME") { LineKind::CalName(false) }
+            else { LineKind::Skip }
+        }
+        _ => LineKind::Skip,
+    }
+}
+
 pub fn parse(text: &str) -> Result<Feed, String> {
-    if !text.to_ascii_uppercase().contains("BEGIN:VCALENDAR") { return Err("not-calendar".into()); }
+    let _ = KEPT;
+    if !contains_begin_vcalendar(text.as_bytes()) { return Err("not-calendar".into()); }
     let mut feed = Feed::default();
-    let mut stack: Vec<String> = vec![];
-    let mut cur: Option<VEvent> = None;
-    for l in unfold(text) {
-        if l.trim().is_empty() { continue; }
-        let Some(p) = parse_line(&l) else { continue };
-        match p.name.as_str() {
-            "BEGIN" => {
-                let c = p.value.trim().to_ascii_uppercase();
-                if c == "VEVENT" && stack.last().map(|s| s == "VCALENDAR").unwrap_or(false) { cur = Some(VEvent::default()); }
+    let mut stack: Vec<Comp> = Vec::with_capacity(4);
+    let mut cur: Option<(VEvent, usize)> = None;
+    let mut lines = RawLines::new(text);
+    let mut scratch = String::new();
+    while let Some(first) = lines.next_raw() {
+        let (l, k, kind) = match first.as_bytes().iter().position(|&c| c == b';' || c == b':') {
+            Some(0) => { lines.skip_continuations(); continue; }
+            Some(k) => {
+                let kind = classify_name(&first[..k], &stack, feed.name.is_some());
+                if matches!(kind, LineKind::Skip) { lines.skip_continuations(); continue; }
+                (lines.unfold_rest(first, &mut scratch), k, kind)
+            }
+            None => {
+                let full = lines.unfold_rest(first, &mut scratch);
+                let Some(k) = full.as_bytes().iter().position(|&c| c == b';' || c == b':') else { continue };
+                if k == 0 { continue; }
+                let kind = classify_name(&full[..k], &stack, feed.name.is_some());
+                if matches!(kind, LineKind::Skip) { continue; }
+                (full, k, kind)
+            }
+        };
+        match kind {
+            LineKind::Skip => {}
+            LineKind::Begin => {
+                let Some(colon) = skip_params_to_colon(l, k) else { continue };
+                let c = Comp::parse(&l[colon + 1..]);
+                if c == Comp::VEvent && stack.last() == Some(&Comp::VCalendar) { cur = Some((VEvent { props: Vec::with_capacity(10), extra_attendees: 0 }, 0)); }
                 stack.push(c);
             }
-            "END" => {
-                let c = p.value.trim().to_ascii_uppercase();
+            LineKind::End => {
+                let Some(colon) = skip_params_to_colon(l, k) else { continue };
+                let c = Comp::parse(&l[colon + 1..]);
                 if let Some(pos) = stack.iter().rposition(|s| *s == c) {
                     stack.truncate(pos);
-                    if c == "VEVENT" { if let Some(e) = cur.take() { feed.events.push(e); } }
+                    if c == Comp::VEvent { if let Some((e, _)) = cur.take() { feed.events.push(e); } }
                 }
             }
-            _ => {
-                match stack.last().map(|s| s.as_str()) {
-                    Some("VEVENT") => {
-                        if let Some(e) = cur.as_mut() {
-                            if !KEPT.contains(&p.name.as_str()) { continue; }
-                            if p.name == "ATTENDEE" && e.props.iter().filter(|x| x.name == "ATTENDEE").count() >= MAX_ATTENDEE_PROPS { e.extra_attendees = e.extra_attendees.saturating_add(1); continue; }
-                            if e.props.len() >= MAX_PROPS { feed.truncated = true; continue; }
-                            e.props.push(p);
-                        }
+            LineKind::CalName(primary) => {
+                let Some(colon) = skip_params_to_colon(l, k) else { continue };
+                if primary || feed.name.is_none() { feed.name = Some(unescape(&l[colon + 1..])); }
+            }
+            LineKind::Kept(name) => {
+                if let Some((e, att_n)) = cur.as_mut() {
+                    if name == "ATTENDEE" && *att_n >= MAX_ATTENDEE_PROPS {
+                        if skip_params_to_colon(l, k).is_some() { e.extra_attendees = e.extra_attendees.saturating_add(1); }
+                        continue;
                     }
-                    Some("VCALENDAR") if stack.len() == 1 => {
-                        if p.name == "X-WR-CALNAME" || (p.name == "NAME" && feed.name.is_none()) {
-                            let v = unescape(&p.value);
-                            if p.name == "X-WR-CALNAME" || feed.name.is_none() { feed.name = Some(v); }
-                        }
+                    if e.props.len() >= MAX_PROPS {
+                        if skip_params_to_colon(l, k).is_some() { feed.truncated = true; }
+                        continue;
                     }
-                    _ => {}
+                    let Some(p) = parse_kept_prop(name, l, k) else { continue };
+                    if name == "ATTENDEE" { *att_n += 1; }
+                    e.props.push(p);
                 }
             }
         }
     }
-    if !stack.is_empty() && stack.first().map(|s| s == "VCALENDAR").unwrap_or(false) && feed.events.is_empty() && cur.is_some() {
+    if !stack.is_empty() && stack.first() == Some(&Comp::VCalendar) && feed.events.is_empty() && cur.is_some() {
         return Err("truncated".into());
     }
     Ok(feed)

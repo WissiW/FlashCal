@@ -17,6 +17,18 @@ All notable changes to FlashCal are documented in this file.
 - Typing with Microsoft Pinyin was tested with its message sequence, not with the IME on a real keyboard on the release PC (the Chinese language features need an administrator).
 - Free slots skip weekends as before: China's public holidays and make-up workdays (调休) are not known.
 
+## [v2.0.16] - 2026-12-31
+
+Faster ICS feeds and Microsoft 365 sync, and answers to invitations that no longer wait for a sync.
+
+### Performance
+- ICS feeds are read 4 to 12 times faster on the test PC: a 10 MB Outlook feed in 1.7 ms instead of 20 ms, a typical feed in 0.5 ms instead of 2.2 ms. A 10 MB feed now needs less than 1.2 MB of memory while it is read, instead of a copy of every line.
+- Microsoft 365 sync asks Work IQ for up to 16 calendar pages per call instead of 3, and Work IQ starts without listing its tools first. On the test PC a full sync took about 4.2 s instead of 6.0 s, with the same events. When Microsoft 365 asks FlashCal to slow down, the pages asked again go 3 per call.
+
+### Changed
+- An answer to an invitation (Accept, Tentative, Decline) or a new event no longer waits for a sync running in the background: the sync stops after the page in progress, the answer or event goes out, then the sync starts again. Nothing from the stopped sync is saved, so it never shows a day as free.
+- Right before an answer is sent, FlashCal asks Microsoft 365 for the meeting's current start and status. A meeting moved, cancelled or removed since the last sync gets no answer, and FlashCal says why. When Microsoft 365 cannot be asked, nothing is sent either. This adds about 0.3 to 0.5 s to each answer.
+
 ## [v2.0.15] - 2026-12-29
 
 FlashCal used with ICS feeds only no longer offers Outlook links it cannot open.
@@ -315,7 +327,8 @@ First release of the two-tier sync, Copy Free Slots, the theme setting, the upda
 - Initial open-source release of FlashCal for Windows 11 (`win-x64` and `win-arm64`).
 - Taskbar-anchored WebView2 calendar flyout with Day & Agenda views, 7-day strip, mini month picker, live search, real Outlook category colors (all 25 Microsoft Graph presets), one-click Teams join, RSVP, quick event creation, and Windows 11 toast reminders.
 
-[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.15...HEAD
+[Unreleased]: https://github.com/WissiW/FlashCal/compare/v2.0.16...HEAD
+[v2.0.16]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.16
 [v2.0.15]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.15
 [v2.0.14]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.14
 [v2.0.13]: https://github.com/WissiW/FlashCal/releases/tag/v2.0.13
